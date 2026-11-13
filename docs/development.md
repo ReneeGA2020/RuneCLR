@@ -38,9 +38,9 @@ instrumentation, a fail-closed budget rather than a sandbox, and a host-owned ti
 Host interval validation is mode-specific (2026-11-13): Clock accepts the original
 1/100/1000 set, while Epoch additionally accepts 10000 for performance experiments on the
 private prototype runtime. The default remains 100. The value is passed to the existing
-native bridge unchanged; host validation does not enable the mode, thin boundary polling or
-alter per-opcode work, and the stock runtime still rejects before author loading when the
-epoch capability is absent.
+native bridge unchanged; host validation does not enable the mode, change forced boundary
+polls or alter per-opcode work, and the stock runtime still rejects before author loading
+when the epoch capability is absent.
 
 ## Session-origin integration branch (2026-11-12)
 

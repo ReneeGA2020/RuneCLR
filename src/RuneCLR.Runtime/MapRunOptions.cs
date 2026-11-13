@@ -56,8 +56,9 @@ public sealed record MapRunOptions
             if (ExecutionPolicy != MapExecutionPolicy.RequireInterpreter || PrototypeInstructionBudget is not null)
                 throw new ArgumentException("Callback deadlines require RequireInterpreter and a separate instruction-budget lane.");
             // Clock keeps the original 1/100/1000 set. Epoch additionally accepts a 10,000
-            // boundary-poll interval for performance experiments; the default stays 100 and
-            // the native capability is still required before any author code is opened.
+            // admission poll interval for performance experiments; forced boundary polls are
+            // unchanged, the default stays 100 and the native capability is still required
+            // before any author code is opened.
             bool pollIntervalAllowed = PrototypeDeadlinePollInterval is 1 or 100 or 1000 ||
                 (PrototypeDeadlineMode == MapDeadlineMode.Epoch && PrototypeDeadlinePollInterval == 10_000);
             if (!pollIntervalAllowed)

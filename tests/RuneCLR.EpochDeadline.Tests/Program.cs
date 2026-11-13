@@ -194,6 +194,8 @@ internal static class Program
         yield return ("catch/filter cannot resume a terminated callback", CatchCannotResume);
         yield return ("next good session completes after termination and unloads", NextGoodAfterTermination);
         yield return ("no public pause/escape API is exposed", NoPauseApi);
+        yield return ("epoch 10000 poll passes the factory and reports PollInterval 10000", EpochPoll10000Positive);
+        yield return ("epoch 10000 poll still terminates a long callback with reason 2", EpochPoll10000Expiry);
         yield return ("default epoch period is 10000 microseconds", DefaultPeriod);
         yield return ("clock mode never starts or latches the epoch ticker", ClockKeepsTickerIdle);
         yield return ("epoch ticker diagnostics reset leases and keep the latched period", TickerDiagnostics);
@@ -256,6 +258,37 @@ internal static class Program
         Check(session.Tick(), "clock session failed on a healthy tick");
         var result = session.Stop();
         Check(result.Report.PrototypeDeadline is not null, "clock mode did not report deadline evidence");
+    }
+
+    private static void EpochPoll10000Positive()
+    {
+        if (!DeadlineApi.EpochSupported || !DeadlineApi.NativeEpoch || !DeadlineApi.PrivateBridge)
+            throw new SkipException("native epoch mode is not available on this runtime");
+        using var session = new MapRunner().Start(Package("EpochDeadline.Author.ArithmeticSmall"),
+            Options("Epoch", 10_000, deadlineMs: 1_000, poll: 10_000));
+        Check(session.Tick(), "epoch 10000 poll session failed on a healthy tick");
+        var result = session.Stop();
+        Check(result.Report.Outcome == MapRunOutcome.Completed,
+            "epoch 10000 session did not complete: " + result.Report.Error);
+        var snapshot = result.Report.PrototypeDeadline;
+        Check(snapshot is not null, "epoch 10000 mode did not report deadline evidence");
+        Check(snapshot!.PollInterval == 10_000, "the snapshot reported poll interval " + snapshot.PollInterval);
+        Check(snapshot.Reason == 0, "the healthy epoch 10000 session reported reason " + snapshot.Reason);
+    }
+
+    private static void EpochPoll10000Expiry()
+    {
+        if (!DeadlineApi.EpochSupported || !DeadlineApi.NativeEpoch || !DeadlineApi.PrivateBridge)
+            throw new SkipException("native epoch mode is not available on this runtime");
+        using var session = new MapRunner().Start(Package("EpochDeadline.Author.TickOnlyLong"),
+            Options("Epoch", 10_000, deadlineMs: 50, poll: 10_000));
+        Check(!session.Tick(), "the long callback with poll 10000 was not terminated");
+        var result = session.Stop();
+        Check(result.Report.Outcome == MapRunOutcome.Failed, "the terminated session did not report failure");
+        Check(result.Report.PrototypeDeadline is { } snapshot && snapshot.Reason == 2,
+            "termination was not the deadline reason 2");
+        Check(result.Report.PrototypeDeadline!.PollInterval == 10_000,
+            "the terminated snapshot lost the poll interval");
     }
 
     private static void FirstEpochPositive()
