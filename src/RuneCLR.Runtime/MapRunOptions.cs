@@ -55,7 +55,12 @@ public sealed record MapRunOptions
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(deadline, TimeSpan.Zero);
             if (ExecutionPolicy != MapExecutionPolicy.RequireInterpreter || PrototypeInstructionBudget is not null)
                 throw new ArgumentException("Callback deadlines require RequireInterpreter and a separate instruction-budget lane.");
-            if (PrototypeDeadlinePollInterval is not (1 or 100 or 1000))
+            // Clock keeps the original 1/100/1000 set. Epoch additionally accepts a 10,000
+            // boundary-poll interval for performance experiments; the default stays 100 and
+            // the native capability is still required before any author code is opened.
+            bool pollIntervalAllowed = PrototypeDeadlinePollInterval is 1 or 100 or 1000 ||
+                (PrototypeDeadlineMode == MapDeadlineMode.Epoch && PrototypeDeadlinePollInterval == 10_000);
+            if (!pollIntervalAllowed)
                 throw new ArgumentOutOfRangeException(nameof(PrototypeDeadlinePollInterval));
         }
         if (!Enum.IsDefined(PrototypeDeadlineMode))
