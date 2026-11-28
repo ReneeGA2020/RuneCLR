@@ -10,15 +10,15 @@ explicit metadata/DTO retention and release, and a throwing property outside the
 bounded codec's contract, plus Default-defined closed generic pair/array/list/nest
 shapes whose constructed types are collectible. Optional fresh-process probes
 report real cached-metadata holds, verified sharing with Default, owned options
-and a getter-failure path;
-incomplete collection is reported explicitly, not counted as a passing regression.
+and a getter-failure path. Incomplete collection is reported explicitly, not
+counted as a passing regression.
 No production GC/cache policy or public runtime fix is implied.
 
 Stock Windows x64 .NET 11 acceptance: Release solution build 0 warnings/errors,
 Runtime 163/163 and three SampleHost collections. The optional probe's
-no-serialization/bounded controls collected; owned/equivalent/Default reflection
+no-serialization/bounded controls collected; owned/held/equivalent/Default reflection
 and getter-failure modes explicitly reported incomplete collection (exit 3).
-Version identity and the six observed outcomes are recorded in the guide; this
+Version identity and the seven observed outcomes are recorded in the guide; this
 does not establish an upstream root cause or acceptance for another STJ version.
 
 ## Public admission follow-up (2026-11-27)
