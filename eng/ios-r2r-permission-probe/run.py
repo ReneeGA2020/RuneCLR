@@ -27,7 +27,10 @@ elif phase=='lane':
     if (lane/'receipt.json').exists():raise RuntimeError('preserve lane')
     env=dict(os.environ,SIMCTL_CHILD_PERMISSION_URL='http://127.0.0.1:'+str(server['port'])+'/'+variant,SIMCTL_CHILD_PERMISSION_LANE=name)
     if appVariant=='bundle':env['SIMCTL_CHILD_PERMISSION_BUNDLE']='1'
-    args=['xcrun','simctl','launch','--console'];args+=['--wait-for-debugger'] if debug!='none' else [];args += [sim,BUNDLE]
+    args=['xcrun','simctl','launch']
+    if debug!='none':args+=['--wait-for-debugger','--stdout='+str(lane/'app.stdout.log'),'--stderr='+str(lane/'app.stderr.log')]
+    else:args+=['--console']
+    args += [sim,BUNDLE]
     start=time.time();f=(lane/'console.log').open('w');p=subprocess.Popen(args,cwd=ROOT,env=env,stdout=f,stderr=subprocess.STDOUT)
     pid=None
     for _ in range(400):
@@ -45,10 +48,17 @@ elif phase=='lane':
         timeline.append({'event':'lldb-attach-start','time':time.time()})
         r=run(['xcrun','lldb','--batch','-p',str(pid),'-s',lane/'debug.lldb'],'runs/'+name+'/lldb',timeout=50,check=False)
         timeline.append({'event':'lldb-return','time':time.time(),'exit':r.returncode})
-    try:exitCode=p.wait(timeout=45)
+    try:exitCode=p.wait(timeout=int(os.environ.get('PERMISSION_RUN_TIMEOUT','45')))
     except subprocess.TimeoutExpired:
         run(['xcrun','simctl','terminate',sim,BUNDLE],'runs/'+name+'/terminate-timeout',check=False);exitCode=p.wait(timeout=10);timeline.append({'event':'timeout-terminate','time':time.time()})
     f.close();timeline.append({'event':'simctl-exit','time':time.time(),'exit':exitCode})
+    if debug!='none':
+        for _ in range(100):
+            try:os.kill(pid,0)
+            except ProcessLookupError:break
+            time.sleep(.1)
+        launch=(lane/'console.log').read_text();(lane/'launch.log').write_text(launch)
+        (lane/'console.log').write_text(launch+''.join(q.read_text() for q in [lane/'app.stdout.log',lane/'app.stderr.log'] if q.exists()))
     text=(lane/'console.log').read_text();container=run(['xcrun','simctl','get_app_container',sim,BUNDLE,'data'],'runs/'+name+'/container').stdout.strip();dest=Path(container)/'Documents'/('permission-'+name)
     files={str(x.relative_to(dest)):{'sha256':sha(x),'size':x.stat().st_size} for x in dest.rglob('*') if x.is_file()} if dest.exists() else {}
     write(lane/'receipt.json',{'name':name,'variant':variant,'debug':debug,'appVariant':appVariant,'pid':pid,'timeline':timeline,'env':{k:v for k,v in env.items() if k.startswith('SIMCTL_CHILD_')},'consoleExit':exitCode,'nativePCs':re.findall(r'^SELF_PC .*$',text,re.M),'flags':re.findall(r'^PROCESS_FLAGS .*$',text,re.M),'result':re.findall(r'TRUSTED_UPDATE_(?:SUCCESS|FAILURE)[^\n]*',text),'managedExit':re.findall(r'RUNECLR_EXIT=(-?\d+)',text),'downloadedFiles':files,'dataDirectory':str(dest)})
@@ -56,9 +66,14 @@ elif phase=='lane':
 elif phase=='variant':
     kind=sys.argv[2];sim=json.loads((ROOT/'device.json').read_text())['udid'];app=ROOT/('host/Permission-'+kind+'.app')
     shutil.copytree(ROOT/'host/Permission.app',app)
-    if kind=='bundle':shutil.copytree(ROOT/'serve/adhoc',app/'Payload')
-    if kind in ['gta-true','gta-false']:
-        ent=ROOT/(kind+'.plist');ent.write_bytes(plistlib.dumps({'get-task-allow':kind=='gta-true'}));run(['codesign','--force','--sign','-','--entitlements',ent,app],'sign-'+kind)
+    if kind=='bundle':shutil.copytree(ROOT/'serve/adhoc',app/'Payload') # Retained failed installer control: Payload is reserved by simctl.
+    if kind=='location':
+        probe=ROOT/'probe.location.m';probe.write_text((ROOT/'probe.m').read_text().replace('stringByAppendingPathComponent:@"Payload"','stringByAppendingPathComponent:@"BundledUpdate"'))
+        run(['xcrun','--sdk','iphonesimulator','clang','-target','arm64-apple-ios15.3-simulator','-fobjc-arc','-DINVARIANT_GLOBALIZATION=1','-I'+str(ROOT),ROOT/'main.m',ROOT/'runtime.m',probe,'-L'+str(app),'-lcoreclr','-framework','UIKit','-framework','Foundation','-framework','Security','-Wl,-rpath,@executable_path','-o',app/'TrustedUpdate'],'location-build')
+        shutil.copytree(ROOT/'serve/adhoc',app/'BundledUpdate')
+    if kind in ['gta-true','gta-false','mac-gta-true','mac-gta-false']:
+        key='com.apple.security.get-task-allow' if kind.startswith('mac-') else 'get-task-allow'
+        ent=ROOT/(kind+'.plist');ent.write_bytes(plistlib.dumps({key:kind.endswith('-true')}));run(['codesign','--force','--sign','-','--entitlements',ent,app],'sign-'+kind)
     else:run(['codesign','--force','--sign','-',app],'sign-'+kind)
     run(['codesign','--verify','--deep','--strict',app],'verify-'+kind);run(['codesign','-dvvv','--entitlements',':-',app],'display-'+kind)
     write(ROOT/('inventory-'+kind+'.json'),{str(p.relative_to(app)):{'sha256':sha(p),'size':p.stat().st_size} for p in app.rglob('*') if p.is_file()})
@@ -69,4 +84,9 @@ elif phase=='cleanup':
     sim=json.loads((ROOT/'device.json').read_text())['udid'];run(['xcrun','simctl','terminate',sim,BUNDLE],'cleanup-terminate',check=False);run(['xcrun','simctl','shutdown',sim],'cleanup-shutdown',check=False);run(['xcrun','simctl','delete',sim],'cleanup-delete',check=False)
     srv=json.loads((ROOT/'server.json').read_text());proc=run(['ps','-p',str(srv['pid']),'-o','command='],'cleanup-server-owner',check=False).stdout
     if str(ROOT/'serve.py') in proc:os.kill(srv['pid'],15)
-    run(['xcrun','simctl','list','devices','-j'],'devices-after');run(['ps','-axo','pid,ppid,command'],'processes-after');write(ROOT/'cleanup.json',{'time':time.time(),'simulator':sim,'serverPid':srv['pid'],'serverOwnerMatched':str(ROOT/'serve.py') in proc})
+    run(['xcrun','simctl','list','devices','-j'],'devices-after')
+    procs=subprocess.run(['ps','-axo','pid,ppid,command'],capture_output=True,text=True).stdout
+    (ROOT/'processes-after.log').write_text('\n'.join(l for l in procs.splitlines() if any(v in l for v in [str(ROOT),'Permission.app/TrustedUpdate','Permission-location.app/TrustedUpdate','simctl launch','xcrun lldb']))+'\n')
+    key=ROOT/'package-private.pem'
+    if key.exists():key.unlink()
+    write(ROOT/'cleanup.json',{'time':time.time(),'simulator':sim,'serverPid':srv['pid'],'serverOwnerMatched':str(ROOT/'serve.py') in proc,'ephemeralPackagePrivateKeyRemoved':not key.exists()})
