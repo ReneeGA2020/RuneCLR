@@ -1,3 +1,67 @@
+## Optional epoch callback deadline (2026-11-10, local integration)
+
+The callback deadline keeps Clock as the default. Epoch mode is opt-in and turns
+on a process-wide, refcounted ticker owned by the host library; no external
+ticker or benchmark thread is needed.
+
+~~~csharp
+var options = new MapRunOptions
+{
+    ExecutionPolicy = MapExecutionPolicy.RequireInterpreter,
+    PrototypeCallbackDeadline = TimeSpan.FromSeconds(5),
+    PrototypeDeadlinePollInterval = 100,
+    PrototypeDeadlineMode = MapDeadlineMode.Epoch,        // Clock is the default
+    PrototypeDeadlineEpochPeriodMicros = 10_000           // optional, this is the default
+};
+~~~
+
+Ownership and behavior:
+
+- The first epoch session acquires a shared lease on the internal ticker; later
+  sessions share it. The last release stops and joins the ticker thread. Clock
+  sessions never start, latch or probe the epoch ticker.
+- The host must Stop or Dispose every session. There is no finalizer that
+  releases a forgotten session's lease. Ticker faults and the selected period
+  remain latched for the process; disposing a session does not reset them.
+- The ticker period is process-latched in the native runtime. A conflicting period
+  fails before any author file is opened, and stays rejected even after the last
+  lease is released; restarting with the same period works.
+- Epoch mode requires the additive native capability. Without it the session is
+  refused with PlatformNotSupportedException before author files; Clock keeps the
+  version-1 contract unchanged.
+- A frozen ticker means a running callback never expires: the counter alone cannot
+  detect a stalled host ticker. Only an external watchdog can bound that case, and
+  a watchdog kill is a failed liveness guarantee, not a successful run.
+- Windows x64 local acceptance only; no sandbox, mobile, device or publication
+  claim. Clock remains the zero-ticker baseline with the measured ~6.5 ms cutoff
+  overshoot. Earlier paired experiments measured lower execution cost with
+  Epoch; this integration sanity run is functional evidence, not a new speedup
+  measurement or a causal profile of clock-read cost.
+
+Local acceptance (frozen Release runtime 3126bbc9 + 14 files, layout
+layout-epoch-release-1): tests/RuneCLR.EpochDeadline.Tests reports 23 passed,
+1 skipped and 0 failed. The skipped in-process fault case is covered by four
+executed, passing separate-process arm/wait and fault-during-stop tests.
+eng/verify-epoch-integration.py records 692 inputs and zero drift during its
+run. Full stock verification passes (157/157 including the late-map wrapper),
+private lifecycle passes 156/156, and all four targeted upstream methods pass.
+
+With the production-owned ticker, the 1 s Epoch cutoff takes 1060.7 ms
+(1078.1 ms process CPU), and the 5 s cutoff takes 5258.1 ms (5265.6 ms CPU).
+After Stop: zero leases, zero live workers, maximum one worker. The 100 ms
+sanity samples include interpreter warmup and are not precision measurements.
+
+This runtime base does not include the newer 7cbd reflection-policy v4 or
+session-origin features. Those have separate receipts below; this is not an
+all-features-combined runtime. Clock-v1 execution against a verified old clock
+image was not performed here; legacy compatibility is source-reviewed only.
+
+Evidence: E:/RuneCLR-epoch-integration-evidence-20261110/tests-dw517j and
+review-x3yd/FINAL-RECEIPT-VERDICT.md. runs-sanity.jsonl is a command-plan
+template, not a captured launch record; seal-sanity.json is a post-run input
+inventory, not proof of unchanged inputs during those supplemental runs.
+The 692-input driver's before/after drift check is a separate measured gate.
+Documentation corrections after validation do not extend the run-time seal.
 # Development handoff
 
 ## Automatic MapSession API policy and managed loading (2026-11-02)
