@@ -1,5 +1,57 @@
 # Development handoff
 
+## Suppressed-flow session origin enforcement (2026-11-03, local uncommitted)
+
+The opt-in [session policy](ugc-session-policy.md) now enforces API, reflection
+and managed-loading policy when ordinary managed Task/Thread work suppresses
+ExecutionContext flow, and refuses the required mode when the runtime cannot
+bind the origin-scan capability. This is a local acceptance of an uncommitted
+runtime experiment, not a published runtime.
+
+- Runtime worktree E:/runtime-session-origin-20261103 stays at
+  7cbdad39669188c1f49f0a41216829d9a9005591 with five uncommitted sources
+  (reflection policy, ILLink descriptors, assemblynative.cpp/.hpp,
+  qcallentrypoints.cpp). Source manifest
+  E:/RuneCLR-session-origin-evidence-20261103/runtime-impl-l12z-20261103/source-manifest.json
+  sha256 5805d37f01c596e034d094fec01c6427c9965e819feae7c40e9490b9695b6a05 is
+  verified exactly: base and head, no extras, no deletions, every hash, and each
+  entry differs from the base commit.
+- Fresh Checked outputs used by the replay: CoreLib
+  16e368134f0291710202d3d1d3050e13641ead8292464fc1fb8ca5c663d41866,
+  coreclr c2a612f71108c49aa8d8971d5f31224860cbd5f57783365314666351b4e2b85f,
+  corerun 5d06f43620d40a248b9806f3068d2fa6068b2186ef02d391a80feabdaf595edc,
+  clrjit 850a065c7831e9c08b372509553f7d4a35a0045480de89c7d8267bc3974c4f1a,
+  clrinterpreter 786c202bb655df12d45fdfc5de189fe24d6caac9ab0c95c2afd98b49abad978f.
+- The private layout is composed, not shipped: the build's Core_Root-like
+  privatedir (facades and native outputs), a host from the worktree .dotnet, and a
+  read-only copy of Microsoft.NETCore.App.deps.json. The driver requires the
+  layout coreclr.dll, clrjit.dll, clrinterpreter.dll, corerun.exe and CoreLib to
+  equal the fresh build outputs, so a copied layout cannot pass.
+- eng/verify-runtime-session-origin.py --expect-fixed passes 15 mode checks with
+  398 input pins and zero drift: normal/suppressed Thread and Task, compiled
+  helper, hidden and inlined author frames, retirement, conflicting owners,
+  17-deep foreign-ALC saturation (leaf refused with System.NotSupportedException),
+  disposal under a live author frame, capability on/off, Map and HostContract
+  gates on/off, post-latch toggle, and invalid option combinations.
+- Interpreter evidence: the author OriginScript:ChildProbe() and the session
+  scripts are interpreter-compiled with no "JIT compiled SessionOrigin.Author."
+  line at all, while eleven SessionOrigin.Compiled.OriginHooks members are JIT
+  compiled. Logs: interp-proof-final.stdout.log and session-origin-proof-final.jit
+  under E:/RuneCLR-session-origin-evidence-20261103/session-origin-modes-dw517j-20261103.
+- Bounded compatibility on the same layout: reflection 123 groups (stock and
+  disabled controls included), required-interpreter Runtime 156/156 (the 157
+  figure only exists through the verify.ps1 late-map wrapper), and the four
+  targeted upstream methods.
+- The origin-scan switch is read once when RuneCLRReflectionPolicy initializes
+  during runtime startup. A switch-off process must set it before the runtime
+  starts (runtimeconfig configProperties); AppContext.SetSwitch from Main is too
+  late and leaves the capability latched on.
+- Still open and explicitly not covered: native walker status 2 (no thread,
+  aborted walk, unmaterialisable owner) has no executable injection; the
+  compiled-only suppressed child has no author frame (its reflected probe
+  currently escapes and is recorded as a boundary, not required); unmanaged
+  entry, escaped delegates, AOT/mobile and whole-process all-load coverage.
+
 ## Automatic MapSession API policy and managed loading (2026-11-02)
 
 The opt-in [session-policy increment](ugc-session-policy.md) adds an opt-in
