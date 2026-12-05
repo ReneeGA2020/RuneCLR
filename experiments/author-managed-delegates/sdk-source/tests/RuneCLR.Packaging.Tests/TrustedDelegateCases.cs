@@ -52,7 +52,7 @@ internal static class TrustedDelegateCases
         yield return ("Trusted delegate rejects mismatched handler signatures and unsafe construction IL", InvalidHandlerAndIl);
         yield return ("Trusted delegate default-deny and exact include exceptions preserve policy diagnostics", PolicyRules);
         yield return ("Trusted delegate constructor, Invoke and signature dependency excludes remain effective", DependencyRules);
-        yield return ("Trusted delegate route keeps native, PInvoke and author-defined delegates rejected", UnsafeAuthor);
+        yield return ("Trusted delegate route keeps native and PInvoke rejected", UnsafeAuthor);
         yield return ("Trusted delegate metadata does not enable independent type-token options", IndependentOptions);
         yield return ("Retained provider evidence and scalar policy do not root retired provider or author contexts", EvidenceRetirement);
     }
@@ -155,12 +155,12 @@ internal static class TrustedDelegateCases
     {
         using var f = new Fixture();
         Reject(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(f.Author(), [f.Evidence.AssemblyIdentity], Contract, Allow, [f.Evidence]), "author/private");
-        // Even when its simple name and shape are identical, an author-supplied TypeDef receives no grant.
+        // Local TypeDefs are proven independently, never by granting author bytes provider authority.
         var fake = Compile("TrustedDelegateAuthor", """
             public delegate System.Threading.Tasks.Task<bool> Local<T>(object sender, T value);
             public static class Entry { static System.Threading.Tasks.Task<bool> H(object s, object v) => null; public static Local<object> Make() => H; }
             """, [CoreLib]);
-        Reject(() => f.Validate(fake));
+        f.Validate(fake);
         // Identity mismatch is not resolved by a matching type name.
         var wrong = Compile("DifferentProvider", ProviderSource, [CoreLib]);
         var evidence = TrustedDelegateProvider.Create(wrong, DelegateName);

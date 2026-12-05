@@ -1,0 +1,2 @@
+PROVIDER GameCore.BaseType.FuncTime GameCore, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null 49b48604f0890df5b380df98974e5af940c0825235edfb76c52bca871e714b6d
+PROVIDER Events.TriggerEventHandle`1 Events, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null 84fea4e6021c1d71211064ffe4baeb098fce40a54765fb17ee712930b7774e7b

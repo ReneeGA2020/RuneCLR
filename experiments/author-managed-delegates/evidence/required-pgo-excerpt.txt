@@ -1,0 +1,80 @@
+*** START PGO Data, max index = 910 ***
+@@@ codehash 0xF1C76AA0 methodhash 0xF5F2C84F ilSize 0x00000029 records 0x00000002
+MethodName: Events.remove_Changed
+Signature: instance void  (class Notice)
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+Schema InstrumentationKind 65 ILOffset 7 Count 1 Other 0
+1
+@@@ codehash 0x1B83C646 methodhash 0x019258FB ilSize 0x00000013 records 0x00000001
+MethodName: Events.Raise
+Signature: instance void  ()
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+2
+@@@ codehash 0xF1C76AA0 methodhash 0xD37D915D ilSize 0x00000029 records 0x00000002
+MethodName: Events.add_Changed
+Signature: instance void  (class Notice)
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+Schema InstrumentationKind 65 ILOffset 7 Count 1 Other 0
+1
+@@@ codehash 0xC60BC551 methodhash 0x03BEDAF3 ilSize 0x00000007 records 0x00000001
+MethodName: Events..ctor
+Signature: instance void  ()
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+@@@ codehash 0x8517366F methodhash 0xB17DBF4A ilSize 0x0000000E records 0x00000001
+MethodName: Entry.Ref
+Signature: int32  (int32&,int32&)
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+@@@ codehash 0xC3606082 methodhash 0xD5999B98 ilSize 0x00000002 records 0x00000001
+MethodName: Container`1[System.Int32].Echo
+Signature: !0  (!0)
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+@@@ codehash 0x0D3086EB methodhash 0xB62F4A13 ilSize 0x0000001E records 0x00000001
+MethodName: Entry.Open
+Signature: generic class Transform`1<!!0>  ()
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+@@@ codehash 0xC3606082 methodhash 0xAFC95DF8 ilSize 0x00000002 records 0x00000001
+MethodName: Entry.Identity
+Signature: generic !!0  (!!0)
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+3
+@@@ codehash 0x8161EAB9 methodhash 0x46505252 ilSize 0x00000018 records 0x00000001
+MethodName: Entry.Closure
+Signature: class Unary  (int32)
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+@@@ codehash 0x198416B0 methodhash 0xF1D5B959 ilSize 0x00000004 records 0x00000001
+MethodName: Derived.Get
+Signature: instance int32  (int32)
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+@@@ codehash 0xC60BC551 methodhash 0x77BB1190 ilSize 0x00000007 records 0x00000001
+MethodName: Receiver..ctor
+Signature: instance void  ()
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+@@@ codehash 0xC60BC551 methodhash 0x42E26006 ilSize 0x00000007 records 0x00000001
+MethodName: Derived..ctor
+Signature: instance void  ()
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1
+@@@ codehash 0x8264D798 methodhash 0x001BAE4A ilSize 0x0000000F records 0x00000001
+MethodName: Entry.Check
+Signature: void  (bool)
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+17
+@@@ codehash 0xAA5F5FC1 methodhash 0x01E8CCAD ilSize 0x00000004 records 0x00000001
+MethodName: Entry.Target
+Signature: int32  (int32)
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+4
+@@@ codehash 0x5BBEAD8F methodhash 0xB17DA752 ilSize 0x000002BD records 0x00000001
+MethodName: Entry.Run
+Signature: int32  ()
+Schema InstrumentationKind 65 ILOffset 0 Count 1 Other 0
+1

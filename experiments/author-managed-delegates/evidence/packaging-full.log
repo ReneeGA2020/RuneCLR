@@ -1,0 +1,427 @@
+PASS Controlled compiler emits a real multi-source script without executing it
+PASS Compiler output is deterministic and contains no PDB
+PASS Compiler diagnostics use real one-based source labels despite #line
+FAIL Compiler rejects unsafe and does not return partial assemblies: System.InvalidOperationException: Unsafe rejection lacks an actionable C# diagnostic.
+   at Check.Assert(Boolean condition, String message) in E:\RuneCLR\.cindy-worktrees\bold-wozniak\experiments\author-managed-delegates\sdk-source\tests\RuneCLR.Packaging.Tests\Fixtures.cs:line 28
+   at CompilerCases.UnsafeRejected() in E:\RuneCLR\.cindy-worktrees\bold-wozniak\experiments\author-managed-delegates\sdk-source\tests\RuneCLR.Packaging.Tests\CompilerCases.cs:line 110
+   at Program.<Main>$(String[] args) in E:\RuneCLR\.cindy-worktrees\bold-wozniak\experiments\author-managed-delegates\sdk-source\tests\RuneCLR.Packaging.Tests\Program.cs:line 18
+PASS Authors cannot reference assemblies outside the approved profile
+PASS Regular C# rejects author #r and #load directives
+PASS Compiler rejects invalid source labels and duplicate files
+PASS Compiler bounds source count, total text and diagnostic output
+PASS Missing approved references produce actionable diagnostics
+PASS Compiler accepts modern syntax from the selected SDK without a C# 12 cap
+PASS IL intake reads full identities without loading the submitted assembly
+PASS IL intake rejects metadata names that could escape or break package paths
+PASS IL intake accepts the initial direct-contract entry profile
+PASS IL intake rejects an empty image
+PASS IL intake rejects a truncated PE header
+PASS IL intake rejects a truncated PE section
+PASS IL intake bounds input size before metadata processing
+PASS IL intake preserves missing-file I/O errors
+PASS IL intake rejects the mixed-mode flag even on an otherwise managed fixture
+PASS IL intake rejects author-marked native entry points
+PASS IL intake rejects a managed-native directory header mutation
+PASS IL intake rejects an author-marked native CLR vtable directory
+PASS IL intake rejects PInvoke method metadata
+PASS IL intake rejects InternalCall method metadata
+PASS IL intake rejects native method implementations
+PASS IL intake rejects an invalid method RVA
+PASS IL intake rejects an IL method missing its body
+PASS IL intake rejects an out-of-bounds fat method body
+PASS IL intake rejects an exception region beyond the method body
+PASS Entry intake rejects a different approved contract identity
+PASS Entry intake rejects unsupported inherited implementations
+PASS Entry intake rejects abstract classes before execution
+PASS Entry intake requires a public no-argument constructor
+PASS Entry intake rejects an obviously malformed callback return signature
+PASS Versioned manifest roundtrips and retains collectible lifecycle
+PASS Manifest host interface fields run the host-contract check on load
+PASS Manifest host interface fields reject an unlisted OnStart call
+PASS Manifest rejects a host interface without allowed methods
+PASS Canonical content identity ignores array order and its own hash field
+PASS Versioned reader rejects unknown and duplicate properties
+PASS Versioned fields cannot downgrade to the trusted legacy reader
+PASS Versioned packages bind the real host contract identity without image hash equality
+PASS Versioned reader bounds manifest bytes
+PASS Package rejects unsupported format, API and input profiles
+PASS Package requires producer and input identities
+PASS Package requires consistent entry, dependency and file declarations
+PASS Package rejects duplicate paths and provenance inputs
+PASS Package rejects noncanonical and escaping content paths
+PASS Package detects extra and missing physical files
+PASS Package detects changed file bytes and manifest content identities
+PASS Versioned package cannot include the shared host contract
+PASS Versioned runtime snapshot cannot be bypassed by record with modifications
+PASS Versioned runtime revalidates a changed manifest before each session
+PASS Source to versioned package runs and unloads across successive sessions
+PASS Modern C# source packages execute and retire with the existing UGC policy
+PASS Same source produces identical package identities independent of output path
+PASS Raw IL import preserves bytes and runs through the same versioned loader
+PASS Changed files are rejected and the next valid session still succeeds
+PASS Compilation errors publish no package and existing outputs are preserved
+PASS Input and reference snapshots survive later operator file changes
+PASS Version-distinct private dependencies stay isolated in source and IL packages
+PASS Undeclared transitive dependencies fail intake before publication
+PASS A packaged author exception cleans up, unloads and permits the next package
+PASS Package build records the host interface and allowed methods
+PASS Package build rejects an OnStart call outside the allowed methods
+PASS Package build rejects a later callback outside the allowed methods
+PASS Package build requires both host interface fields
+PASS Compiled host-contract package opens and runs OnStart
+PASS Compiled host-contract package charges from OnStart
+PASS Compiled host-contract package destroys an entity from OnStart
+PASS Compiled host-contract package reads MapId from OnStart
+PASS Compiled host-contract package rejects the MapId property name
+PASS Compiled host-contract package reads MapId from a later callback
+PASS Imported host-contract IL reads MapId from a later callback
+PASS Imported host-contract IL rejects the MapId property name
+PASS Compiled host-contract package releases a stored entity
+PASS Compiled host-contract package runs a later callback
+PASS Compiled score rules package runs without IMapContext
+PASS Compiled host-contract package returns an int from a later callback
+PASS Compiled host-contract package passes the host and an int
+PASS Compiled host-contract package passes only an int
+PASS Compiled host-contract package returns an int with the host
+PASS Compiled host-contract package calls a private assembly from a later callback
+PASS Compiled host-contract package lets a private assembly read MapId
+PASS Compiled host-contract package lets a private assembly charge
+PASS Compiled host-contract package lets a private assembly spawn
+PASS Compiled host-contract package lets a private assembly destroy
+PASS Compiled host-contract package lets a private assembly log
+PASS Imported host-contract IL lets a private assembly log
+PASS Imported host-contract IL lets a private assembly destroy
+PASS Imported host-contract IL lets a private assembly spawn
+PASS Imported host-contract IL lets a private assembly charge
+PASS Imported host-contract IL lets a private assembly read MapId
+PASS Compiled host-contract package lets one private assembly call another
+PASS Compiled host-contract package lets a second private assembly log
+PASS Compiled host-contract package lets a second private assembly read MapId
+PASS Compiled host-contract package lets a second private assembly charge
+PASS Compiled host-contract package lets a second private assembly destroy
+PASS Compiled host-contract package returns an entity from a second private assembly
+PASS Imported host-contract IL returns an entity from a second private assembly
+PASS Imported host-contract IL lets a second private assembly destroy
+PASS Imported host-contract IL lets a second private assembly charge
+PASS Imported host-contract IL lets a second private assembly read MapId
+PASS Compiled host-contract package rejects a second private spawn
+PASS Imported host-contract IL rejects a second private spawn
+PASS Imported host-contract IL lets a second private assembly log
+PASS Compiled host-contract package lets a private assembly call the entry
+PASS Compiled host-contract package constructs an author type
+PASS Compiled host-contract package rejects a framework constructor
+PASS Compiled host-contract package constructs a private assembly type
+PASS Imported host-contract IL opens and returns an int
+PASS Imported host-contract IL returns an int with the host
+PASS Imported host-contract IL passes only an int
+PASS Imported host-contract IL passes the host and an int
+PASS Imported host-contract IL runs a later callback
+PASS Imported host-contract IL constructs an author type
+PASS Imported host-contract IL constructs a private type
+PASS Imported host-contract IL lets one private assembly call another
+PASS Imported host-contract IL runs OnStart
+PASS Imported host-contract IL charges from OnStart
+PASS Imported host-contract IL destroys an entity from OnStart
+PASS Imported host-contract IL reads MapId from OnStart
+PASS Imported host-contract IL releases a stored entity
+PASS Imported host-contract IL calls a private assembly
+PASS Imported host-contract IL rejects a framework constructor
+PASS Imported host-contract IL lets a private assembly call the entry
+PASS Operator CLI compiles a host-contract package
+PASS Operator CLI rejects a framework constructor
+PASS Operator CLI imports a host-contract assembly
+PASS Operator CLI import rejects a framework constructor
+PASS Operator CLI compiles a private dependency
+PASS Operator CLI imports a private dependency
+PASS Operator CLI validates a host-contract package
+PASS Operator CLI rejects a tampered host-contract manifest
+PASS Operator CLI rejects a changed host-contract file
+PASS Operator CLI rejects an extra host-contract file
+PASS Operator CLI rejects a partial host-contract pair
+PASS Operator CLI rejects unknown arguments
+PASS Operator CLI rejects a repeated or blank allowed method
+PASS Operator CLI rejects a non-source file
+PASS Operator CLI rejects a deeply nested source
+PASS Operator CLI rejects a linked source directory
+PASS Operator CLI rejects an oversized source directory
+PASS Operator CLI rejects an unknown option
+PASS Operator CLI rejects a compiler error
+PASS Operator CLI rejects a file that is not an assembly
+PASS Operator CLI rejects a missing entry type
+PASS Operator CLI reads MapId from OnStart
+PASS Operator CLI imports a MapId read
+PASS Operator CLI rejects the MapId property name
+PASS Operator CLI import rejects the MapId property name
+PASS Operator CLI compiles two private dependencies
+PASS Operator CLI imports two private dependencies
+PASS Operator CLI rejects a changed private dependency
+PASS Operator CLI rejects a private dependency identity
+PASS Operator CLI rejects a linked package file
+PASS Operator CLI rejects a deeply nested package
+PASS Operator CLI rejects a spoofed entry assembly
+PASS Operator CLI rejects an oversized entry
+PASS Operator CLI rejects an unsupported package format
+PASS Operator CLI rejects an unsupported producer input kind
+PASS Operator CLI rejects empty producer references
+PASS Operator CLI rejects a missing host contract reference
+PASS Operator CLI rejects a blank package id
+PASS Operator CLI rejects a blank producer tool
+PASS Operator CLI rejects an escaping entry path
+PASS Operator CLI rejects an entry path segment that ends with a dot
+PASS Operator CLI rejects an entry that is not a DLL
+PASS Operator CLI rejects a file list that omits the entry
+PASS Operator CLI rejects an entry hash that disagrees with the file list
+PASS Operator CLI rejects an escaping dependency path
+PASS Operator CLI rejects a dependency that is not a managed assembly
+PASS Operator CLI rejects a dependency that spoofs a framework name
+PASS Operator CLI rejects a dependency that duplicates the entry
+PASS Operator CLI rejects a dependency declared as the host contract
+PASS Operator CLI rejects two dependencies with the same identity
+PASS Operator CLI rejects a missing dependency file
+PASS Operator CLI rejects a blank producer tool version
+PASS Operator CLI rejects empty producer sources
+PASS Operator CLI rejects empty producer compiler identities
+PASS Operator CLI rejects a repeated producer compiler name
+PASS Operator CLI rejects a repeated producer source name
+PASS Operator CLI rejects a repeated producer reference name
+PASS Operator CLI rejects two host contract references
+PASS Operator CLI rejects a producer source digest that is not SHA-256
+PASS Operator CLI rejects a blank producer source name
+PASS Operator CLI rejects a non-canonical reference identity
+PASS Operator CLI rejects a repeated package path
+PASS Operator CLI rejects a missing entry file
+PASS Operator CLI rejects an unsupported package API version
+PASS Operator CLI rejects an unsupported package input profile
+PASS Operator CLI rejects an entry path segment that ends with a space
+PASS Operator CLI rejects an empty entry path segment
+PASS Operator CLI rejects an entry path that contains a backslash
+PASS Operator CLI rejects an entry path that contains a colon
+PASS Operator CLI rejects an entry path that contains a question mark
+PASS Operator CLI rejects an entry path that contains a tab
+PASS Operator CLI rejects an entry path segment that is a dot
+PASS Operator CLI rejects a content hash that is not SHA-256
+PASS Operator CLI rejects an entry hash that is not SHA-256
+PASS Operator CLI rejects a file list digest that is not SHA-256
+PASS Operator CLI rejects an oversized package id
+PASS Capability profile rejects Object.GetType available in fixed references
+PASS Capability profile rejects Type.GetType available in fixed references
+PASS Capability profile rejects Activator available in fixed references
+PASS Capability profile rejects GC available in fixed references
+PASS Capability profile rejects Environment available in fixed references
+PASS Capability profile rejects reflection available in fixed references
+PASS Capability profile rejects Task available in fixed references
+PASS Capability profile rejects delegate invocation available in fixed references
+PASS Capability profile rejects forbidden calls in unused helpers and constructors
+PASS Capability profile rejects forbidden signature-only and generic argument types
+PASS Capability profile rejects unsafe pointer IL because SecurityAction is not approved
+PASS Capability profile rejects a pointer signature without executing it
+PASS Capability profile rejects an author ref struct because IsByRefLikeAttribute is not approved
+PASS Capability profile rejects unsafe function-pointer IL because SecurityAction is not approved
+PASS Capability profile rejects finalizers, module initializers and ThreadStatic state
+PASS Capability profile rejects threading and IO even with explicit wider references
+PASS Capability profile rejects synthetic calli IL without executing it
+PASS Capability profile rejects synthetic jmp IL without executing it
+PASS Capability profile rejects synthetic localloc IL without executing it
+PASS Capability profile rejects synthetic ldtoken IL without executing it
+PASS Source capability rejection publishes no output and permits a safe recovery package
+PASS Raw IL capability rejection publishes no output
+PASS Capability inspection covers unused private dependency methods
+PASS Loader rejects forbidden entry IL after all content hashes are recomputed
+PASS Loader rejects forbidden private IL after all content hashes are recomputed
+PASS Capability profile cannot downgrade to the previous unrestricted input profile
+PASS Capability inspection rejects a framework reference with a spoofed public-key token
+PASS Capability inspection binds private references by full identity instead of simple name
+PASS Allowed collections, arithmetic and author exceptions retain clean session lifecycle
+PASS An author constructor runs before OnStart and the session still retires
+PASS An author static constructor runs before OnStart and the session still retires
+PASS A throwing author constructor fails before OnStart and the next package still runs
+PASS A throwing author static constructor fails before OnStart and the next package still runs
+PASS Generic, nested, abstract, internal and inherited entry shapes are rejected before run
+PASS Parameterized constructors and overloaded, explicit, or generic callbacks are rejected before run
+PASS A throwing instance field initializer fails before OnStart, and a static field initializer runs only once touched
+PASS A throwing OnStart keeps the log, releases the entity, and the next package still runs
+PASS An entry that does not implement IMapScript is rejected before run
+PASS A throwing OnTick keeps the earlier log and the next package still runs
+PASS A throwing OnStop is reported on its own and still releases the entity
+PASS Custom delegates and async OnStart are rejected before run
+PASS An author exception filter runs, handles the failure, and the next package still runs
+PASS The cooperative API budget stops a second log but not a computation loop
+PASS Schedule, resource, and posted-event APIs are rejected before run
+PASS Remaining schedule, work, and resource accessors are rejected before run
+PASS A Signal subscription is rejected because Action is not approved
+PASS The approved MapId accessor runs and the next package still runs
+PASS An author Charge call spends the cooperative budget and the next package still runs
+PASS An author DestroyEntity releases the entity and the next package still runs
+PASS Destroying an unknown entity fails before OnStart and the next package still runs
+PASS A blank or overlong entity name fails before OnStart and the next package still runs
+PASS A null or overlong log fails before OnStart and the next package still runs
+PASS A second log or entity at the host limit fails and the next package still runs
+PASS A caught host log limit still stops the session and the next package still runs
+PASS A caught host entity limit still stops the session and the next package still runs
+PASS OnStop runs after a caught entity limit but cannot log and the next package still runs
+PASS An empty OnStop after a caught entity limit adds no OnStop error and the next package still runs
+PASS A latched log limit is raised again from OnStop but not from an empty OnStop
+PASS A latched entity limit blocks SpawnEntity in OnStop and the next package still runs
+PASS A latched log limit blocks SpawnEntity in OnStop and the next package still runs
+PASS Reading MapId in OnStop after a latched log limit adds no OnStop error and the next package still runs
+PASS A caught log limit in OnStart skips OnTick and the next package still runs
+PASS A caught log limit on the first tick skips the next tick and the next package still runs
+PASS A caught log limit is appended after an author tick failure and the next package still runs
+PASS A non-positive Charge fails before OnTick and the next package still runs
+PASS An author Charge of int.MaxValue exceeds the callback budget before OnTick and the next package still runs
+PASS The cooperative budget refills for OnStart, OnTick, and OnStop
+PASS A refilled callback budget still rejects an overspend on the next tick
+PASS OnTick observes the host tick index and duration
+PASS TickCount 0 runs OnStart and OnStop without calling OnTick
+PASS A negative TickCount is rejected before the author runs
+PASS A zero TickDuration is rejected before the author runs
+PASS A negative TickDuration is rejected before the author runs
+PASS The default MapRunOptions run three 50 millisecond ticks
+PASS An entity spawned in OnStart is destroyed on the first tick and the second destroy fails
+PASS Session completion releases an entity the author did not destroy
+PASS A caught second destroy does not stop the session
+PASS Destroying one entity leaves the other for session completion
+PASS OnStop can destroy an entity spawned in OnStart
+PASS A second destroy in OnStop keeps the completed tick
+PASS An empty log string is stored
+PASS A log of one space is stored unchanged
+PASS An entity name of one space is rejected
+PASS A log of exactly 2048 characters is stored
+PASS Host contract Echo is approved before loading
+PASS Host contract rejects Object.ToString before loading
+PASS Host contract rejects an OnStart parameter that is not the host interface
+PASS Host contract rejects an interface method that is not allowed
+PASS Host contract allows a same-assembly helper
+PASS Host contract allows a declared private helper
+PASS Host contract rejects a private helper call outside the interface
+PASS Host contract rejects a private helper that was not supplied
+PASS Host contract allows a private helper to call the entry
+PASS Host contract rejects a BCL call reached through the entry
+PASS Host contract constructs an author type
+PASS Host contract constructs a private assembly type
+PASS Host contract rejects a BCL call inside a private constructor
+PASS Host contract lets one private assembly call another
+PASS Host contract rejects a BCL call reached through a second private assembly
+PASS Host contract rejects a framework constructor
+PASS Host contract checks a later host-and-int callback
+PASS Host contract rejects a BCL call in a later callback
+PASS Host contract ignores an unsupported public method
+PASS Host contract checks a later callback into a private assembly
+PASS Host contract rejects a BCL call reached from a later private callback
+PASS Shared policy preserves framework type/member and field decisions
+PASS Shared policy snapshots script and host member identities
+PASS Shared policy rejects identity spoofing and invalid operations
+PASS IL and reflection share declaration signatures and denial decisions
+PASS Reflection probe roundtrips an IL-approved DTO and calls author ABC
+PASS Reflection probe rejects file access before creating a file
+PASS Reflection probe checks property accessors before side effects
+PASS Reflection probe checks constructors and fields before side effects
+PASS Reflection probe validates constructed generic arguments
+PASS Reflection probe checks declaring type instead of reflected type
+PASS Reflection probe refuses unchecked polymorphic dispatch
+PASS Reflection probe refuses delegate creation and open generic invocation
+PASS Reflection probe does not root retired script metadata
+PASS Default allow and default deny apply when no rule matches
+PASS Assembly selectors match a simple name or one complete identity
+PASS Namespace selectors honor exact boundaries and optional subtrees
+PASS Nested type names are compared to the declaring type, not the namespace
+PASS Type include with member exclude closes only the named member
+PASS Broad exclude with a narrow include reopens exactly one member
+PASS Equal specificity excludes and rule order does not change decisions
+PASS Signature rules select one overload and honor static and generic slots
+PASS Property accessors are matched as their accessor methods
+PASS Session-owned targets are allowed by the flag only, never by assembly name
+PASS Malformed rules and invalid target shapes fail closed
+PASS Rule collections are snapshotted at construction
+PASS Denial reasons name the winner and stay bounded
+PASS Structural references never become invocation, construction or metadata rights
+PASS Structural references come only from a strict descendant include
+PASS A matching namespace/type conjunction keeps the type and its container reachable
+PASS An included member cannot use an excluded signature type
+PASS Malformed and incomplete identities fail closed
+PASS Signature snapshots deep-copy parameter strings
+PASS Malformed target signatures fail closed under default allow
+PASS A redundant namespace qualifier does not weaken an equal-type exclude
+PASS Compiled IL admits one included method and rejects siblings, construction and fields
+PASS Compiled IL requires reference permission for signature types
+PASS Reflection probe shares rule decisions and refuses before side effects
+PASS Default allow does not bypass intake, signature or delegate envelopes
+PASS Long-lived rule policies do not retain a retired author context
+PASS Exact full-identity matching is stage-specific for IL and runtime targets
+PASS Constructed generic declaring targets and signatures agree between IL and reflection
+PASS Selector validation rejects wildcards, empty segments and blank names but keeps declaration names
+PASS Default deny needs explicit BCL and contract references for a custom policy
+PASS Grouped opcode catalog matches runtime OpCodes key/name/operand for all 226 entries
+PASS Grouped opcode catalog is complete, duplicate-free and prefix-consistent
+PASS Grouped and external routes admit static and instance Action; legacy rejects the same bytes
+PASS Grouped and external routes admit Action<T> and Func<T>; legacy rejects the same bytes
+PASS Grouped and external routes reject IntPtr field and return signatures
+PASS Grouped and external routes reject an Action-like non-delegate constructor
+PASS Grouped and external routes reject a delegate constructor token used by call
+PASS Grouped and external routes reject conv.i in place of the ldftn delegate target
+PASS Grouped and external routes reject delegate construction reached by a short branch
+PASS Grouped and external routes reject delegate construction reached by a switch target
+PASS Grouped and external routes reject delegate construction on an exception-region boundary
+PASS Author P/Invoke is rejected by structural intake before the delegate route
+PASS Grouped route denies a delegate to a BCL method outside the supplied policy
+PASS External public admission accepts method groups, closures and virtual BCL delegates
+PASS External delegate opt-in does not implicitly allow type tokens or reserved assembly names
+PASS External default-deny delegate admission needs explicit framework dependencies
+PASS External delegate target rules reopen one exact method and deny its sibling with rule diagnostics
+PASS External policy can deny a standard delegate constructor despite the structural exception
+PASS External admission rejects native signatures, custom delegates, PInvoke and InternalCall under default allow
+PASS External admission rejects spoofed BCL identity and malformed known delegate constructors
+PASS External static admission never loads images or runs author initializers or callbacks
+PASS External intake and capability checks share an owned image snapshot
+PASS Trusted provider definitions admit generic Task<bool> delegates without loading provider or author
+PASS Trusted metadata supports closed generic methods and instance managed handlers
+PASS Trusted provider evidence snapshots bytes and exposes full identity and hash
+PASS Trusted evidence rejects nondelegate types, missing names and conflicting provider identities
+PASS Trusted provider cannot be reclassified as author private or impersonated by author
+PASS Trusted delegate signature and generic arguments must match actual provider metadata
+PASS Trusted delegate rejects mismatched handler signatures and unsafe construction IL
+PASS Trusted delegate default-deny and exact include exceptions preserve policy diagnostics
+PASS Trusted delegate constructor, Invoke and signature dependency excludes remain effective
+PASS Trusted delegate route keeps native and PInvoke rejected
+PASS Trusted delegate metadata does not enable independent type-token options
+PASS Retained provider evidence and scalar policy do not root retired provider or author contexts
+PASS Constant arrays and array collection expressions do not require reflection tokens
+PASS Initializer RVA carrier requires a raw valuetype field signature
+PASS Managed ref calls and numeric conversion remain admissible
+PASS Optimized local-address native conversion is rejected without execution
+PASS Initializer exception does not grant ordinary field or method tokens
+PASS Rectangular: numeric, reference, generic and managed-ref element access
+PASS Rectangular: complete assembly identity and exact target-policy name
+PASS Rectangular: element references still obey the supplied API policy
+PASS Rectangular: nonzero metadata bounds remain rejected without loading
+PASS Rectangular: trusted delegates retain exact rank matching
+PASS Rectangular: primitive owners reject same-name untrusted CLI root
+PASS CreateSpan: constant primitives, local enum and custom collection builder
+PASS CreateSpan: byte pointer-based lowering remains a separate denied case
+PASS CreateSpan: explicit target API denial still wins
+PASS CreateSpan: consumer removal cannot expose a field handle
+PASS CreateSpan: repeated field token cannot escape
+PASS CreateSpan: ordinary fields remain denied
+PASS CreateSpan: method tokens remain denied
+PASS CreateSpan: mutable RVA fields remain denied
+PASS CreateSpan: out-of-image RVA remains denied
+PASS CreateSpan: section-truncated RVA remains denied
+PASS CreateSpan: exact raw generic method signature required
+PASS CreateSpan: same-name untrusted BCL identities remain denied
+PASS CreateSpan: same-assembly wrong return type remains denied
+PASS CreateSpan: same-assembly wrong parameter type remains denied
+PASS CreateSpan: branch entry at consumer remains denied
+PASS CreateSpan: branch entry inside operand remains denied
+PASS CreateSpan: wrong generic argument remains denied
+PASS CreateSpan: data size must be a whole number of elements
+PASS CreateSpan: exception/filter boundary at consumer remains denied
+PASS Author delegate: static constructors and Invoke admitted by required host route
+PASS Author delegate: generic, event, closure, virtual and ref/out C# admitted
+PASS Author delegate: strict and standard-only gates retain their scope
+PASS Author delegate: dangerous signatures, PInvoke and function pointers rejected
+PASS Author delegate: forged metadata and native constructor signatures rejected
+PASS Author delegate: arbitrary addresses, wrong IL, branches and constructor calls rejected
+PASS Author delegate: exact target, constructor and signature API policies remain effective
+PASS Author delegate: reflection and native callback brokers stay denied by actual product policy
+PASS Author delegate: normal method reference variance uses proven managed types
+422/423 packaging tests passed

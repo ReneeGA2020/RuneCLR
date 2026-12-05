@@ -3761,7 +3761,7 @@ internal static class PipelineCases
     private static string RepositoryRoot()
     {
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-            if (File.Exists(Path.Combine(directory.FullName, "RuneCLR.slnx"))) return directory.FullName;
+            if (File.Exists(Path.Combine(directory.FullName, "tools", "RuneCLR.PackageTool", "RuneCLR.PackageTool.csproj"))) return directory.FullName;
         throw new InvalidOperationException("Repository root was not found from the test output.");
     }
 

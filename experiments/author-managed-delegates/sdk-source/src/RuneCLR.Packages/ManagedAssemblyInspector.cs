@@ -147,6 +147,21 @@ public static class ManagedAssemblyInspector
 
     private static void ValidateMethods(PEReader pe, MetadataReader metadata, bool allowPInvoke = false)
     {
+        // Runtime-implemented methods are legitimate only on a fully proven managed delegate.
+        // This structural allowance does not grant API or pointer capabilities.
+        var delegateMethods = new HashSet<MethodDefinitionHandle>();
+        var decoder = new TrustedDelegateProvider.Decoder(metadata, DefinitionIdentity(metadata));
+        foreach (var handle in metadata.TypeDefinitions)
+        {
+            if (allowPInvoke) break; // Trusted framework native delegate declarations retain their own contract.
+            var type = metadata.GetTypeDefinition(handle);
+            if (type.BaseType.IsNil) continue;
+            var parent = decoder.Type(type.BaseType);
+            if (parent.Kind != TrustedDelegateProvider.NodeKind.Named || parent.Name != "System.MulticastDelegate" ||
+                !TrustedDelegateProvider.IsBcl(parent.Assembly)) continue;
+            _ = TrustedDelegateProvider.ReadDefinition(metadata, decoder, handle);
+            foreach (var method in type.GetMethods()) delegateMethods.Add(method);
+        }
         // Touch type/member strings and row ownership as well as method bodies; PEReader alone is lazy.
         foreach (var typeHandle in metadata.TypeDefinitions)
         {
@@ -175,6 +190,7 @@ public static class ManagedAssemblyInspector
             var isNativeRuntime = allowPInvoke &&
                 (method.ImplAttributes & MethodImplAttributes.InternalCall) != 0 &&
                 (method.ImplAttributes & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.Native;
+            if (delegateMethods.Contains(handle)) continue;
             if (!isNativeRuntime &&
                 ((method.ImplAttributes & MethodImplAttributes.CodeTypeMask) != MethodImplAttributes.IL ||
                 (method.ImplAttributes & (MethodImplAttributes.Unmanaged | MethodImplAttributes.ForwardRef)) != 0))

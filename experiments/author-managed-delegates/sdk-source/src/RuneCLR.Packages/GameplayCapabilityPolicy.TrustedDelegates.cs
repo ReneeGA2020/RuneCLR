@@ -10,6 +10,7 @@ public static partial class GameplayCapabilityPolicy
     /// <summary>Opt-in author intake with standard BCL delegates and selected actual definitions from
     /// host-controlled trusted framework bytes. The host must bind each provider's recorded hash and
     /// full identity to its real shared assembly; metadata itself does not authenticate a provider.
+    /// Also supports structurally proven author-defined managed delegates in this image.
     /// Strict and standard-only entry points do not enable this optional capability.</summary>
     public static void ValidateWithTrustedManagedDelegates(ReadOnlyMemory<byte> image,
         IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
@@ -81,7 +82,7 @@ public static partial class GameplayCapabilityPolicy
 
         private void DemandEvidenceType(Node node)
         {
-            node.CheckSafe(int.MaxValue);
+            node.CheckSafe(int.MaxValue, int.MaxValue);
             if (node.Kind == NodeKind.Named)
             {
                 ValidateAssembly(node.Assembly);
@@ -129,12 +130,15 @@ public static partial class GameplayCapabilityPolicy
                 throw Invalid("Trusted delegate handler generic method arguments do not match.");
             var resolved = shape.Substitute(typeArguments, methodArguments);
             foreach (var part in resolved.Types) DemandEvidenceType(part);
-            return resolved with { Header = 0x20, Arity = 0 };
+            return resolved with { Arity = 0 };
         }
 
-        private void ValidateTrustedHandler(EntityHandle handle, MethodShape invoke)
+        private void ValidateTrustedHandler(EntityHandle handle, MethodShape invoke, bool virtualLoad, bool authorConstructor)
         {
-            if (!invoke.Same(Handler(handle)))
+            var handler = Handler(handle);
+            if (virtualLoad && (handler.Header & 0x20) == 0)
+                throw Invalid("ldvirtftn requires an instance managed handler.");
+            if (!invoke.Same(handler with { Header = 0x20 }) && !(authorConstructor && AuthorHandlerCompatible(invoke, handler)))
                 throw Invalid("Trusted delegate handler signature does not match the substituted Invoke definition (exact signatures required).");
         }
     }

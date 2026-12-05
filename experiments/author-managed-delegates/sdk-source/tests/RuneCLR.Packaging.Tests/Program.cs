@@ -1,9 +1,11 @@
+if (args.Length > 0 && args[0] == "--required") return AuthorDelegateExecution.Run(args);
+if (args.Length == 2 && args[0] == "--providers") return AuthorDelegateExecution.VerifyProviders(args[1]);
 var cases = CompilerCases.Cases().Concat(IntakeCases.Cases()).Concat(ManifestCases.Cases())
     .Concat(PipelineCases.Cases()).Concat(CapabilityCases.Cases()).Concat(HostContractCapabilityCases.Cases())
     .Concat(ApiAccessCases.Cases()).Concat(ApiRuleCases.Cases()).Concat(OpcodeCatalogCases.Cases())
     .Concat(GroupedDelegateCapabilityCases.Cases()).Concat(ExternalHostAdmissionCases.Cases()).Concat(TrustedDelegateCases.Cases())
     .Concat(InitializerCapabilityCases.Cases()).Concat(RectangularArrayCapabilityCases.Cases())
-    .Concat(SpanInitializerCapabilityCases.Cases()).ToArray();
+    .Concat(SpanInitializerCapabilityCases.Cases()).Concat(AuthorDelegateCases.Cases()).ToArray();
 var failed = 0;
 if (args.Length > 0)
 {

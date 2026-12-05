@@ -1,0 +1,28 @@
+{
+  "runtimeLockSha256": "59602d2205d984ebd9b554299a0a130d39d71bb826aeac3437043a7847c8b752",
+  "runtimeFiles": [
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\out\\runtime\\coreclr.dll",
+      "sha256": "48289d63f3b326f60ab787620ab7c07d364b47359572884f4f9693fff2fac85c"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\out\\runtime\\clrinterpreter.dll",
+      "sha256": "6b861fc7c8296b9af30512dc6003150eb34c664a4f07fb1bdc70cae6ab19d975"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\out\\runtime\\System.Private.CoreLib.dll",
+      "sha256": "e9a94ae013b06c702114cd62c0689026e1c50e0fe1d1b02d8cd124bc3285a875"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\out\\runtime\\corerun.exe",
+      "sha256": "57da722102d06165cc86f00d1261039f131ebddfe528302b162b1bad1a9e593f"
+    }
+  ],
+  "net9Refs": "C:/Program Files/dotnet/packs/Microsoft.NETCore.App.Ref/9.0.23/ref/net9.0",
+  "sdk": "D:/RuneCLR-master-integration-20261201/two-baseline-convergence-20261204/toolchain/sdk-12.0.100-alpha.1.26557.102/dotnet.exe",
+  "authorSha256": "ff95cafee3dedb0e01414e6bd377c176fd812563bd2d8c6da6d28a40780bffbc",
+  "productPolicySha256": "1ec1715bf3dd9a1d076b5d345a2f7c4999c8cd27e24f257700a92fb8e3529619",
+  "providerSha256": "b88f686d1e31d61fdedd1a0d9b82d7eeee0f043d95fd76a10e973df212521ca4",
+  "runtimeSourceCommit": "234c0b7a90f8ecc33829f1fa17384ea42ae3d3a8",
+  "runtimeFileCount": 200
+}

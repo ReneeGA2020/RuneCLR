@@ -1,0 +1,5 @@
+FAIL Compiler rejects unsafe and does not return partial assemblies: System.InvalidOperationException: Unsafe rejection lacks an actionable C# diagnostic.
+   at Check.Assert(Boolean condition, String message) in E:\RuneCLR\.cindy-worktrees\bold-wozniak\experiments\author-managed-delegates\out\unchanged-sdk-source\tests\RuneCLR.Packaging.Tests\Fixtures.cs:line 28
+   at CompilerCases.UnsafeRejected() in E:\RuneCLR\.cindy-worktrees\bold-wozniak\experiments\author-managed-delegates\out\unchanged-sdk-source\tests\RuneCLR.Packaging.Tests\CompilerCases.cs:line 110
+   at Program.<Main>$(String[] args) in E:\RuneCLR\.cindy-worktrees\bold-wozniak\experiments\author-managed-delegates\out\unchanged-sdk-source\tests\RuneCLR.Packaging.Tests\Program.cs:line 17
+0/1 packaging tests passed

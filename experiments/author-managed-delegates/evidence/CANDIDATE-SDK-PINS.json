@@ -1,0 +1,87 @@
+{
+  "dll": {
+    "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\out\\candidate\\RuneCLR.Packages.dll",
+    "sha256": "1420e91a27f8a1ff7b4e7bf48ea990a65286e4909675182d8c16c794560c298c"
+  },
+  "pdb": {
+    "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\out\\candidate\\RuneCLR.Packages.pdb",
+    "stamp": 3866902339,
+    "sha256": "78e29e48a7647137e4e88a8af68542e3865cf0f62b12b4cd803882c3721281a7",
+    "guid": "c907d8d3-ffee-4641-8f43-87e9f5907ec6"
+  },
+  "sourcePdbAndCandidateMatched": true,
+  "sources": [
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\ApiAccessPolicy.cs",
+      "sha256": "cd607ac9408d5b3684cd02bbf246723a4d7b37384ce2e011e7373f6b92338e31"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\ApiAccessRules.cs",
+      "sha256": "3c1912abf160e2109f6cc9e6f970cb8734f16eb3608268167e0ac347aacfa881"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\AssemblyInfo.cs",
+      "sha256": "6bfe778b864894e6ef0d473ee73b6eac30dba9c18dce8c10497bd7814c1e52cb"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\GameplayApiAccessPolicy.cs",
+      "sha256": "93c736e84090f265b2e1bef64a015d17075404b76991954938a8ee80524a5c97"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\GameplayCapabilityOpcodes.cs",
+      "sha256": "7b11f5f8ea3a00b1982515a059fb299dddf5d68369ca94cfc6a2c66f5d0420f9"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\GameplayCapabilityPolicy.AuthorDelegates.cs",
+      "sha256": "4de3492a9187d807d5d77449ca80ae37b6849d75910d711b736700a9c4dfcb20"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\GameplayCapabilityPolicy.cs",
+      "sha256": "8cec00a7cce06af8bc591c95f8b1ebb1411ae6f8eb362e5fc87c15b431ae687d"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\GameplayCapabilityPolicy.ExternalHost.cs",
+      "sha256": "6556904b60186c9ac0c27a185766eaea66f2f0d82f5aa79bdc42f399eb704181"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\GameplayCapabilityPolicy.TrustedDelegates.cs",
+      "sha256": "60bba21936823c8d1e2d8ee1674824f5a5f3d596bd941fb0c5982b741ed2de5b"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\HostContractValidation.cs",
+      "sha256": "c46523eb313dc09a3f0ce50564859806b512059a62e4c9c08a31132b3b9e40bd"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\ManagedAssemblyInspector.cs",
+      "sha256": "b51963634d9f7c71e7ec175db530b61a0c69b0cc6980536b1d4fa0eae0415800"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\PackageManifestIO.cs",
+      "sha256": "3392f6a6922d420967cd4e0132f91842d4b2a38dad40454899549110231e86de"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\PackageModels.cs",
+      "sha256": "389ec3e472240b80be318fb3255eaf346965a9425c357fe349c8a5ebf05a928e"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\PackageValidation.cs",
+      "sha256": "876be053fc5224cd7c8d93f5f5285ed314f10dd73d508e7a0b94d6b9f113689f"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\TrustedDelegateProvider.cs",
+      "sha256": "69bf6312c9716f78284dff3c4d893e5276735abfaf7db6aea5af630404f5c447"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\obj\\Release\\net12.0\\RuneCLR.Packages.GlobalUsings.g.cs",
+      "sha256": "6711eb064ff0c485ed5d42c6780bcf3936bd5f9f99d2594b997f0bb46d57980d"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\obj\\Release\\net12.0\\.NETCoreApp,Version=v12.0.AssemblyAttributes.cs",
+      "sha256": "61678a7bd19f60d227cd3f23fdd801a609ba3f05d770793ab0ad5c54db97616b"
+    },
+    {
+      "path": "E:\\RuneCLR\\.cindy-worktrees\\bold-wozniak\\experiments\\author-managed-delegates\\sdk-source\\src\\RuneCLR.Packages\\obj\\Release\\net12.0\\RuneCLR.Packages.AssemblyInfo.cs",
+      "sha256": "545cda1723d00a3a229e777c309ebf9b44cbf7baf0a9b80cc28b24f35391bfa5"
+    }
+  ]
+}

@@ -243,7 +243,9 @@ public static partial class GameplayCapabilityPolicy
             {
                 var method = metadata.GetMethodDefinition(handle);
                 CheckBlob(method.Signature);
-                CheckSignature(method.DecodeSignature(this, null));
+                decodingDelegateConstructor = delegateConstructorTokens.Contains(MetadataTokens.GetToken(handle));
+                try { CheckSignature(method.DecodeSignature(this, null)); }
+                finally { decodingDelegateConstructor = false; }
                 if (metadata.GetString(method.Name) == "Finalize") throw Invalid("Author finalizers are unsupported.");
                 if (metadata.GetString(metadata.GetTypeDefinition(method.GetDeclaringType()).Name) == "<Module>")
                     throw Invalid("Module initializers and global module methods are unsupported.");
@@ -266,6 +268,7 @@ public static partial class GameplayCapabilityPolicy
                 var declaring = Type(member.Parent);
                 var name = Identifier(member.Name);
                 ValidateTrustedMember(member, name);
+                ValidateAuthorMember(member, name);
                 ApiMethodSignature? methodShape = null;
                 if (member.GetKind() == MemberReferenceKind.Method)
                 {
@@ -285,6 +288,8 @@ public static partial class GameplayCapabilityPolicy
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.MethodSpec); row++)
             {
                 var method = metadata.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle(row));
+                if (delegateConstructorTokens.Contains(MetadataTokens.GetToken(method.Method)))
+                    throw Invalid("Managed delegate constructors cannot be generic MethodSpecs.");
                 CheckBlob(method.Signature);
                 _ = method.DecodeSignature(this, null);
             }
@@ -519,11 +524,13 @@ public static partial class GameplayCapabilityPolicy
         private HashSet<int> CollectManagedDelegateConstructors()
         {
             var tokens = new HashSet<int>();
+            CollectAuthorDelegates(tokens);
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
                 if (member.GetKind() != MemberReferenceKind.Method || Identifier(member.Name) != ".ctor") continue;
-                if (!IsTrustedStandardDelegate(member.Parent) && !CollectTrustedDelegateConstructor(handle, member)) continue;
+                if (!IsTrustedStandardDelegate(member.Parent) && !CollectTrustedDelegateConstructor(handle, member) &&
+                    !CollectAuthorDelegateConstructor(handle, member)) continue;
                 decodingDelegateConstructor = true;
                 MethodSignature<Shape> signature;
                 try { signature = member.DecodeMethodSignature(this, null); }
@@ -541,9 +548,7 @@ public static partial class GameplayCapabilityPolicy
             return tokens;
         }
 
-        /// <summary>Supported scope: trusted standard BCL delegate types only. Author-defined delegates
-        /// stay on the strict path (their IntPtr constructor signature is rejected), which is deliberate
-        /// for this slice rather than an unproven custom-type acceptance.</summary>
+        /// <summary>Recognizes the fixed standard BCL delegate set independently of author definitions.</summary>
         private bool IsTrustedStandardDelegate(EntityHandle parent)
         {
             if (parent.Kind is not (HandleKind.TypeReference or HandleKind.TypeSpecification)) return false;
@@ -691,7 +696,7 @@ public static partial class GameplayCapabilityPolicy
                             throw Invalid($"Delegate construction at IL offset {start} is a branch/switch target.");
                         if (trustedConstructors.TryGetValue(token, out var trustedConstructor))
                             ValidateTrustedHandler(MetadataTokens.EntityHandle(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(
-                                bytes.AsSpan(start - 4, 4))), trustedConstructor);
+                                bytes.AsSpan(start - 4, 4))), trustedConstructor, previousValue == 0xFE07, authorConstructorTokens.Contains(token));
                         foreach (var region in regions)
                         {
                             if (region.TryOffset < 0 || region.TryLength < 0 || region.HandlerOffset < 0 || region.HandlerLength < 0 ||
