@@ -5,7 +5,7 @@ var cases = CompilerCases.Cases().Concat(IntakeCases.Cases()).Concat(ManifestCas
     .Concat(ApiAccessCases.Cases()).Concat(ApiRuleCases.Cases()).Concat(OpcodeCatalogCases.Cases())
     .Concat(GroupedDelegateCapabilityCases.Cases()).Concat(ExternalHostAdmissionCases.Cases()).Concat(TrustedDelegateCases.Cases())
     .Concat(InitializerCapabilityCases.Cases()).Concat(RectangularArrayCapabilityCases.Cases())
-    .Concat(SpanInitializerCapabilityCases.Cases()).Concat(AuthorDelegateCases.Cases()).ToArray();
+    .Concat(SpanInitializerCapabilityCases.Cases()).Concat(StaticByteSpanCapabilityCases.Cases()).Concat(AuthorDelegateCases.Cases()).ToArray();
 var failed = 0;
 if (args.Length > 0)
 {

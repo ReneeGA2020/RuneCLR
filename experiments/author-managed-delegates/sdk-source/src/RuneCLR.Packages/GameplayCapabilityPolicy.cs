@@ -205,6 +205,7 @@ public static partial class GameplayCapabilityPolicy
 
         internal void Validate()
         {
+            CollectStaticByteSpanConstructors();
             var definition = metadata.GetAssemblyDefinition();
             var ownName = metadata.GetString(definition.Name);
             if (!allowSessionAssemblyNames && Reserved(ownName)) throw Invalid($"Author assembly '{ownName}' spoofs a framework or host assembly name.");
@@ -251,15 +252,16 @@ public static partial class GameplayCapabilityPolicy
                     throw Invalid("Module initializers and global module methods are unsupported.");
                 if (method.RelativeVirtualAddress == 0) continue;
                 var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+                ImmutableArray<Shape> bodyLocals = [];
                 if (!body.LocalSignature.IsNil)
                 {
                     var locals = metadata.GetStandaloneSignature(body.LocalSignature);
                     CheckBlob(locals.Signature);
-                    _ = locals.DecodeLocalSignature(this, null);
+                    bodyLocals = locals.DecodeLocalSignature(this, null);
                 }
                 foreach (var region in body.ExceptionRegions)
                     if (region.Kind == ExceptionRegionKind.Catch) _ = Type(region.CatchType);
-                CheckInstructions(body.GetILBytes()!, delegateConstructorTokens, body.ExceptionRegions);
+                CheckInstructions(body.GetILBytes()!, delegateConstructorTokens, body.ExceptionRegions, bodyLocals);
             }
             foreach (var handle in metadata.MemberReferences)
             {
@@ -273,9 +275,12 @@ public static partial class GameplayCapabilityPolicy
                 if (member.GetKind() == MemberReferenceKind.Method)
                 {
                     decodingDelegateConstructor = delegateConstructorTokens.Contains(MetadataTokens.GetToken(handle));
+                    decodingStaticByteSpanConstructor = staticByteSpanConstructors.Contains(MetadataTokens.GetToken(handle));
+                    if (decodingStaticByteSpanConstructor && !provenStaticByteSpanConstructors.Contains(MetadataTokens.GetToken(handle)))
+                        throw Invalid("Unconsumed static byte-span pointer constructor metadata is unsupported.");
                     MethodSignature<Shape> signature;
                     try { signature = member.DecodeMethodSignature(this, null); }
-                    finally { decodingDelegateConstructor = false; }
+                    finally { decodingDelegateConstructor = false; decodingStaticByteSpanConstructor = false; }
                     CheckSignature(signature);
                     methodShape = new(signature.ReturnType.SignatureName,
                         signature.ParameterTypes.Select(type => type.SignatureName).ToImmutableArray(),
@@ -288,7 +293,7 @@ public static partial class GameplayCapabilityPolicy
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.MethodSpec); row++)
             {
                 var method = metadata.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle(row));
-                if (delegateConstructorTokens.Contains(MetadataTokens.GetToken(method.Method)))
+                if (delegateConstructorTokens.Contains(MetadataTokens.GetToken(method.Method)) || staticByteSpanConstructors.Contains(MetadataTokens.GetToken(method.Method)))
                     throw Invalid("Managed delegate constructors cannot be generic MethodSpecs.");
                 CheckBlob(method.Signature);
                 _ = method.DecodeSignature(this, null);
@@ -469,7 +474,9 @@ public static partial class GameplayCapabilityPolicy
         }
         public Shape GetSZArrayType(Shape elementType) => elementType with { EncodedName = elementType.SignatureName + "[]" };
         public Shape GetByReferenceType(Shape elementType) => elementType with { EncodedName = elementType.SignatureName + "&" };
-        public Shape GetPointerType(Shape elementType) => throw Invalid("Pointer signatures are unsupported.");
+        public Shape GetPointerType(Shape elementType) => decodingStaticByteSpanConstructor && elementType.SignatureName == "System.Void"
+            ? elementType with { EncodedName = "System.Void*" }
+            : throw Invalid("Pointer signatures are unsupported.");
         public Shape GetFunctionPointerType(MethodSignature<Shape> signature) => throw Invalid("Function-pointer signatures are unsupported.");
         public Shape GetGenericInstantiation(Shape genericType, ImmutableArray<Shape> typeArguments) =>
             genericType with { EncodedName = genericType.SignatureName + "<" + string.Join(",", typeArguments.Select(type => type.SignatureName)) + ">" };
@@ -581,7 +588,7 @@ public static partial class GameplayCapabilityPolicy
             return size >= 0;
         }
 
-        private void CheckInstructions(byte[] bytes, HashSet<int> delegateConstructors, ImmutableArray<ExceptionRegion> regions)
+        private void CheckInstructions(byte[] bytes, HashSet<int> delegateConstructors, ImmutableArray<ExceptionRegion> regions, ImmutableArray<Shape> locals)
         {
             // Pass 1: collect branch/switch targets so a newobj can never be reached by a jump.
             var branchTargets = new HashSet<int>();
@@ -627,6 +634,9 @@ public static partial class GameplayCapabilityPolicy
             var offset = 0;
             ushort previousValue = 0;
             var previousEnd = -1;
+            var previousStart = -1;
+            var beforePreviousStart = -1;
+            var thirdPreviousStart = -1;
             while (offset < bytes.Length)
             {
                 var start = offset;
@@ -680,6 +690,12 @@ public static partial class GameplayCapabilityPolicy
                         _ = Type(handle);
                     }
                 }
+                if (size == 4 && opcode.Operand is OperandType.InlineMethod or OperandType.InlineTok)
+                {
+                    var spanToken = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
+                    if (staticByteSpanConstructors.Contains(spanToken))
+                        CheckStaticByteSpanConstruction(bytes, value, start, offset + size, thirdPreviousStart, beforePreviousStart, previousStart, spanToken, branchTargets, regions, locals);
+                }
                 // Any instruction carrying a method/token operand is checked against the admitted set.
                 if (delegateConstructors.Count != 0 && size == 4 &&
                     GameplayCapabilityOpcodes.ByValue.TryGetValue(value, out var guarded) &&
@@ -710,6 +726,9 @@ public static partial class GameplayCapabilityPolicy
                         }
                     }
                 }
+                thirdPreviousStart = beforePreviousStart;
+                beforePreviousStart = previousStart;
+                previousStart = start;
                 previousEnd = offset + size;
                 previousValue = value;
                 offset += size;

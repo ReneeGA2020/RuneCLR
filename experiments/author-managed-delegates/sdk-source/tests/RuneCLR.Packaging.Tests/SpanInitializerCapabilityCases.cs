@@ -13,7 +13,7 @@ internal static class SpanInitializerCapabilityCases
     public static IEnumerable<(string Name, Action Run)> Cases()
     {
         yield return ("CreateSpan: constant primitives, local enum and custom collection builder", Normal);
-        yield return ("CreateSpan: byte pointer-based lowering remains a separate denied case", PointerLowering);
+        yield return ("CreateSpan: bounded byte lowering is admitted by static byte-span proof", PointerLowering);
         yield return ("CreateSpan: explicit target API denial still wins", TargetPolicy);
         yield return ("CreateSpan: consumer removal cannot expose a field handle", () => Mutant("escape"));
         yield return ("CreateSpan: repeated field token cannot escape", () => Mutant("repeat"));
@@ -88,8 +88,7 @@ internal static class SpanInitializerCapabilityCases
                 public static class Control { public static {{type}} Run() {
                     System.ReadOnlySpan<{{type}}> values=[({{type}})1,({{type}})2,({{type}})3,({{type}})4]; return values[1]; } }
                 """);
-            var error=Check.Throws<InvalidDataException>(()=>Validate(image));
-            Check.Assert(error.Message.Contains("Pointer signatures",StringComparison.Ordinal),error.Message);
+            Validate(image);
         }
     }
     private static void TargetPolicy()
