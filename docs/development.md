@@ -1,3 +1,40 @@
+## Callback deadline Epoch vs Clock (2026-11-10, local uncommitted)
+
+The independently reviewed campaign-6 compares both modes on one private
+Windows x64 Release image (runtime HEAD 3126bbc9 plus 14 frozen source files;
+source manifest c58f4a10...). This is local experimental evidence, not published
+runtime support, and does not extend the published 7cbdad39 reflection receipt.
+
+- Inputs: 1382 files frozen before launch, per-run argv/cwd/environment recorded
+  before spawn, zero drift during the run. This handoff was edited afterwards;
+  the original run seal is time-bounded. Native sources and binaries are unchanged.
+- Fifteen paired replicates per kernel/poll: the 10 ms high-resolution Epoch
+  ticker reduces wall time by about 7.5% on arithmetic and 12.3% on mixed,
+  with lower process CPU (1.39 vs 1.50 s; 0.91 vs 1.03 s respectively).
+  Actual tick spacing is about 10.51 ms: outside the strict 5% dilation band,
+  but within the user's approximately twofold coarse-timeout tolerance.
+- Measured Epoch cutoff overshoot: about 18 ms at 100 ms, 57-65 ms at 1 s,
+  and 256-259 ms at 5 s. Clock overshoot is about 6.5-6.8 ms.
+- The 1 ms spin ticker reduces wall time by 6.4-12.2% at matched tick latency,
+  but arithmetic process CPU rises to about 2.8 s from 1.5 s per session.
+  Its 5 s cutoff is about 5016 ms; tick spacing is not a hard wall-clock guarantee.
+- Four sessions, one shared ticker, seven replicates: Epoch 10 ms takes 2536 ms
+  wall / 7906 ms CPU versus Clock 2708 ms wall / 8531 ms CPU.
+- Catch/filter, constructor, bounded cleanup, two terminations followed by a good
+  session, and both ALC unload tickets pass. The frozen-ticker watchdog actually
+  kills the process after 10 s: this demonstrates missing runtime liveness,
+  not successful runtime recovery. Owner-attributed native interpreter counters
+  and a computed non-null golden establish work equivalence; no trace is claimed.
+- Earlier campaign-1..5 results are exploratory/superseded and are not pooled
+  with campaign-6. No causal attribution to clock reads alone is established.
+
+Recommendation: retain opt-in 10 ms Epoch for further integration under coarse
+deadline tolerance; retain Clock as the default and fallback. Ticker progress
+is a host responsibility. No mobile, AOT, global interruption or sandbox claim.
+
+Evidence: E:/RuneCLR-epoch-evidence-20261110/RESULT-reviewed.md;
+campaign-6/; review-x3yd/AUDIT-CAMPAIGN6.md (15/15 independent checks).
+
 # Development handoff
 
 ## Automatic MapSession API policy and managed loading (2026-11-02)
