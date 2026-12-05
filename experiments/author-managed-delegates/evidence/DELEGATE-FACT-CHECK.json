@@ -1,0 +1,37 @@
+{
+  "schema": "runeclr-selected-delegate-policy-facts/v1",
+  "scope": "Current selected CLIENT ordinary required author route; not the old strict standalone Validate API and not trusted-company ordinary/JIT placement",
+  "selectedSdkAndPdb": {
+    "path": "E:\\NE\\ServerNew\\.cindy-worktrees\\noble-lovelace\\out\\client-view19\\DELEGATE-SDK-SOURCE-PINS.json",
+    "sha256": "af8923aa85892b866a33de27ce89423856eb7492e8bcb1b23b5f9bee7024d5a7"
+  },
+  "hostPolicy": {
+    "path": "E:\\NE\\ServerNew\\.cindy-worktrees\\noble-lovelace\\out\\layout\\WasiCore\\RuneClrClient\\AuthorFileAccessPolicy.cs",
+    "sha256": "1ec1715bf3dd9a1d076b5d345a2f7c4999c8cd27e24f257700a92fb8e3529619"
+  },
+  "admission": {
+    "path": "E:\\NE\\ServerNew\\.cindy-worktrees\\noble-lovelace\\out\\layout\\WasiCore\\RuneClrClient\\AuthorAdmissionService.cs",
+    "sha256": "2c50609de3c47324af44ccc0b62a77349284e92d3f9749aadeaa8f1a7a0d90d7"
+  },
+  "manifest": {
+    "path": "E:\\NE\\ServerNew\\.cindy-worktrees\\noble-lovelace\\out\\client-view19\\client-product09\\Win\\manifest.json",
+    "sha256": "f3677d6576de8dcb67dad425c782c61ebf4d1cdafb1a2f9739826c1ccca40542"
+  },
+  "existingComponentEvidence": {
+    "path": "E:\\NE\\ServerNew\\.cindy-worktrees\\noble-lovelace\\out\\integration16\\CLIENT-DELEGATE-COMPONENT03.json",
+    "sha256": "ff3725c70596f9f865e819aaba806054fbf1737ce08b43f4c7100455b6448a9e"
+  },
+  "facts": {
+    "route": "ValidateWithTrustedManagedDelegates(bytes, privateIds, contractIdentity, policy??normalPolicy, hostProviderEvidence, true, false)",
+    "standardDelegates": "Action (0..16 args), Func (0..16 args plus TResult), EventHandler/EventHandler<T>, Predicate<T>, Comparison<T>, Converter<TIn,TOut>; compiler-known managed ctor shape+ldftn/ldvirtftn/control-flow restrictions",
+    "frameworkCustomDelegates": "Exact host manifest declarations Events.TriggerEventHandle1 and GameCore.BaseType.FuncTime, proven from actual approved provider bytes/full identity/hash",
+    "authorCustomDelegateDefinitions": "Still unsupported on strict method-definition signature scan because generated .ctor(object, IntPtr) does not receive standard/provider constructor exception; even a pure managed Invoke signature is not generally implemented",
+    "combineRemove": "No denial in selected AuthorFileAccessPolicy and no intrinsic pointer-signature obstruction for normal Delegate.Combine/Remove; ordinary event +=/-= execution observed. Standalone direct Combine/Remove product matrix not separately verified",
+    "dynamicInvoke": "Explicitly denied by AuthorFileAccessPolicy for System.Delegate/System.MulticastDelegate",
+    "createDelegateReflection": "Delegate.CreateDelegate and MethodInfo.CreateDelegate/reflection member brokers denied; expression Compile denied",
+    "native": "Author PInvoke/function pointers/pointer/IntPtr or UIntPtr general signatures/unmanaged conventions remain rejected; managed delegate construction exception is not permission for native callbacks",
+    "lifetime": "Static event audit proof gap is separate from delegate admission; do not equate unknown lifetime evidence with actual leaked instances"
+  },
+  "noNewProductRun": true,
+  "noRuleChange": true
+}

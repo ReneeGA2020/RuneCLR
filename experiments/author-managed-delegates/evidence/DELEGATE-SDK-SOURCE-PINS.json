@@ -1,0 +1,41 @@
+{
+  "sources": [
+    {
+      "documentAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+      "sha256": "7b11f5f8ea3a00b1982515a059fb299dddf5d68369ca94cfc6a2c66f5d0420f9",
+      "path": "D:\\RuneCLR-resume-20261201\\headless-runtime-restoration-20261204\\continuation-owner-20261204\\api-camera-gui-next\\net12-owner\\sdk-source\\src\\RuneCLR.Packages\\GameplayCapabilityOpcodes.cs"
+    },
+    {
+      "documentAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+      "sha256": "0d0ae5540f20ddcb8dff38adea153314f9898343753e028155ade07c9987cc96",
+      "path": "D:\\RuneCLR-resume-20261201\\headless-runtime-restoration-20261204\\continuation-owner-20261204\\api-camera-gui-next\\net12-owner\\sdk-source\\src\\RuneCLR.Packages\\GameplayCapabilityPolicy.cs"
+    },
+    {
+      "documentAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+      "sha256": "6556904b60186c9ac0c27a185766eaea66f2f0d82f5aa79bdc42f399eb704181",
+      "path": "D:\\RuneCLR-resume-20261201\\headless-runtime-restoration-20261204\\continuation-owner-20261204\\api-camera-gui-next\\net12-owner\\sdk-source\\src\\RuneCLR.Packages\\GameplayCapabilityPolicy.ExternalHost.cs"
+    },
+    {
+      "documentAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+      "sha256": "6f24e54e44a7f4b4718fc669e8ec3b4b1aeb13431c6398bde6ad590c50be9632",
+      "path": "D:\\RuneCLR-resume-20261201\\headless-runtime-restoration-20261204\\continuation-owner-20261204\\api-camera-gui-next\\net12-owner\\sdk-source\\src\\RuneCLR.Packages\\GameplayCapabilityPolicy.TrustedDelegates.cs"
+    },
+    {
+      "documentAlgorithm": "8829d00f-11b8-4213-878b-770e8597ac16",
+      "sha256": "4242c14acd2d1bc4a69d1adf2b60d24f9853e6e65605bed57738d0a14e0fad94",
+      "path": "D:\\RuneCLR-resume-20261201\\headless-runtime-restoration-20261204\\continuation-owner-20261204\\api-camera-gui-next\\net12-owner\\sdk-source\\src\\RuneCLR.Packages\\TrustedDelegateProvider.cs"
+    }
+  ],
+  "selectedSdk": {
+    "sha256": "eb076924a224c573ff9c405f7f8fc9f3fb0a16d8a25be756344cef114f6cb94d",
+    "path": "E:\\NE\\ServerNew\\.cindy-worktrees\\noble-lovelace\\out\\client-view19\\client-product09\\Win\\RuneCLR\\app\\sdk\\RuneCLR.Packages.dll"
+  },
+  "sourcePdbAndSelectedImageMatched": true,
+  "productStarted": false,
+  "pdb": {
+    "stamp": 2480249908,
+    "sha256": "08ee2d6fb4315aeb9874971644c0f48229432adc9865c049220222ae6a633047",
+    "path": "D:\\RuneCLR-resume-20261201\\headless-runtime-restoration-20261204\\continuation-owner-20261204\\api-camera-gui-next\\net12-owner\\sdk-build01\\artifacts\\bin\\RuneCLR.Packages\\release\\RuneCLR.Packages.pdb",
+    "guid": "52a8533a-5acf-47db-bfb1-bc7d4dc4025a"
+  }
+}

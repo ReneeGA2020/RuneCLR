@@ -1,0 +1,279 @@
+{
+  "copiedFiles": [
+    {
+      "path": "Directory.Build.props",
+      "sha256": "4f2cf7722796b1d39721076c8a61c413c38ae2f48e8697edca11bdef235dfbbb"
+    },
+    {
+      "path": "samples/ScoreGame.Contracts/IScoreRules.cs",
+      "sha256": "9cbd5ff59ca5ccdad2a6538fedb952ce497fd69fafe38fd5e0de9c1a9bbb6938"
+    },
+    {
+      "path": "samples/ScoreGame.Contracts/ScoreGame.Contracts.csproj",
+      "sha256": "79e703caaf1d50c8644ef6351b25dbd14819d7a9f0690c6c883a9799c699ef57"
+    },
+    {
+      "path": "src/RuneCLR.Abstractions/IMapScript.cs",
+      "sha256": "7f34de93d387838a7aeeffcdef7f5d8c70d0a962214a73b60ae0742c8f6cd6de"
+    },
+    {
+      "path": "src/RuneCLR.Abstractions/RuneCLR.Abstractions.csproj",
+      "sha256": "8d654c44b7bebb6b31a9f2f606927f45b5072193adc4eef8cce3f3cf3b278df3"
+    },
+    {
+      "path": "src/RuneCLR.Compiler/CompilationModels.cs",
+      "sha256": "0deb79c9e3c4cdf892c563f4a148bb6f52dcc9294a4d9484b710df49581094e2"
+    },
+    {
+      "path": "src/RuneCLR.Compiler/PackageBuilder.cs",
+      "sha256": "6391b217b70d60643aa1c2d01cffdb644757c91d33851037fd6829fceb0809d6"
+    },
+    {
+      "path": "src/RuneCLR.Compiler/ReferenceProfile.cs",
+      "sha256": "1c946f048f27742a1c20023ed82319ef95879b00bd2edffc5aa760d84fe9e9ab"
+    },
+    {
+      "path": "src/RuneCLR.Compiler/RuneCLR.Compiler.csproj",
+      "sha256": "04978021194c544a8109d365b963cddeee52d94b9b06aa7d256260a14cad9af4"
+    },
+    {
+      "path": "src/RuneCLR.Compiler/SourceCompiler.cs",
+      "sha256": "d7146d501509b3cd0c4e37e814b93048ed50a4621724bb614a92d792a96e0f5b"
+    },
+    {
+      "path": "src/RuneCLR.Packages/ApiAccessPolicy.cs",
+      "sha256": "cd607ac9408d5b3684cd02bbf246723a4d7b37384ce2e011e7373f6b92338e31"
+    },
+    {
+      "path": "src/RuneCLR.Packages/ApiAccessRules.cs",
+      "sha256": "3c1912abf160e2109f6cc9e6f970cb8734f16eb3608268167e0ac347aacfa881"
+    },
+    {
+      "path": "src/RuneCLR.Packages/AssemblyInfo.cs",
+      "sha256": "6bfe778b864894e6ef0d473ee73b6eac30dba9c18dce8c10497bd7814c1e52cb"
+    },
+    {
+      "path": "src/RuneCLR.Packages/GameplayApiAccessPolicy.cs",
+      "sha256": "93c736e84090f265b2e1bef64a015d17075404b76991954938a8ee80524a5c97"
+    },
+    {
+      "path": "src/RuneCLR.Packages/GameplayCapabilityOpcodes.cs",
+      "sha256": "7b11f5f8ea3a00b1982515a059fb299dddf5d68369ca94cfc6a2c66f5d0420f9"
+    },
+    {
+      "path": "src/RuneCLR.Packages/GameplayCapabilityPolicy.cs",
+      "sha256": "0d0ae5540f20ddcb8dff38adea153314f9898343753e028155ade07c9987cc96"
+    },
+    {
+      "path": "src/RuneCLR.Packages/GameplayCapabilityPolicy.ExternalHost.cs",
+      "sha256": "6556904b60186c9ac0c27a185766eaea66f2f0d82f5aa79bdc42f399eb704181"
+    },
+    {
+      "path": "src/RuneCLR.Packages/GameplayCapabilityPolicy.TrustedDelegates.cs",
+      "sha256": "6f24e54e44a7f4b4718fc669e8ec3b4b1aeb13431c6398bde6ad590c50be9632"
+    },
+    {
+      "path": "src/RuneCLR.Packages/HostContractValidation.cs",
+      "sha256": "c46523eb313dc09a3f0ce50564859806b512059a62e4c9c08a31132b3b9e40bd"
+    },
+    {
+      "path": "src/RuneCLR.Packages/ManagedAssemblyInspector.cs",
+      "sha256": "c2baa45ad15db45781217393423e15143f2e9f5aac23666b2a3ea7fcf563dd39"
+    },
+    {
+      "path": "src/RuneCLR.Packages/PackageManifestIO.cs",
+      "sha256": "3392f6a6922d420967cd4e0132f91842d4b2a38dad40454899549110231e86de"
+    },
+    {
+      "path": "src/RuneCLR.Packages/PackageModels.cs",
+      "sha256": "389ec3e472240b80be318fb3255eaf346965a9425c357fe349c8a5ebf05a928e"
+    },
+    {
+      "path": "src/RuneCLR.Packages/PackageValidation.cs",
+      "sha256": "876be053fc5224cd7c8d93f5f5285ed314f10dd73d508e7a0b94d6b9f113689f"
+    },
+    {
+      "path": "src/RuneCLR.Packages/RuneCLR.Packages.csproj",
+      "sha256": "8d654c44b7bebb6b31a9f2f606927f45b5072193adc4eef8cce3f3cf3b278df3"
+    },
+    {
+      "path": "src/RuneCLR.Packages/TrustedDelegateProvider.cs",
+      "sha256": "4242c14acd2d1bc4a69d1adf2b60d24f9853e6e65605bed57738d0a14e0fad94"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/CallbackDeadlineBridge.cs",
+      "sha256": "b929ffafbfca521b8f8f9ff08b73f54b7bea9af2d682375d19a3b91fb374a3bc"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/CallbackEpochDiagnostics.cs",
+      "sha256": "6757884f5a5c3fcda93d7ff7dcb83998b6770620461ac628855aabecda615738"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/CallbackEpochTicker.cs",
+      "sha256": "4221356fe88e6a3a03af4b0f6f6602159c35daa052005741bc822a6b9915f70e"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/GroupedHostSession.cs",
+      "sha256": "6fc286713679a6494c3a6daaeeaefb26ddae4d29186baa962d2d77205c286c47"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/HostContractAllowedMethodsPolicy.cs",
+      "sha256": "50ffd27f9073d789a6cc64bf58050b7ec7dab635516758248a85e611f8167b32"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/HostContractSession.cs",
+      "sha256": "65f23cc0c2566120287d1181ee24dd229249b71f4e1ef9745c635748420343d8"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/HostContractSessionOptions.cs",
+      "sha256": "8cbeb46a2f3f37e9d9da9999990e3ea5fbf5f6ad822f2d70a51a9b7be5e5df71"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/MapContext.cs",
+      "sha256": "40f8cbd27f5bc0bd0f18bac66584bd28d9feee2ae93592476c11be58a40b4ea6"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/MapDependency.cs",
+      "sha256": "1a08abe00516771ddab87ca41b66ebc5f936e904c8f68a1039a9914ade1230aa"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/MapDependencyResolver.cs",
+      "sha256": "d583ffb2b0e540dcd37245ba674f7b1c29e782fe7dfd87bbf644ca48bc20ecfb"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/MapLoadContext.cs",
+      "sha256": "7884cfa44c324e7c8f96a5eeaa10be62b312913091ac8e443945d806a6e4417e"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/MapPackage.cs",
+      "sha256": "9ed79c757e81cbe2beeff7880d451b6a4d85fab3c514eb262dfe450c1bec60ef"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/MapRunner.cs",
+      "sha256": "23d9e9d5da2befbb1c072075ebaf3289cd713fcab34f444ceb7cb7bdc293c262"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/MapRunOptions.cs",
+      "sha256": "6573d32212581f8f4dcb46c15d5af2eaa42c0f632fa36c2a06044a9f4ade3ac0"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/MapSession.cs",
+      "sha256": "a5c5084f9e7870537eeed27f7df1ee6013307880fe28eb714a42e8e39a18b83c"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/PrototypeReflectionPolicy.cs",
+      "sha256": "af319d8e63fe22b6f92c6478f76983123191c43a81c984b1ebb4931f2d8d02dc"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/ReflectionAccessProbe.cs",
+      "sha256": "198ab8ceafb65bd7b903fe192347c9a50b12459b155fbe4c4cfe4765891a4281"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/RequiredInterpreterBridge.cs",
+      "sha256": "dd2eba5ca7e2a9405aef5a9387363228acbd4c5c726271ca7e239ea810bc5fdd"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/RuneCLR.Runtime.csproj",
+      "sha256": "f1dd2fea3dc4901a004cddaea16359fd502255e48021805d9f7b9dd3ea5c2480"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/TerminalPrototypeBridge.cs",
+      "sha256": "d9ff52e33115c0c25dda7c7f4e8f5c3edc30c81c5daae853275ea2899f8a2bc4"
+    },
+    {
+      "path": "src/RuneCLR.Runtime/UgcAssemblyAdmission.cs",
+      "sha256": "4980d269eb379b12b0e5ec9c7e47d68184373cae70c31eca0701fb2f06fbcf18"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/ApiAccessCases.cs",
+      "sha256": "1ec91f28c40b224b44ec6a8afff0ef048b8cd6d89717d02404ffe4a67022be60"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/ApiRuleCases.cs",
+      "sha256": "20b0afa9413db98fc5a3b7788db7221caeb9ceab1a7d2a679975a63f1e83961f"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/CapabilityCases.cs",
+      "sha256": "014919d56b5649bac900772b45cd9d7463d6dc9b0915ec16e609559335e6f793"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/CompilerCases.cs",
+      "sha256": "4c23fdce5bca11bd54ece6ce8b61d50db699b1cb2e17e9ab3ede2920df314b91"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/ExternalHostAdmissionCases.cs",
+      "sha256": "e2b44c6e54a990ab7b9728a6efe2a50814a6679702073dcdf6e36ff9f1adddb1"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/Fixtures.cs",
+      "sha256": "65814c08039b9401c03f6a98744fbae4c26945dd7c89587180b86e71a04f380c"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/GroupedDelegateCapabilityCases.cs",
+      "sha256": "082cf623e1abd416c6991a541f2c93146d663d3cdc8ed9fdfa57593b796d924e"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/HostContractCapabilityCases.cs",
+      "sha256": "eb651dc920decaf54746505b0ad8dd979d562e4efe50ebc7fde16589cb9fe4b8"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/InitializerCapabilityCases.cs",
+      "sha256": "700800c4ca716446c77da394758e8771355395d09531669a418b3beaf407ab01"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/IntakeCases.cs",
+      "sha256": "49954987d2359aefa10bb5cdcb40522754bdf9672d6ea38d306bfd317ed09fbf"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/ManifestCases.cs",
+      "sha256": "4b5b4a7ada6abd1b12edab49e2e7717a555f7aa95668b2c0d3435e525354c950"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/OpcodeCatalogCases.cs",
+      "sha256": "84be4d519dae6d4850be808608be7382845adb8b37e374bb4ddbce829602d164"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/PipelineCases.cs",
+      "sha256": "7b7873954220cdf3de4c49509974046196903a1071ff68142d6c3e29bb69de10"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/Program.cs",
+      "sha256": "b7f50a5526061c7d4f8f62fa013d279ea2f36c03d04d0ae4ee8614aa7dbb2db7"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/RectangularArrayCapabilityCases.cs",
+      "sha256": "a17bdcbbc2ba8d3f5e2df75c4d81596c8d1235968b431dfbb810b283e4bb9a55"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/RuneCLR.Packaging.Tests.csproj",
+      "sha256": "440edfc07fec32796bb5d43b8f42dfab525ad41b206cb90590bea03c876668ef"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/SpanInitializerCapabilityCases.cs",
+      "sha256": "ffdf1c46b094559954841d72ce8e99540358a3b6a17a92efb8d731effcf1b7e9"
+    },
+    {
+      "path": "tests/RuneCLR.Packaging.Tests/TrustedDelegateCases.cs",
+      "sha256": "e0fab161e84d43e7295210a9923e2fdbbd9f0e52e23e180bb7174bfdb8323de9"
+    },
+    {
+      "path": "tests/RuneCLR.TestMaps/FixtureMaps.cs",
+      "sha256": "44a6b36a36443897f99446767ea823bed9a75a01841f822f15b5148c04a7dd32"
+    },
+    {
+      "path": "tests/RuneCLR.TestMaps/RuneCLR.TestMaps.csproj",
+      "sha256": "e5ec18ea351fff9ff0806f1c54e6c406ef33c57ac9b05111693b2a1ab6afd899"
+    },
+    {
+      "path": "tools/RuneCLR.PackageTool/Program.cs",
+      "sha256": "4db6d620524824b2fda2b2dd2465b600f91606bd3f10ae5b5f378c7392e7c875"
+    },
+    {
+      "path": "tools/RuneCLR.PackageTool/RuneCLR.PackageTool.csproj",
+      "sha256": "5591680c210fc757bcb87035b4e4e151efb2f94a25dee2c7996d7faa3b6c2863"
+    }
+  ],
+  "selectedSdkSha256": "eb076924a224c573ff9c405f7f8fc9f3fb0a16d8a25be756344cef114f6cb94d",
+  "note": "Independent source snapshot imported verbatim; enclosing old Git HEAD is not SDK provenance.",
+  "sourceSnapshot": "D:/RuneCLR-resume-20261201/headless-runtime-restoration-20261204/continuation-owner-20261204/api-camera-gui-next/net12-owner/sdk-source"
+}
