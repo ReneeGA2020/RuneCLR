@@ -48,6 +48,8 @@ public static partial class GameplayCapabilityPolicy
             definition = null!;
             arguments = [];
             if (trustedDelegateProviders is null || parent.Kind is not (HandleKind.TypeReference or HandleKind.TypeSpecification)) return false;
+            // CLR array members are validated by the ordinary type/member policy.
+            if (IsArrayMemberParent(parent)) return false;
             var type = EvidenceDecoder.Type(parent);
             var root = type.Kind == NodeKind.Generic ? type.Children[0] : type;
             if (!trustedDelegateProviders.TryGetValue(root.Assembly, out var provider) ||

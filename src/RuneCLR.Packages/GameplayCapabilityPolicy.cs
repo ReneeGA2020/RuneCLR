@@ -279,8 +279,19 @@ public static partial class GameplayCapabilityPolicy
                         signature.GenericParameterCount, signature.Header.IsInstance);
                 }
                 else _ = member.DecodeFieldSignature(this, null);
-                Demand(new(declaring.Assembly, member.GetKind() == MemberReferenceKind.Method ? ApiTargetKind.Method : ApiTargetKind.Field,
-                    declaring.Name, name, methodShape));
+                if (IsArrayMemberParent(member.Parent))
+                {
+                    if (methodShape is null || name is not (".ctor" or "Get" or "Set" or "Address"))
+                        throw Invalid("Unsupported CLR array member.");
+                    // The element type and signature have already been checked. The CLR
+                    // defines these intrinsic members on the array, not on its element type.
+                    Demand(new(typeof(Array).Assembly.FullName!, ApiTargetKind.Method, "System.Array", name, methodShape));
+                }
+                else
+                {
+                    Demand(new(declaring.Assembly, member.GetKind() == MemberReferenceKind.Method ? ApiTargetKind.Method : ApiTargetKind.Field,
+                        declaring.Name, name, methodShape));
+                }
             }
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.MethodSpec); row++)
             {
@@ -344,6 +355,13 @@ public static partial class GameplayCapabilityPolicy
             HandleKind.TypeSpecification => GetTypeFromSpecification(metadata, null, (TypeSpecificationHandle)handle, 0),
             _ => throw Invalid("Unsupported type/member declaring scope.")
         };
+
+        private bool IsArrayMemberParent(EntityHandle parent)
+        {
+            if (parent.Kind != HandleKind.TypeSpecification) return false;
+            var signature = metadata.GetBlobReader(metadata.GetTypeSpecification((TypeSpecificationHandle)parent).Signature);
+            return signature.ReadSignatureTypeCode() is SignatureTypeCode.Array or SignatureTypeCode.SZArray;
+        }
 
         private string Identifier(StringHandle handle)
         {

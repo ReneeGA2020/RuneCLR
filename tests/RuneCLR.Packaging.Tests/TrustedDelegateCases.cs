@@ -45,6 +45,7 @@ internal static class TrustedDelegateCases
     {
         yield return ("Trusted provider definitions admit generic Task<bool> delegates without loading provider or author", GenericTaskDelegate);
         yield return ("Trusted metadata supports closed generic methods and instance managed handlers", GenericAndInstanceHandlers);
+        yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
         yield return ("Trusted provider evidence snapshots bytes and exposes full identity and hash", EvidenceSnapshot);
         yield return ("Trusted evidence rejects nondelegate types, missing names and conflicting provider identities", InvalidEvidence);
         yield return ("Trusted provider cannot be reclassified as author private or impersonated by author", AuthorOwnership);
@@ -243,6 +244,27 @@ internal static class TrustedDelegateCases
             new ApiRule("deny-task", ApiRuleEffect.Exclude, TypeName: "System.Threading.Tasks.Task`1"))), "deny-task");
         Reject(() => f.Validate(f.Author(), Policy(ApiPolicyDefault.Allow,
             new ApiRule("deny-delegate", ApiRuleEffect.Exclude, TypeName: DelegateName))), "deny-delegate");
+    }
+
+    private static void MultidimensionalArrays()
+    {
+        using var f = new Fixture();
+        var author = f.Author("""
+            public static class Entry
+            {
+                public static int Run(int index)
+                {
+                    var grid = new int[2, 3];
+                    grid[index, 0] = index;
+                    return grid[index, 0];
+                }
+            }
+            """);
+        f.Validate(author);
+        foreach (var member in new[] { ".ctor", "Get", "Set" })
+            Reject(() => f.Validate(author, Policy(ApiPolicyDefault.Allow,
+                new ApiRule("deny-array-member", ApiRuleEffect.Exclude, TypeName: "System.Array", MemberName: member))),
+                "deny-array-member");
     }
     private static void UnsafeAuthor()
     {
