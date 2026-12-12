@@ -16,7 +16,13 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
 {
     // Set by trusted IL admission or actual runtime-context ownership, never by an assembly's name.
     public bool IsSessionCode { get; init; }
+
+    // Supplied by the runtime bridge for resolved metadata. Static references have no loaded member.
+    public ApiRuntimeMember? RuntimeMember { get; init; }
 }
+
+public readonly record struct ApiRuntimeMember(Guid ModuleVersionId, int MetadataToken,
+    bool DeclaringTypeIsVisible, bool MemberIsPublic);
 
 public sealed record ApiMethodSignature(string ReturnType, ImmutableArray<string> ParameterTypes,
     int GenericArity, bool IsInstance);

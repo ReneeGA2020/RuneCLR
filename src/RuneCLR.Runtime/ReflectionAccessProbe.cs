@@ -124,6 +124,8 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
         bool runtimeDispatch = false, bool declaration = false)
     {
         var target = Describe(method);
+        if (sessionOwns is not null && operation == ApiOperation.Invoke)
+            Demand(target, ApiOperation.Reference);
         Demand(target, operation);
         if (method.ContainsGenericParameters || method.IsAbstract && !declaration || method.IsStatic && method is ConstructorInfo)
             throw Refuse("Open, abstract or static-constructor invocation is unsupported by this probe.");
@@ -206,7 +208,19 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
             FieldInfo => new(identity, ApiTargetKind.Field, name, member.Name),
             _ => throw Refuse("This metadata target is unsupported by the initial probe.")
         };
-        return sessionOwns?.Invoke(type.Assembly) == true ? target with { IsSessionCode = true } : target;
+        var memberIsPublic = member switch
+        {
+            MethodBase method => method.IsPublic,
+            FieldInfo field => field.IsPublic,
+            Type runtimeType => runtimeType.IsVisible,
+            _ => false
+        };
+        return target with
+        {
+            IsSessionCode = sessionOwns?.Invoke(type.Assembly) == true,
+            RuntimeMember = new(member.Module.ModuleVersionId, member.MetadataToken,
+                (member as Type ?? member.DeclaringType!).IsVisible, memberIsPublic)
+        };
     }
 
     private static ApiMethodSignature Signature(MethodBase method)
