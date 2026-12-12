@@ -268,7 +268,7 @@ public static partial class GameplayCapabilityPolicy
                 }
                 foreach (var region in body.ExceptionRegions)
                     if (region.Kind == ExceptionRegionKind.Catch) _ = Type(region.CatchType);
-                CheckInstructions(body.GetILBytes()!, delegateConstructorTokens, body.ExceptionRegions, localTypes);
+                CheckInstructions(body.GetILBytes()!, delegateConstructorTokens, body.ExceptionRegions, localTypes, handle);
             }
             foreach (var handle in metadata.MemberReferences)
             {
@@ -632,7 +632,7 @@ public static partial class GameplayCapabilityPolicy
         }
 
         private void CheckInstructions(byte[] bytes, HashSet<int> delegateConstructors, ImmutableArray<ExceptionRegion> regions,
-            ImmutableArray<Shape> locals)
+            ImmutableArray<Shape> locals, MethodDefinitionHandle caller)
         {
             // Pass 1: collect branch/switch targets so a newobj can never be reached by a jump.
             var branchTargets = new HashSet<int>();
@@ -748,7 +748,7 @@ public static partial class GameplayCapabilityPolicy
                             throw Invalid($"Delegate construction at IL offset {start} is a branch/switch target.");
                         if (trustedConstructors.TryGetValue(token, out var trustedConstructor))
                             ValidateTrustedHandler(MetadataTokens.EntityHandle(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(
-                                bytes.AsSpan(start - 4, 4))), trustedConstructor);
+                                bytes.AsSpan(start - 4, 4))), trustedConstructor, caller, token, start);
                         foreach (var region in regions)
                         {
                             if (region.TryOffset < 0 || region.TryLength < 0 || region.HandlerOffset < 0 || region.HandlerLength < 0 ||

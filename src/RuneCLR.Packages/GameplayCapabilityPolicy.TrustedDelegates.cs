@@ -134,10 +134,43 @@ public static partial class GameplayCapabilityPolicy
             return resolved with { Header = 0x20, Arity = 0 };
         }
 
-        private void ValidateTrustedHandler(EntityHandle handle, MethodShape invoke)
+        private void ValidateTrustedHandler(EntityHandle handle, MethodShape invoke, MethodDefinitionHandle caller,
+            int constructor, int offset)
         {
-            if (!invoke.Same(Handler(handle)))
-                throw Invalid("Trusted delegate handler signature does not match the substituted Invoke definition (exact signatures required).");
+            var handler = Handler(handle);
+            if (invoke.Same(handler)) return;
+
+            var method = metadata.GetMethodDefinition(caller);
+            var callerName = DefinitionTypeName(method.GetDeclaringType(), 0) + "::" + Identifier(method.Name);
+            var member = metadata.GetMemberReference((MemberReferenceHandle)MetadataTokens.EntityHandle(constructor));
+            var delegateName = EvidenceDecoder.Type(member.Parent).Display;
+            throw Invalid("Trusted delegate handler signature does not match the substituted Invoke definition (exact signatures required). "
+                + $"{callerName} IL_{offset:X4} constructs {delegateName} (0x{constructor:X8}); "
+                + $"handler 0x{MetadataTokens.GetToken(handle):X8}, {SignatureDifference(invoke, handler)}.");
+        }
+
+        private static string SignatureDifference(MethodShape expected, MethodShape actual)
+        {
+            if (expected.Header != actual.Header || expected.Arity != actual.Arity)
+                return "different calling convention or generic arity";
+            if (!expected.Return.Same(actual.Return))
+                return "return type " + TypeDifference(expected.Return, actual.Return);
+            if (expected.Parameters.Length != actual.Parameters.Length)
+                return $"expected {expected.Parameters.Length} parameters, found {actual.Parameters.Length}";
+            for (int i = 0; i < expected.Parameters.Length; i++)
+                if (!expected.Parameters[i].Same(actual.Parameters[i]))
+                    return $"parameter {i + 1} " + TypeDifference(expected.Parameters[i], actual.Parameters[i]);
+            return "different signature";
+        }
+
+        private static string TypeDifference(Node expected, Node actual)
+        {
+            if (expected.Kind == actual.Kind && expected.Name == actual.Name && expected.Children.Length == actual.Children.Length &&
+                StringComparer.OrdinalIgnoreCase.Equals(expected.Assembly, actual.Assembly))
+                for (int i = 0; i < expected.Children.Length; i++)
+                    if (!expected.Children[i].Same(actual.Children[i]))
+                        return TypeDifference(expected.Children[i], actual.Children[i]);
+            return $"expected {expected.Display} [{expected.Assembly}], found {actual.Display} [{actual.Assembly}]";
         }
     }
 }

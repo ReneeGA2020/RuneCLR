@@ -177,7 +177,11 @@ internal static class TrustedDelegateCases
         var author = f.Author();
         var wrongProvider = Compile("TrustedCallbackProvider", ProviderSource.Replace("Task<bool>", "Task<int>").Replace("FromResult(true)", "FromResult(1)").Replace("FromResult(false)", "FromResult(2)"), [CoreLib]);
         var evidence = TrustedDelegateProvider.Create(wrongProvider, DelegateName);
-        Reject(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [], Contract, Allow, [evidence]), "signature");
+        var mismatch = Check.Throws<InvalidDataException>(() =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [], Contract, Allow, [evidence]));
+        Check.Assert(mismatch.Message.Contains("Entry::Make IL_", StringComparison.Ordinal) &&
+            mismatch.Message.Contains("return type expected System.Int32", StringComparison.Ordinal) &&
+            mismatch.Message.Contains("found System.Boolean", StringComparison.Ordinal), mismatch.Message);
         Reject(() => f.Validate(PatchCtor(author, false, (bytes, offset) => bytes[offset + 4] = 0x08)), "signature");
         Reject(() => f.Validate(f.Author("""
             public static class Entry { public static Trusted.Callbacks.Callback<System.IntPtr> Value; }
