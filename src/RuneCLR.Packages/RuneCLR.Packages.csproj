@@ -1,1 +1,9 @@
-<Project Sdk="Microsoft.NET.Sdk" />
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);RUNECLR_PACKAGES_REFLECTION</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../RuneCLR.Runtime/ReflectionAccessProbe.cs" Link="Reflection/ReflectionAccessProbe.cs" />
+    <Compile Include="../RuneCLR.Runtime/PrototypeReflectionPolicy.cs" Link="Reflection/PrototypeReflectionPolicy.cs" />
+  </ItemGroup>
+</Project>

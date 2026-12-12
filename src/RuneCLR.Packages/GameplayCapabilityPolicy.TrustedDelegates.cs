@@ -1,6 +1,8 @@
 using System.Collections.Immutable;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
+using System.Runtime.Loader;
 using static RuneCLR.Packages.TrustedDelegateProvider;
 
 namespace RuneCLR.Packages;
@@ -14,7 +16,16 @@ public static partial class GameplayCapabilityPolicy
     public static void ValidateWithTrustedManagedDelegates(ReadOnlyMemory<byte> image,
         IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
         IReadOnlyCollection<TrustedDelegateProvider> trustedProviders,
-        bool allowReflectionTypeTokens = false, bool allowSessionAssemblyNames = false)
+        bool allowReflectionTypeTokens = false, bool allowSessionAssemblyNames = false) =>
+        ValidateWithTrustedManagedDelegates(image, privateAssemblyIdentities, contractAssemblyIdentity, apiPolicy, trustedProviders,
+            allowReflectionTypeTokens, allowSessionAssemblyNames, resolveVerifiedRuntime: null);
+
+    /// <summary>The resolver must follow the host's verified runtime binding and may return no evidence.
+    /// It is consulted only for strongly identified BCL references whose signature identities differ.</summary>
+    public static void ValidateWithTrustedManagedDelegates(ReadOnlyMemory<byte> image,
+        IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
+        IReadOnlyCollection<TrustedDelegateProvider> trustedProviders,
+        bool allowReflectionTypeTokens, bool allowSessionAssemblyNames, Func<AssemblyName, Assembly?>? resolveVerifiedRuntime)
     {
         ArgumentNullException.ThrowIfNull(privateAssemblyIdentities);
         ArgumentNullException.ThrowIfNull(apiPolicy);
@@ -34,13 +45,14 @@ public static partial class GameplayCapabilityPolicy
         _ = ManagedAssemblyInspector.Inspect(snapshot);
         ValidateCore(snapshot, privateAssemblyIdentities, contractAssemblyIdentity, null, null, apiPolicy,
             allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction: true,
-            trustedDelegateProviders: providers.ToImmutable());
+            trustedDelegateProviders: providers.ToImmutable(), resolveVerifiedRuntime: resolveVerifiedRuntime);
     }
 
     private sealed partial class Inspection
     {
         private readonly ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders;
         private readonly Dictionary<int, MethodShape> trustedConstructors = new();
+        private readonly Func<AssemblyName, Assembly?>? resolveVerifiedRuntime;
         private Decoder EvidenceDecoder => new(metadata, ownIdentity);
 
         private bool TrustedDefinition(EntityHandle parent, out Definition definition, out ImmutableArray<Node> arguments)
@@ -48,6 +60,8 @@ public static partial class GameplayCapabilityPolicy
             definition = null!;
             arguments = [];
             if (trustedDelegateProviders is null || parent.Kind is not (HandleKind.TypeReference or HandleKind.TypeSpecification)) return false;
+            // CLR array members are validated by the ordinary type/member policy.
+            if (IsArrayMemberParent(parent)) return false;
             var type = EvidenceDecoder.Type(parent);
             var root = type.Kind == NodeKind.Generic ? type.Children[0] : type;
             if (!trustedDelegateProviders.TryGetValue(root.Assembly, out var provider) ||
@@ -73,7 +87,7 @@ public static partial class GameplayCapabilityPolicy
         {
             if (!TrustedDefinition(member.Parent, out var definition, out var arguments)) return;
             if (!definition.Methods.TryGetValue(name, out var method) || member.GetKind() != MemberReferenceKind.Method ||
-                !method.Same(EvidenceDecoder.Method(member.Signature)))
+                !method.Same(EvidenceDecoder.Method(member.Signature), SameRuntimeType))
                 throw Invalid("Trusted delegate member signature does not match its provider definition.");
             if (name != ".ctor")
                 foreach (var part in method.Substitute(arguments).Types) DemandEvidenceType(part);
@@ -132,10 +146,77 @@ public static partial class GameplayCapabilityPolicy
             return resolved with { Header = 0x20, Arity = 0 };
         }
 
-        private void ValidateTrustedHandler(EntityHandle handle, MethodShape invoke)
+        private void ValidateTrustedHandler(EntityHandle handle, MethodShape invoke, MethodDefinitionHandle caller,
+            int constructor, int offset)
         {
-            if (!invoke.Same(Handler(handle)))
-                throw Invalid("Trusted delegate handler signature does not match the substituted Invoke definition (exact signatures required).");
+            var handler = Handler(handle);
+            if (HandlerDifference(invoke, handler) is not { } difference) return;
+
+            var method = metadata.GetMethodDefinition(caller);
+            var callerName = DefinitionTypeName(method.GetDeclaringType(), 0) + "::" + Identifier(method.Name);
+            var member = metadata.GetMemberReference((MemberReferenceHandle)MetadataTokens.EntityHandle(constructor));
+            var delegateName = EvidenceDecoder.Type(member.Parent).Display;
+            throw Invalid("Trusted delegate handler signature does not match the substituted Invoke definition. "
+                + $"{callerName} IL_{offset:X4} constructs {delegateName} (0x{constructor:X8}); "
+                + $"handler 0x{MetadataTokens.GetToken(handle):X8}, {difference}.");
+        }
+
+        private string? HandlerDifference(MethodShape expected, MethodShape actual)
+        {
+            if (expected.Header != actual.Header || expected.Arity != actual.Arity)
+                return "different calling convention or generic arity";
+            if (!Convertible(actual.Return, expected.Return))
+                return "return type " + TypeDifference(expected.Return, actual.Return);
+            if (expected.Parameters.Length != actual.Parameters.Length)
+                return $"expected {expected.Parameters.Length} parameters, found {actual.Parameters.Length}";
+            for (int i = 0; i < expected.Parameters.Length; i++)
+                if (!Convertible(expected.Parameters[i], actual.Parameters[i]))
+                    return $"parameter {i + 1} " + TypeDifference(expected.Parameters[i], actual.Parameters[i]);
+            return null;
+        }
+
+        private bool Convertible(Node source, Node target)
+        {
+            if (source.Same(target, SameRuntimeType)) return true;
+            return source.Kind == NodeKind.Named && target.Kind == NodeKind.Named &&
+                source.SignatureKind == (byte)SignatureTypeKind.Class && target.SignatureKind == (byte)SignatureTypeKind.Class &&
+                StringComparer.OrdinalIgnoreCase.Equals(source.Assembly, target.Assembly) &&
+                trustedDelegateProviders!.TryGetValue(source.Assembly, out var provider) &&
+                provider.HasReferenceConversion(source.Name, target.Name);
+        }
+
+        private bool SameRuntimeType(Node left, Node right)
+        {
+            if (resolveVerifiedRuntime is null || left.Kind != NodeKind.Named || right.Kind != NodeKind.Named ||
+                !IsBcl(left.Assembly) || !IsBcl(right.Assembly) || left.Name.IndexOfAny(['[', ']', ',', '&', '*', '\\']) >= 0)
+                return false;
+            var core = typeof(object).Assembly;
+            var definition = core.GetType(left.Name, throwOnError: false);
+            return definition is { IsVisible: true } && definition.FullName == left.Name && definition.Assembly == core &&
+                definition.IsValueType == (left.SignatureKind == (byte)SignatureTypeKind.ValueType) &&
+                ResolvesRuntimeType(left.Assembly, definition) && ResolvesRuntimeType(right.Assembly, definition);
+        }
+
+        private bool ResolvesRuntimeType(string identity, Type definition)
+        {
+            var requested = new AssemblyName(identity);
+            var assembly = resolveVerifiedRuntime!(requested);
+            if (assembly is null || AssemblyLoadContext.GetLoadContext(assembly) != AssemblyLoadContext.Default) return false;
+            var actual = assembly.GetName();
+            return StringComparer.Ordinal.Equals(requested.Name, actual.Name) &&
+                actual.Version >= requested.Version && requested.CultureName == actual.CultureName &&
+                (actual.GetPublicKeyToken() ?? []).AsSpan().SequenceEqual(requested.GetPublicKeyToken()) &&
+                assembly.GetType(definition.FullName!, throwOnError: false) == definition;
+        }
+
+        private string TypeDifference(Node expected, Node actual)
+        {
+            if (expected.Kind == actual.Kind && expected.Name == actual.Name && expected.Children.Length == actual.Children.Length &&
+                StringComparer.OrdinalIgnoreCase.Equals(expected.Assembly, actual.Assembly))
+                for (int i = 0; i < expected.Children.Length; i++)
+                    if (!expected.Children[i].Same(actual.Children[i], SameRuntimeType))
+                        return TypeDifference(expected.Children[i], actual.Children[i]);
+            return $"expected {expected.Display} [{expected.Assembly}], found {actual.Display} [{actual.Assembly}]";
         }
     }
 }

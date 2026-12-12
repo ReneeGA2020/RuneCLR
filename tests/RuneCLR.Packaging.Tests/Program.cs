@@ -2,7 +2,8 @@ var cases = CompilerCases.Cases().Concat(IntakeCases.Cases()).Concat(ManifestCas
     .Concat(PipelineCases.Cases()).Concat(CapabilityCases.Cases()).Concat(HostContractCapabilityCases.Cases())
     .Concat(ApiAccessCases.Cases()).Concat(ApiRuleCases.Cases()).Concat(OpcodeCatalogCases.Cases())
     .Concat(GroupedDelegateCapabilityCases.Cases()).Concat(ExternalHostAdmissionCases.Cases()).Concat(TrustedDelegateCases.Cases())
-    .Concat(FinalizerCapabilityCases.Cases()).Concat(AssemblyIdentityContractCases.Cases()).ToArray();
+    .Concat(FinalizerCapabilityCases.Cases()).Concat(AssemblyIdentityContractCases.Cases())
+    .Concat(IteratorThreadAffinityCases.Cases()).ToArray();
 var failed = 0;
 foreach (var (name, run) in cases)
 {

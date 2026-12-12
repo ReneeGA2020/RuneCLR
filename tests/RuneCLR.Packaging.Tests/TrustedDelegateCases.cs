@@ -45,10 +45,17 @@ internal static class TrustedDelegateCases
     {
         yield return ("Trusted provider definitions admit generic Task<bool> delegates without loading provider or author", GenericTaskDelegate);
         yield return ("Trusted metadata supports closed generic methods and instance managed handlers", GenericAndInstanceHandlers);
+        yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
+        yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
+        yield return ("Generated locals have a separate bounded signature budget", GeneratedLocalSignatures);
+        yield return ("UTF-8 literals get readonly spans sourced from compiler data", StaticByteLiterals);
+        yield return ("Managed in, out and ref declarations and calls preserve type and member policy", ManagedByRefSignatures);
         yield return ("Trusted provider evidence snapshots bytes and exposes full identity and hash", EvidenceSnapshot);
         yield return ("Trusted evidence rejects nondelegate types, missing names and conflicting provider identities", InvalidEvidence);
         yield return ("Trusted provider cannot be reclassified as author private or impersonated by author", AuthorOwnership);
         yield return ("Trusted delegate signature and generic arguments must match actual provider metadata", MismatchedSignatures);
+        yield return ("Trusted delegate signature types follow verified framework forwards", RuntimeForwardedSignature);
+        yield return ("Trusted delegate handlers support proven managed reference conversions", ReferenceConversions);
         yield return ("Trusted delegate rejects mismatched handler signatures and unsafe construction IL", InvalidHandlerAndIl);
         yield return ("Trusted delegate default-deny and exact include exceptions preserve policy diagnostics", PolicyRules);
         yield return ("Trusted delegate constructor, Invoke and signature dependency excludes remain effective", DependencyRules);
@@ -172,12 +179,98 @@ internal static class TrustedDelegateCases
         var author = f.Author();
         var wrongProvider = Compile("TrustedCallbackProvider", ProviderSource.Replace("Task<bool>", "Task<int>").Replace("FromResult(true)", "FromResult(1)").Replace("FromResult(false)", "FromResult(2)"), [CoreLib]);
         var evidence = TrustedDelegateProvider.Create(wrongProvider, DelegateName);
-        Reject(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [], Contract, Allow, [evidence]), "signature");
+        var mismatch = Check.Throws<InvalidDataException>(() =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [], Contract, Allow, [evidence]));
+        Check.Assert(mismatch.Message.Contains("Entry::Make IL_", StringComparison.Ordinal) &&
+            mismatch.Message.Contains("return type expected System.Int32", StringComparison.Ordinal) &&
+            mismatch.Message.Contains("found System.Boolean", StringComparison.Ordinal), mismatch.Message);
         Reject(() => f.Validate(PatchCtor(author, false, (bytes, offset) => bytes[offset + 4] = 0x08)), "signature");
         Reject(() => f.Validate(f.Author("""
             public static class Entry { public static Trusted.Callbacks.Callback<System.IntPtr> Value; }
             """)), "IntPtr");
     }
+    private static void RuntimeForwardedSignature()
+    {
+        using var directory = new TempDirectory();
+        var runtimeReference = Path.Combine(AppContext.BaseDirectory, "refs", "System.Runtime.dll");
+        var provider = Compile("TimingProvider", "public delegate System.TimeSpan Callback();", [runtimeReference]);
+        var providerPath = Path.Combine(directory.Path, "TimingProvider.dll");
+        File.WriteAllBytes(providerPath, provider);
+        const string source = """
+            public static class Entry
+            {
+                static System.TimeSpan Handle() => default;
+                public static Callback Make() => Handle;
+            }
+            """;
+        var author = Compile("TimingAuthor", source, [runtimeReference, providerPath]);
+        var facade = AssemblyLoadContext.Default.LoadFromAssemblyName(new AssemblyName("System.Runtime"));
+        Check.Assert(facade.GetType("System.TimeSpan") == typeof(TimeSpan), "The actual runtime facade forwards TimeSpan.");
+        var version = facade.GetName().Version!;
+        var earlier = ChangeRuntimeReferenceVersion(author, new Version(version.Major - 1, 0, 0, 0));
+        var later = ChangeRuntimeReferenceVersion(author, new Version(version.Major + 1, 0, 0, 0));
+        var evidence = TrustedDelegateProvider.Create(provider, "Callback");
+        void Validate(byte[] image, Func<AssemblyName, Assembly?>? resolve) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(image, [], Contract, Allow,
+                [evidence], false, false, resolve);
+
+        Validate(earlier, _ => facade);
+        Reject(() => Validate(earlier, null), "handler signature");
+        Reject(() => Validate(earlier, _ => typeof(object).Assembly), "handler signature");
+        Reject(() => Validate(later, _ => facade), "handler signature");
+
+        var distinctProvider = Compile("TimingProvider",
+            "namespace System { public struct TimeSpan { } } public delegate System.TimeSpan Callback();",
+            [runtimeReference]);
+        Reject(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [], Contract, Allow,
+            [TrustedDelegateProvider.Create(distinctProvider, "Callback")], false, false, _ => facade), "handler signature");
+    }
+
+    private static byte[] ChangeRuntimeReferenceVersion(byte[] image, Version version)
+    {
+        var copy = (byte[])image.Clone();
+        using var pe = new PEReader(new MemoryStream(image));
+        var reader = pe.GetMetadataReader();
+        var handle = reader.AssemblyReferences.Single(h => reader.GetString(reader.GetAssemblyReference(h).Name) == "System.Runtime");
+        var offset = pe.PEHeaders.MetadataStartOffset + reader.GetTableMetadataOffset(TableIndex.AssemblyRef) +
+            (MetadataTokens.GetRowNumber(handle) - 1) * reader.GetTableRowSize(TableIndex.AssemblyRef);
+        BinaryPrimitives.WriteUInt16LittleEndian(copy.AsSpan(offset), (ushort)version.Major);
+        return copy;
+    }
+
+    private static void ReferenceConversions()
+    {
+        using var directory = new TempDirectory();
+        const string provider = """
+            public interface IRoot { }
+            public interface ILeaf : IRoot { }
+            public sealed class Effect : ILeaf { }
+            public sealed class Other : IRoot { }
+            public delegate IRoot Callback(Effect value);
+            """;
+        const string author = """
+            public static class Entry
+            {
+                static Effect Handle(IRoot value) => (Effect)value;
+                public static Callback Make() => Handle;
+                public static bool Run() => Make()(new Effect()) is Effect;
+            }
+            """;
+        var providerBytes = Compile("VarianceProvider", provider, [CoreLib]);
+        var providerPath = Path.Combine(directory.Path, "VarianceProvider.dll");
+        File.WriteAllBytes(providerPath, providerBytes);
+        var authorBytes = Compile("VarianceAuthor", author, [CoreLib, providerPath]);
+        var evidence = TrustedDelegateProvider.Create(providerBytes, "Callback");
+        GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(authorBytes, [], Contract, Allow, [evidence]);
+
+        var different = Compile("VarianceProvider", provider.Replace("class Effect : ILeaf", "class Effect"),
+            [CoreLib]);
+        Reject(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(authorBytes, [], Contract, Allow,
+            [TrustedDelegateProvider.Create(different, "Callback")]), "handler signature");
+        var denied = Policy(ApiPolicyDefault.Allow, new ApiRule("deny-handler", ApiRuleEffect.Exclude, MemberName: "Handle", TypeName: "Entry"));
+        Reject(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(authorBytes, [], Contract, denied, [evidence]), "deny-handler");
+    }
+
     private static void InvalidHandlerAndIl()
     {
         using var f = new Fixture();
@@ -244,6 +337,116 @@ internal static class TrustedDelegateCases
         Reject(() => f.Validate(f.Author(), Policy(ApiPolicyDefault.Allow,
             new ApiRule("deny-delegate", ApiRuleEffect.Exclude, TypeName: DelegateName))), "deny-delegate");
     }
+
+    private static void MultidimensionalArrays()
+    {
+        using var f = new Fixture();
+        var author = f.Author("""
+            public static class Entry
+            {
+                public static int Run(int index)
+                {
+                    var grid = new int[2, 3];
+                    grid[index, 0] = index;
+                    return grid[index, 0];
+                }
+            }
+            """);
+        f.Validate(author);
+        foreach (var member in new[] { ".ctor", "Get", "Set" })
+            Reject(() => f.Validate(author, Policy(ApiPolicyDefault.Allow,
+                new ApiRule("deny-array-member", ApiRuleEffect.Exclude, TypeName: "System.Array", MemberName: member))),
+                "deny-array-member");
+    }
+
+    private static void StaticArrayInitializers()
+    {
+        using var f = new Fixture();
+        var image = f.Author("""
+            public static class Entry
+            {
+                public static int OrdinaryField;
+                public static int Run(int index)
+                {
+                    uint[] indices = { 0, 1, 2, 3, 4, 5 };
+                    byte[] bytes = { 17, 19, 23, 29, 31, 37, 41, 43 };
+                    return (int)indices[index] + bytes[index] + OrdinaryField + int.MaxValue;
+                }
+            }
+            """);
+        Reject(() => f.Validate(image), "ldtoken");
+        f.Validate(image, typeTokens: true);
+        Reject(() => f.Validate(image, Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-initialize-array", ApiRuleEffect.Exclude,
+                TypeName: "System.Runtime.CompilerServices.RuntimeHelpers", MemberName: "InitializeArray")), typeTokens: true),
+            "deny-initialize-array");
+
+        using var pe = new PEReader(new MemoryStream(image));
+        var reader = pe.GetMetadataReader();
+        var run = reader.MethodDefinitions.Single(h => reader.GetString(reader.GetMethodDefinition(h).Name) == "Run");
+        var ordinary = reader.FieldDefinitions.Single(h => reader.GetString(reader.GetFieldDefinition(h).Name) == "OrdinaryField");
+        var rva = reader.GetMethodDefinition(run).RelativeVirtualAddress;
+        var il = pe.GetMethodBody(rva).GetILBytes()!;
+        var tokenOffset = Array.IndexOf(il, (byte)0xd0);
+        Check.Assert(tokenOffset >= 0 && il[tokenOffset + 5] == 0x28, "Expected Roslyn's array initializer");
+        var section = pe.PEHeaders.SectionHeaders.Single(s => rva >= s.VirtualAddress && rva < s.VirtualAddress + s.SizeOfRawData);
+        var body = section.PointerToRawData + rva - section.VirtualAddress;
+        var code = body + ((image[body] & 3) == 2 ? 1 : ((image[body + 1] >> 4) * 4));
+        foreach (var replacement in new[] { MetadataTokens.GetToken(ordinary), MetadataTokens.GetToken(run) })
+        {
+            var altered = image.ToArray();
+            BinaryPrimitives.WriteInt32LittleEndian(altered.AsSpan(code + tokenOffset + 1, 4), replacement);
+            Reject(() => f.Validate(altered, typeTokens: true), "Unsupported metadata token");
+        }
+        var separated = image.ToArray();
+        separated[code + tokenOffset - 1] = 0x00;
+        Reject(() => f.Validate(separated, typeTokens: true), "Unsupported metadata token");
+    }
+
+    private static void GeneratedLocalSignatures()
+    {
+        using var f = new Fixture();
+        byte[] AuthorWithLocals(int count) => f.Author(
+            "public static class Entry { static int Read(out int x) => x = 1; public static int Run() { " +
+            string.Concat(Enumerable.Range(0, count).Select(i => $"Read(out var x{i});")) +
+            "return " + string.Join("+", Enumerable.Range(0, count).Select(i => $"x{i}")) + "; } }");
+        var large = AuthorWithLocals(700);
+        using var pe = new PEReader(new MemoryStream(large));
+        var md = pe.GetMetadataReader();
+        var run = md.MethodDefinitions.Single(h => md.GetString(md.GetMethodDefinition(h).Name) == "Run");
+        var locals = pe.GetMethodBody(md.GetMethodDefinition(run).RelativeVirtualAddress).LocalSignature;
+        Check.Assert(md.GetBlobReader(md.GetStandaloneSignature(locals).Signature).Length > 512,
+            "Expected a compiler-generated local signature above the member limit");
+        f.Validate(large);
+        Reject(() => f.Validate(AuthorWithLocals(2100)), "2048-byte");
+    }
+
+    private static void StaticByteLiterals()
+    {
+        using var f = new Fixture();
+        var literals = f.Author("""
+            using System;
+            public static class Entry
+            {
+                static ReadOnlySpan<byte> Message => "星火\0!"u8;
+                public static int Run() { var prefix = "test"u8; return prefix[0] + Message.Length; }
+            }
+            """);
+        Reject(() => f.Validate(literals), "Pointer signatures");
+        f.Validate(literals, typeTokens: true);
+        Reject(() => f.Validate(literals, Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-span", ApiRuleEffect.Exclude, TypeName: "System.ReadOnlySpan`1", MemberName: ".ctor")),
+            typeTokens: true), "deny-span");
+
+        var pointer = f.Author("""
+            using System;
+            public static class Entry
+            {
+                public static unsafe ReadOnlySpan<byte> FromPointer(byte* p) => new(p, 1);
+            }
+            """, allowUnsafe: true);
+        Reject(() => f.Validate(pointer, typeTokens: true), "Pointer signatures");
+    }
     private static void UnsafeAuthor()
     {
         using var f = new Fixture();
@@ -255,6 +458,55 @@ internal static class TrustedDelegateCases
             public static class Entry { [System.Runtime.InteropServices.DllImport("never-load")] public static extern int Native(); }
             """);
         Reject(() => f.Validate(pinvoke), "P/Invoke");
+    }
+
+    private static void ManagedByRefSignatures()
+    {
+        using var f = new Fixture();
+        using var directory = new TempDirectory();
+        const string declaration = """
+            using System;
+            public interface IContract
+            {
+                int Read(in DateTime date, out int day, ref int count);
+            }
+            """;
+        const string implementation = """
+            using System;
+            public sealed class Entry : IContract
+            {
+                public int Read(in DateTime date, out int day, ref int count)
+                {
+                    day = date.Day;
+                    return day + ++count;
+                }
+                public static int Run(IContract contract, DateTime date)
+                {
+                    int count = 0;
+                    return contract.Read(in date, out var day, ref count) + day + count;
+                }
+            """;
+        var contract = Compile("ByRefContract", declaration, [CoreLib]);
+        var contractPath = Path.Combine(directory.Path, "ByRefContract.dll");
+        File.WriteAllBytes(contractPath, contract);
+        byte[] Author(string extraMember = "", bool allowUnsafe = false) =>
+            Compile("ByRefAuthor", implementation + "\n" + extraMember + "\n}", [CoreLib, contractPath], allowUnsafe);
+        var policy = Policy(ApiPolicyDefault.Allow, new ApiRule("deny-interop", ApiRuleEffect.Exclude,
+            Namespace: "System.Runtime.InteropServices"));
+        f.Validate(contract, policy);
+        f.Validate(Author(), policy);
+        Reject(() => f.Validate(contract, Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-element", ApiRuleEffect.Exclude, TypeName: "System.DateTime"))), "deny-element");
+        Reject(() => f.Validate(Author(), Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-method", ApiRuleEffect.Exclude, TypeName: "IContract", MemberName: "Read"))), "deny-method");
+        Reject(() => f.Validate(Author("public static bool IsIn(object value) => value is System.Runtime.InteropServices.InAttribute;"),
+            policy), "deny-interop");
+        Reject(() => f.Validate(Author("public static unsafe void Native(ref int* value) { }", allowUnsafe: true),
+            policy), "Pointer signatures");
+        Reject(() => f.Validate(Author("""
+            [System.Runtime.InteropServices.DllImport("never-load")]
+            public static extern void Native(in int input, out int output, ref int value);
+            """)), "P/Invoke");
     }
     private static void IndependentOptions()
     {
