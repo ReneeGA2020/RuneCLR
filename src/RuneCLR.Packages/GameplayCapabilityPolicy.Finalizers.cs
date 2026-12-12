@@ -51,8 +51,10 @@ public static partial class GameplayCapabilityPolicy
                 {
                     var method = metadata.GetMethodDefinition(methodHandle);
                     var methodName = metadata.GetString(method.Name);
-                    if (methodName != "Finalize" &&
-                        (method.Attributes & (MethodAttributes.Virtual | MethodAttributes.NewSlot)) != MethodAttributes.Virtual)
+                    // Only a method named Finalize can implicitly occupy the Object finalizer slot.
+                    // Ordinary virtual overrides of unresolved external bases are not finalizer slots;
+                    // explicit finalizer remapping remains covered by the MethodImpl pass above.
+                    if (methodName != "Finalize")
                         continue;
                     try
                     {
@@ -124,7 +126,9 @@ public static partial class GameplayCapabilityPolicy
                 (method.Attributes & MethodAttributes.Virtual) == 0)
                 return FinalizerSlot.Ordinary;
             var name = metadata.GetString(method.Name);
-            if (name != "Finalize" && (method.Attributes & MethodAttributes.NewSlot) != 0)
+            // A non-Finalize name cannot implicitly match the Object finalizer slot. Explicit
+            // MethodImpl remapping was already resolved above, so this is an ordinary override.
+            if (name != "Finalize")
                 return FinalizerSlot.Ordinary;
             if (!CanonicalFinalizerSignature(method.Signature)) return FinalizerSlot.Unknown;
             if ((method.Attributes & MethodAttributes.NewSlot) != 0) return FinalizerSlot.Ordinary;

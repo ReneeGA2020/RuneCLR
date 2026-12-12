@@ -22,6 +22,7 @@ internal static class FinalizerCapabilityCases
         yield return ("An implicit object finalizer slot is rejected through a local base chain", InheritedSlot);
         yield return ("A renamed newslot body explicitly overriding Object.Finalize is rejected", ExplicitObjectSlot);
         yield return ("MethodDef and MemberRef explicit finalizer declarations are rejected", ExplicitLocalSlots);
+        yield return ("An ordinary virtual override of an unresolved external base is not a finalizer slot", ExternalOrdinaryOverride);
         yield return ("Unresolved external finalizer overrides remain rejected under allow-all API policy", UnknownSlots);
         yield return ("Malformed finalizer flags, signatures and cyclic inheritance fail closed", MalformedSlots);
         yield return ("Modified or ambiguous inherited Finalize signatures fail closed", ModifiedSlots);
@@ -134,7 +135,8 @@ internal static class FinalizerCapabilityCases
         Validate(author, allowAll: true);
         Denied(Build([new("Entry", -1, [new("Cleanup", Virtual | MethodAttributes.NewSlot)])],
             implementation: 12), "Unresolved finalizer", allowAll: true);
-        Denied(Build([new("Entry", -1, [new("Cleanup", Virtual)])]), "Unresolved finalizer", allowAll: true);
+        // An ordinary override of an unresolved external class is not a finalizer slot.
+        Validate(Build([new("Entry", -1, [new("Cleanup", Virtual)])]), allowAll: true);
         Validate(Build([new("Base", 0, [new("Cleanup", Virtual | MethodAttributes.NewSlot)]),
             new("Entry", 1, [new("Cleanup", Virtual)])]));
         Denied(Build([new("Entry", -1, [new("Cleanup", Virtual | MethodAttributes.NewSlot)])],
@@ -153,6 +155,18 @@ internal static class FinalizerCapabilityCases
             Denied(Build([new("Derived", 2, [new("Cleanup", Virtual | MethodAttributes.NewSlot)]),
                 new("Base", 0, [new("Finalize", Virtual)])],
                 implementation: declaration), "MethodImpl finalizer slot");
+    }
+
+    private static void ExternalOrdinaryOverride()
+    {
+        // Local ordinary override of a newslot void() method is an ordinary slot.
+        Validate(Build([new("Base", 0, [new("DisposeManaged", Virtual | MethodAttributes.NewSlot)]),
+            new("Entry", 1, [new("DisposeManaged", Virtual)])]));
+        // FPS GameEntry.FpsEnemyBrain.DisposeManaged / Client VoxelMaterialSample.DisposeManaged:
+        // ordinary overrides of an unresolved external base are no longer finalizer slots.
+        Validate(Build([new("Entry", -1, [new("DisposeManaged", Virtual)])]), allowAll: true);
+        // A Finalize override of the same unresolved external base stays rejected.
+        Denied(Build([new("Entry", -1, [new("Finalize", Virtual)])]), "Unresolved finalizer", allowAll: true);
     }
 
     private static void UnknownSlots()
