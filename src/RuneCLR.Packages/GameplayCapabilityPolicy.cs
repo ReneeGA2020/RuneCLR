@@ -618,6 +618,8 @@ public static partial class GameplayCapabilityPolicy
             var offset = 0;
             ushort previousValue = 0;
             var previousEnd = -1;
+            var previousStart = -1;
+            var beforePreviousStart = -1;
             while (offset < bytes.Length)
             {
                 var start = offset;
@@ -650,9 +652,11 @@ public static partial class GameplayCapabilityPolicy
                 {
                     int token = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
                     var handle = MetadataTokens.EntityHandle(token);
-                    if (handle.Kind is not (HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification))
-                        throw Invalid("Only type metadata tokens are supported by the reflection-policy input profile.");
-                    _ = Type(handle);
+                    if (handle.Kind is HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification)
+                        _ = Type(handle);
+                    else if (handle.Kind != HandleKind.FieldDefinition || !IsStaticArrayInitializer(bytes, beforePreviousStart,
+                        previousStart, start, (FieldDefinitionHandle)handle, branchTargets, regions))
+                        throw Invalid($"Unsupported metadata token 0x{token:X8} at IL_{start:X4}: expected a type or a compiler array initializer field.");
                 }
                 // Any instruction carrying a method/token operand is checked against the admitted set.
                 if (delegateConstructors.Count != 0 && size == 4 &&
@@ -684,6 +688,8 @@ public static partial class GameplayCapabilityPolicy
                         }
                     }
                 }
+                beforePreviousStart = previousStart;
+                previousStart = start;
                 previousEnd = offset + size;
                 previousValue = value;
                 offset += size;

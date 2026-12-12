@@ -46,6 +46,7 @@ internal static class TrustedDelegateCases
         yield return ("Trusted provider definitions admit generic Task<bool> delegates without loading provider or author", GenericTaskDelegate);
         yield return ("Trusted metadata supports closed generic methods and instance managed handlers", GenericAndInstanceHandlers);
         yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
+        yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
         yield return ("Trusted provider evidence snapshots bytes and exposes full identity and hash", EvidenceSnapshot);
         yield return ("Trusted evidence rejects nondelegate types, missing names and conflicting provider identities", InvalidEvidence);
         yield return ("Trusted provider cannot be reclassified as author private or impersonated by author", AuthorOwnership);
@@ -265,6 +266,50 @@ internal static class TrustedDelegateCases
             Reject(() => f.Validate(author, Policy(ApiPolicyDefault.Allow,
                 new ApiRule("deny-array-member", ApiRuleEffect.Exclude, TypeName: "System.Array", MemberName: member))),
                 "deny-array-member");
+    }
+
+    private static void StaticArrayInitializers()
+    {
+        using var f = new Fixture();
+        var image = f.Author("""
+            public static class Entry
+            {
+                public static int OrdinaryField;
+                public static int Run(int index)
+                {
+                    uint[] indices = { 0, 1, 2, 3, 4, 5 };
+                    byte[] bytes = { 17, 19, 23, 29, 31, 37, 41, 43 };
+                    return (int)indices[index] + bytes[index] + OrdinaryField + int.MaxValue;
+                }
+            }
+            """);
+        Reject(() => f.Validate(image), "ldtoken");
+        f.Validate(image, typeTokens: true);
+        Reject(() => f.Validate(image, Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-initialize-array", ApiRuleEffect.Exclude,
+                TypeName: "System.Runtime.CompilerServices.RuntimeHelpers", MemberName: "InitializeArray")), typeTokens: true),
+            "deny-initialize-array");
+
+        using var pe = new PEReader(new MemoryStream(image));
+        var reader = pe.GetMetadataReader();
+        var run = reader.MethodDefinitions.Single(h => reader.GetString(reader.GetMethodDefinition(h).Name) == "Run");
+        var ordinary = reader.FieldDefinitions.Single(h => reader.GetString(reader.GetFieldDefinition(h).Name) == "OrdinaryField");
+        var rva = reader.GetMethodDefinition(run).RelativeVirtualAddress;
+        var il = pe.GetMethodBody(rva).GetILBytes()!;
+        var tokenOffset = Array.IndexOf(il, (byte)0xd0);
+        Check.Assert(tokenOffset >= 0 && il[tokenOffset + 5] == 0x28, "Expected Roslyn's array initializer");
+        var section = pe.PEHeaders.SectionHeaders.Single(s => rva >= s.VirtualAddress && rva < s.VirtualAddress + s.SizeOfRawData);
+        var body = section.PointerToRawData + rva - section.VirtualAddress;
+        var code = body + ((image[body] & 3) == 2 ? 1 : ((image[body + 1] >> 4) * 4));
+        foreach (var replacement in new[] { MetadataTokens.GetToken(ordinary), MetadataTokens.GetToken(run) })
+        {
+            var altered = image.ToArray();
+            BinaryPrimitives.WriteInt32LittleEndian(altered.AsSpan(code + tokenOffset + 1, 4), replacement);
+            Reject(() => f.Validate(altered, typeTokens: true), "Unsupported metadata token");
+        }
+        var separated = image.ToArray();
+        separated[code + tokenOffset - 1] = 0x00;
+        Reject(() => f.Validate(separated, typeTokens: true), "Unsupported metadata token");
     }
     private static void UnsafeAuthor()
     {
