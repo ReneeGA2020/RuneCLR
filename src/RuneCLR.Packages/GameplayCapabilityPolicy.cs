@@ -273,6 +273,7 @@ public static partial class GameplayCapabilityPolicy
                     if (region.Kind == ExceptionRegionKind.Catch) _ = Type(region.CatchType);
                 CheckInstructions(body.GetILBytes()!, delegateConstructorTokens, body.ExceptionRegions, localTypes, handle);
             }
+            var iteratorThreadIds = IteratorThreadAffinity.SafeGetterTokens(pe, metadata);
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
@@ -298,6 +299,8 @@ public static partial class GameplayCapabilityPolicy
                         signature.GenericParameterCount, signature.Header.IsInstance);
                 }
                 else _ = member.DecodeFieldSignature(this, null);
+                if (iteratorThreadIds.Contains(MetadataTokens.GetToken(handle)))
+                    continue;
                 if (IsArrayMemberParent(member.Parent))
                 {
                     if (methodShape is null || name is not (".ctor" or "Get" or "Set" or "Address"))
