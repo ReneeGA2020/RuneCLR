@@ -49,6 +49,7 @@ internal static class TrustedDelegateCases
         yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
         yield return ("Generated locals have a separate bounded signature budget", GeneratedLocalSignatures);
         yield return ("UTF-8 literals get readonly spans sourced from compiler data", StaticByteLiterals);
+        yield return ("Managed in, out and ref declarations and calls preserve type and member policy", ManagedByRefSignatures);
         yield return ("Trusted provider evidence snapshots bytes and exposes full identity and hash", EvidenceSnapshot);
         yield return ("Trusted evidence rejects nondelegate types, missing names and conflicting provider identities", InvalidEvidence);
         yield return ("Trusted provider cannot be reclassified as author private or impersonated by author", AuthorOwnership);
@@ -369,6 +370,55 @@ internal static class TrustedDelegateCases
             public static class Entry { [System.Runtime.InteropServices.DllImport("never-load")] public static extern int Native(); }
             """);
         Reject(() => f.Validate(pinvoke), "P/Invoke");
+    }
+
+    private static void ManagedByRefSignatures()
+    {
+        using var f = new Fixture();
+        using var directory = new TempDirectory();
+        const string declaration = """
+            using System;
+            public interface IContract
+            {
+                int Read(in DateTime date, out int day, ref int count);
+            }
+            """;
+        const string implementation = """
+            using System;
+            public sealed class Entry : IContract
+            {
+                public int Read(in DateTime date, out int day, ref int count)
+                {
+                    day = date.Day;
+                    return day + ++count;
+                }
+                public static int Run(IContract contract, DateTime date)
+                {
+                    int count = 0;
+                    return contract.Read(in date, out var day, ref count) + day + count;
+                }
+            """;
+        var contract = Compile("ByRefContract", declaration, [CoreLib]);
+        var contractPath = Path.Combine(directory.Path, "ByRefContract.dll");
+        File.WriteAllBytes(contractPath, contract);
+        byte[] Author(string extraMember = "", bool allowUnsafe = false) =>
+            Compile("ByRefAuthor", implementation + "\n" + extraMember + "\n}", [CoreLib, contractPath], allowUnsafe);
+        var policy = Policy(ApiPolicyDefault.Allow, new ApiRule("deny-interop", ApiRuleEffect.Exclude,
+            Namespace: "System.Runtime.InteropServices"));
+        f.Validate(contract, policy);
+        f.Validate(Author(), policy);
+        Reject(() => f.Validate(contract, Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-element", ApiRuleEffect.Exclude, TypeName: "System.DateTime"))), "deny-element");
+        Reject(() => f.Validate(Author(), Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-method", ApiRuleEffect.Exclude, TypeName: "IContract", MemberName: "Read"))), "deny-method");
+        Reject(() => f.Validate(Author("public static bool IsIn(object value) => value is System.Runtime.InteropServices.InAttribute;"),
+            policy), "deny-interop");
+        Reject(() => f.Validate(Author("public static unsafe void Native(ref int* value) { }", allowUnsafe: true),
+            policy), "Pointer signatures");
+        Reject(() => f.Validate(Author("""
+            [System.Runtime.InteropServices.DllImport("never-load")]
+            public static extern void Native(in int input, out int output, ref int value);
+            """)), "P/Invoke");
     }
     private static void IndependentOptions()
     {

@@ -26,7 +26,7 @@ public static partial class GameplayCapabilityPolicy
                 // Exactly the trusted BCL value type ReadOnlySpan<byte>, not an
                 // author-named substitute, mutable Span, other T, or modified type.
                 if (parent.ReadByte() != 0x15 || parent.ReadByte() != 0x11 ||
-                    !IsInitializerFrameworkType(parent.ReadTypeHandle(), "System", "ReadOnlySpan`1") ||
+                    !IsFrameworkTypeReference(parent.ReadTypeHandle(), "System", "ReadOnlySpan`1") ||
                     parent.ReadCompressedInteger() != 1 || parent.ReadByte() != 0x05 || parent.RemainingBytes != 0)
                     continue;
                 staticByteSpanConstructors.Add(MetadataTokens.GetToken(handle));

@@ -146,7 +146,8 @@ public static partial class GameplayCapabilityPolicy
         return result;
     }
 
-    private sealed record Shape(string Name, string Assembly, bool Private, string? EncodedName = null)
+    private sealed record Shape(string Name, string Assembly, bool Private, string? EncodedName = null,
+        bool IsByRef = false, TypeReferenceHandle InModifier = default)
     {
         internal string SignatureName => EncodedName ?? Name;
     }
@@ -156,6 +157,7 @@ public static partial class GameplayCapabilityPolicy
         private readonly MetadataReader metadata;
         private readonly PEReader pe;
         private readonly HashSet<string> privateIdentities = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<TypeReferenceHandle, bool> readonlyByRefModifiers = new();
         private readonly string ownIdentity;
         private readonly IApiAccessPolicy apiPolicy;
         private readonly bool allowReflectionTypeTokens;
@@ -209,7 +211,15 @@ public static partial class GameplayCapabilityPolicy
             var ownName = metadata.GetString(definition.Name);
             if (!allowSessionAssemblyNames && Reserved(ownName)) throw Invalid($"Author assembly '{ownName}' spoofs a framework or host assembly name.");
             foreach (var handle in metadata.AssemblyReferences) ValidateAssembly(ReferenceIdentity(handle));
-            foreach (var handle in metadata.TypeReferences) _ = GetTypeFromReference(metadata, handle, 0);
+            foreach (var handle in metadata.TypeReferences)
+            {
+                // The table alone cannot distinguish a readonly-byref modifier from
+                // a reference to the attribute as a type. Check its uses below.
+                if (IsFrameworkTypeReference(handle, "System.Runtime.InteropServices", "InAttribute"))
+                    readonlyByRefModifiers.Add(handle, false);
+                else
+                    _ = ResolveTypeReference(metadata, handle);
+            }
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.TypeSpec); row++)
                 _ = GetTypeFromSpecification(metadata, null, MetadataTokens.TypeSpecificationHandle(row), 0);
             foreach (var handle in metadata.TypeDefinitions)
@@ -327,6 +337,8 @@ public static partial class GameplayCapabilityPolicy
                 CheckSignature(property.DecodeSignature(this, null), property: true);
             }
             foreach (var handle in metadata.EventDefinitions) _ = Type(metadata.GetEventDefinition(handle).Type);
+            foreach (var (modifier, usedOnByRef) in readonlyByRefModifiers)
+                if (!usedOnByRef) _ = ResolveTypeReference(metadata, modifier);
             if (metadata.GetTableRowCount(TableIndex.ExportedType) != 0 || metadata.GetTableRowCount(TableIndex.File) != 0)
                 throw Invalid("Exported types and linked assembly modules are unsupported.");
         }
@@ -361,7 +373,7 @@ public static partial class GameplayCapabilityPolicy
 
         private Shape Type(EntityHandle handle) => handle.Kind switch
         {
-            HandleKind.TypeReference => GetTypeFromReference(metadata, (TypeReferenceHandle)handle, 0),
+            HandleKind.TypeReference => ResolveTypeReference(metadata, (TypeReferenceHandle)handle),
             HandleKind.TypeDefinition => GetTypeFromDefinition(metadata, (TypeDefinitionHandle)handle, 0),
             HandleKind.TypeSpecification => GetTypeFromSpecification(metadata, null, (TypeSpecificationHandle)handle, 0),
             _ => throw Invalid("Unsupported type/member declaring scope.")
@@ -383,6 +395,18 @@ public static partial class GameplayCapabilityPolicy
 
         public Shape GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind)
         {
+            // SignatureDecoder supplies kind zero for custom modifiers. Explicit
+            // class/value types and non-signature references use ordinary policy.
+            if (rawTypeKind == 0 && readonlyByRefModifiers.ContainsKey(handle))
+            {
+                var identity = ReferenceIdentity((AssemblyReferenceHandle)reader.GetTypeReference(handle).ResolutionScope);
+                return new("System.Runtime.InteropServices.InAttribute", identity, false, InModifier: handle);
+            }
+            return ResolveTypeReference(reader, handle);
+        }
+
+        private Shape ResolveTypeReference(MetadataReader reader, TypeReferenceHandle handle)
+        {
             if (++depth > 64) throw Invalid("Type nesting exceeds the profile limit.");
             try
             {
@@ -391,7 +415,7 @@ public static partial class GameplayCapabilityPolicy
                 string identity;
                 if (type.ResolutionScope.Kind == HandleKind.TypeReference)
                 {
-                    var outer = GetTypeFromReference(reader, (TypeReferenceHandle)type.ResolutionScope, 0);
+                    var outer = ResolveTypeReference(reader, (TypeReferenceHandle)type.ResolutionScope);
                     if (outer.Name.Length + name.Length + 1 > 1_024)
                         throw Invalid("Qualified type names cannot exceed 1024 characters.");
                     name = outer.Name + "+" + name;
@@ -477,10 +501,12 @@ public static partial class GameplayCapabilityPolicy
             _ => new(code.ToString(), "primitive", false, "System." + code)
         };
         public Shape GetArrayType(Shape elementType, ArrayShape shape) => shape.Rank is >= 1 and <= 32
-            ? elementType with { EncodedName = elementType.SignatureName + "[" + new string(',', shape.Rank - 1) + "]" }
+            ? elementType with { EncodedName = elementType.SignatureName + "[" + new string(',', shape.Rank - 1) + "]", IsByRef = false }
             : throw Invalid("Array rank exceeds the managed array limit.");
-        public Shape GetSZArrayType(Shape elementType) => elementType with { EncodedName = elementType.SignatureName + "[]" };
-        public Shape GetByReferenceType(Shape elementType) => elementType with { EncodedName = elementType.SignatureName + "&" };
+        public Shape GetSZArrayType(Shape elementType) =>
+            elementType with { EncodedName = elementType.SignatureName + "[]", IsByRef = false };
+        public Shape GetByReferenceType(Shape elementType) =>
+            elementType with { EncodedName = elementType.SignatureName + "&", IsByRef = true };
         public Shape GetPointerType(Shape elementType) => decodingStaticByteSpanConstructor && elementType.SignatureName == "System.Void"
             ? elementType with { EncodedName = "System.Void*" }
             : throw Invalid("Pointer signatures are unsupported.");
@@ -489,7 +515,17 @@ public static partial class GameplayCapabilityPolicy
             genericType with { EncodedName = genericType.SignatureName + "<" + string.Join(",", typeArguments.Select(type => type.SignatureName)) + ">" };
         public Shape GetGenericMethodParameter(object? genericContext, int index) => new("!!" + index, ownIdentity, true);
         public Shape GetGenericTypeParameter(object? genericContext, int index) => new("!" + index, ownIdentity, true);
-        public Shape GetModifiedType(Shape modifier, Shape unmodifiedType, bool isRequired) => unmodifiedType;
+        public Shape GetModifiedType(Shape modifier, Shape unmodifiedType, bool isRequired)
+        {
+            if (!modifier.InModifier.IsNil)
+            {
+                if (isRequired && unmodifiedType.IsByRef)
+                    readonlyByRefModifiers[modifier.InModifier] = true;
+                else
+                    _ = ResolveTypeReference(metadata, modifier.InModifier);
+            }
+            return unmodifiedType;
+        }
         public Shape GetPinnedType(Shape elementType) => throw Invalid("Pinned locals are unsupported.");
 
         private static void CheckSignature(MethodSignature<Shape> signature, bool property = false)
@@ -673,6 +709,12 @@ public static partial class GameplayCapabilityPolicy
                     _ => throw Invalid("Unsupported IL operand encoding.")
                 };
                 if (size > bytes.Length - offset) throw Invalid($"Truncated IL operand at IL offset {offset}.");
+                if (opcode.Operand == OperandType.InlineType && readonlyByRefModifiers.Count != 0)
+                {
+                    var type = MetadataTokens.EntityHandle(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4)));
+                    if (type.Kind == HandleKind.TypeReference && readonlyByRefModifiers.ContainsKey((TypeReferenceHandle)type))
+                        _ = Type(type);
+                }
                 if (size == 4 && opcode.Operand is OperandType.InlineMethod or OperandType.InlineTok)
                 {
                     var memberToken = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));

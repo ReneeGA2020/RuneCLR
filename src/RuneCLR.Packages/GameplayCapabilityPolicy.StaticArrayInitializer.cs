@@ -39,17 +39,17 @@ public static partial class GameplayCapabilityPolicy
             if (target.Kind != HandleKind.MemberReference) return false;
             var method = metadata.GetMemberReference((MemberReferenceHandle)target);
             if (method.GetKind() != MemberReferenceKind.Method || !metadata.StringComparer.Equals(method.Name, "InitializeArray") ||
-                !IsInitializerFrameworkType(method.Parent, "System.Runtime.CompilerServices", "RuntimeHelpers")) return false;
+                !IsFrameworkTypeReference(method.Parent, "System.Runtime.CompilerServices", "RuntimeHelpers")) return false;
             var signature = metadata.GetBlobReader(method.Signature);
             return signature.ReadByte() == 0x00 && signature.ReadCompressedInteger() == 2 &&
                 signature.ReadByte() == 0x01 && signature.ReadByte() == 0x12 &&
-                IsInitializerFrameworkType(signature.ReadTypeHandle(), "System", "Array") &&
+                IsFrameworkTypeReference(signature.ReadTypeHandle(), "System", "Array") &&
                 signature.ReadByte() == 0x11 &&
-                IsInitializerFrameworkType(signature.ReadTypeHandle(), "System", "RuntimeFieldHandle") &&
+                IsFrameworkTypeReference(signature.ReadTypeHandle(), "System", "RuntimeFieldHandle") &&
                 signature.RemainingBytes == 0;
         }
 
-        private bool IsInitializerFrameworkType(EntityHandle handle, string @namespace, string name)
+        private bool IsFrameworkTypeReference(EntityHandle handle, string @namespace, string name)
         {
             if (handle.Kind != HandleKind.TypeReference) return false;
             var type = metadata.GetTypeReference((TypeReferenceHandle)handle);
@@ -94,7 +94,7 @@ public static partial class GameplayCapabilityPolicy
                     !metadata.GetString(type.Name).StartsWith("__StaticArrayInitTypeSize=", StringComparison.Ordinal) ||
                     (type.Attributes & TypeAttributes.LayoutMask) != TypeAttributes.ExplicitLayout ||
                     type.GetGenericParameters().Count != 0 || type.GetFields().Count != 0 ||
-                    !IsInitializerFrameworkType(type.BaseType, "System", "ValueType"))
+                    !IsFrameworkTypeReference(type.BaseType, "System", "ValueType"))
                     return 0;
                 size = type.GetLayout().Size;
             }
