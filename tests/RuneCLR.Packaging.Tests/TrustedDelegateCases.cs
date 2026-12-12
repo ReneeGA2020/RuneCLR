@@ -47,6 +47,7 @@ internal static class TrustedDelegateCases
         yield return ("Trusted metadata supports closed generic methods and instance managed handlers", GenericAndInstanceHandlers);
         yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
         yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
+        yield return ("Generated locals have a separate bounded signature budget", GeneratedLocalSignatures);
         yield return ("Trusted provider evidence snapshots bytes and exposes full identity and hash", EvidenceSnapshot);
         yield return ("Trusted evidence rejects nondelegate types, missing names and conflicting provider identities", InvalidEvidence);
         yield return ("Trusted provider cannot be reclassified as author private or impersonated by author", AuthorOwnership);
@@ -310,6 +311,24 @@ internal static class TrustedDelegateCases
         var separated = image.ToArray();
         separated[code + tokenOffset - 1] = 0x00;
         Reject(() => f.Validate(separated, typeTokens: true), "Unsupported metadata token");
+    }
+
+    private static void GeneratedLocalSignatures()
+    {
+        using var f = new Fixture();
+        byte[] AuthorWithLocals(int count) => f.Author(
+            "public static class Entry { static int Read(out int x) => x = 1; public static int Run() { " +
+            string.Concat(Enumerable.Range(0, count).Select(i => $"Read(out var x{i});")) +
+            "return " + string.Join("+", Enumerable.Range(0, count).Select(i => $"x{i}")) + "; } }");
+        var large = AuthorWithLocals(700);
+        using var pe = new PEReader(new MemoryStream(large));
+        var md = pe.GetMetadataReader();
+        var run = md.MethodDefinitions.Single(h => md.GetString(md.GetMethodDefinition(h).Name) == "Run");
+        var locals = pe.GetMethodBody(md.GetMethodDefinition(run).RelativeVirtualAddress).LocalSignature;
+        Check.Assert(md.GetBlobReader(md.GetStandaloneSignature(locals).Signature).Length > 512,
+            "Expected a compiler-generated local signature above the member limit");
+        f.Validate(large);
+        Reject(() => f.Validate(AuthorWithLocals(2100)), "2048-byte");
     }
     private static void UnsafeAuthor()
     {

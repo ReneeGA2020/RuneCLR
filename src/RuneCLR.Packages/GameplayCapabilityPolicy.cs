@@ -252,8 +252,7 @@ public static partial class GameplayCapabilityPolicy
                 if (!body.LocalSignature.IsNil)
                 {
                     var locals = metadata.GetStandaloneSignature(body.LocalSignature);
-                    CheckBlob(locals.Signature);
-                    _ = locals.DecodeLocalSignature(this, null);
+                    CheckLocalSignature(locals);
                 }
                 foreach (var region in body.ExceptionRegions)
                     if (region.Kind == ExceptionRegionKind.Catch) _ = Type(region.CatchType);
@@ -302,10 +301,13 @@ public static partial class GameplayCapabilityPolicy
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.StandAloneSig); row++)
             {
                 var signature = metadata.GetStandaloneSignature(MetadataTokens.StandaloneSignatureHandle(row));
-                CheckBlob(signature.Signature);
                 if (signature.GetKind() == StandaloneSignatureKind.LocalVariables)
-                    _ = signature.DecodeLocalSignature(this, null);
-                else CheckSignature(signature.DecodeMethodSignature(this, null));
+                    CheckLocalSignature(signature);
+                else
+                {
+                    CheckBlob(signature.Signature);
+                    CheckSignature(signature.DecodeMethodSignature(this, null));
+                }
             }
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.GenericParamConstraint); row++)
                 _ = Type(metadata.GetGenericParameterConstraint(MetadataTokens.GenericParameterConstraintHandle(row)).Type);
@@ -445,6 +447,16 @@ public static partial class GameplayCapabilityPolicy
         {
             if (metadata.GetBlobReader(handle).Length > 512)
                 throw Invalid("Signature exceeds the 512-byte profile limit.");
+        }
+
+        private void CheckLocalSignature(StandaloneSignature signature)
+        {
+            // Generated initialization can contain many typed temporaries. Bound
+            // its local signature independently of member and TypeSpec signatures.
+            var blob = metadata.GetBlobReader(signature.Signature);
+            if (blob.Length > 2048)
+                throw Invalid("Local variable signature exceeds the 2048-byte profile limit.");
+            _ = signature.DecodeLocalSignature(this, null);
         }
 
         public Shape GetPrimitiveType(PrimitiveTypeCode code) => code switch
