@@ -46,7 +46,8 @@ public static partial class GameplayCapabilityPolicy
         string contractAssemblyIdentity, string? hostInterface, IReadOnlyCollection<string>? allowedMethods, IApiAccessPolicy? apiPolicy,
         bool allowReflectionTypeTokens = false, bool allowSessionAssemblyNames = false,
         bool allowManagedDelegateConstruction = false,
-        ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders = null)
+        ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders = null,
+        Func<AssemblyName, Assembly?>? resolveVerifiedRuntime = null)
     {
         ArgumentNullException.ThrowIfNull(privateAssemblyIdentities);
         if (image.IsEmpty || image.Length > ManagedAssemblyInspector.MaximumImageBytes)
@@ -56,7 +57,7 @@ public static partial class GameplayCapabilityPolicy
             using var pe = new PEReader(ImmutableArray.CreateRange(image.ToArray()));
             var reader = pe.GetMetadataReader(MetadataReaderOptions.None);
             new Inspection(reader, pe, privateAssemblyIdentities, contractAssemblyIdentity, hostInterface, allowedMethods, apiPolicy,
-                allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction, trustedDelegateProviders).Validate();
+                allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction, trustedDelegateProviders, resolveVerifiedRuntime).Validate();
         }
         catch (Exception error) when (error is BadImageFormatException or ArgumentException or
             InvalidOperationException or IndexOutOfRangeException or OverflowException)
@@ -171,7 +172,8 @@ public static partial class GameplayCapabilityPolicy
             string? hostInterface = null, IReadOnlyCollection<string>? allowedMethods = null, IApiAccessPolicy? apiPolicy = null,
             bool allowReflectionTypeTokens = false, bool allowSessionAssemblyNames = false,
             bool allowManagedDelegateConstruction = false,
-            ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders = null)
+            ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders = null,
+            Func<AssemblyName, Assembly?>? resolveVerifiedRuntime = null)
         {
             this.metadata = metadata;
             this.pe = pe;
@@ -186,6 +188,7 @@ public static partial class GameplayCapabilityPolicy
             else ownName.SetPublicKeyToken([]);
             ownIdentity = ownName.FullName!;
             this.trustedDelegateProviders = trustedDelegateProviders;
+            this.resolveVerifiedRuntime = resolveVerifiedRuntime;
             if (trustedDelegateProviders is not null)
             {
                 var sessionNames = identities.Append(ownIdentity).Select(i => new AssemblyName(i).Name).ToHashSet(StringComparer.OrdinalIgnoreCase);

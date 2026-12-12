@@ -54,6 +54,8 @@ internal static class TrustedDelegateCases
         yield return ("Trusted evidence rejects nondelegate types, missing names and conflicting provider identities", InvalidEvidence);
         yield return ("Trusted provider cannot be reclassified as author private or impersonated by author", AuthorOwnership);
         yield return ("Trusted delegate signature and generic arguments must match actual provider metadata", MismatchedSignatures);
+        yield return ("Trusted delegate signature types follow verified framework forwards", RuntimeForwardedSignature);
+        yield return ("Trusted delegate handlers support proven managed reference conversions", ReferenceConversions);
         yield return ("Trusted delegate rejects mismatched handler signatures and unsafe construction IL", InvalidHandlerAndIl);
         yield return ("Trusted delegate default-deny and exact include exceptions preserve policy diagnostics", PolicyRules);
         yield return ("Trusted delegate constructor, Invoke and signature dependency excludes remain effective", DependencyRules);
@@ -187,6 +189,88 @@ internal static class TrustedDelegateCases
             public static class Entry { public static Trusted.Callbacks.Callback<System.IntPtr> Value; }
             """)), "IntPtr");
     }
+    private static void RuntimeForwardedSignature()
+    {
+        using var directory = new TempDirectory();
+        var runtimeReference = Path.Combine(AppContext.BaseDirectory, "refs", "System.Runtime.dll");
+        var provider = Compile("TimingProvider", "public delegate System.TimeSpan Callback();", [runtimeReference]);
+        var providerPath = Path.Combine(directory.Path, "TimingProvider.dll");
+        File.WriteAllBytes(providerPath, provider);
+        const string source = """
+            public static class Entry
+            {
+                static System.TimeSpan Handle() => default;
+                public static Callback Make() => Handle;
+            }
+            """;
+        var author = Compile("TimingAuthor", source, [runtimeReference, providerPath]);
+        var facade = AssemblyLoadContext.Default.LoadFromAssemblyName(new AssemblyName("System.Runtime"));
+        Check.Assert(facade.GetType("System.TimeSpan") == typeof(TimeSpan), "The actual runtime facade forwards TimeSpan.");
+        var version = facade.GetName().Version!;
+        var earlier = ChangeRuntimeReferenceVersion(author, new Version(version.Major - 1, 0, 0, 0));
+        var later = ChangeRuntimeReferenceVersion(author, new Version(version.Major + 1, 0, 0, 0));
+        var evidence = TrustedDelegateProvider.Create(provider, "Callback");
+        void Validate(byte[] image, Func<AssemblyName, Assembly?>? resolve) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(image, [], Contract, Allow,
+                [evidence], false, false, resolve);
+
+        Validate(earlier, _ => facade);
+        Reject(() => Validate(earlier, null), "handler signature");
+        Reject(() => Validate(earlier, _ => typeof(object).Assembly), "handler signature");
+        Reject(() => Validate(later, _ => facade), "handler signature");
+
+        var distinctProvider = Compile("TimingProvider",
+            "namespace System { public struct TimeSpan { } } public delegate System.TimeSpan Callback();",
+            [runtimeReference]);
+        Reject(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [], Contract, Allow,
+            [TrustedDelegateProvider.Create(distinctProvider, "Callback")], false, false, _ => facade), "handler signature");
+    }
+
+    private static byte[] ChangeRuntimeReferenceVersion(byte[] image, Version version)
+    {
+        var copy = (byte[])image.Clone();
+        using var pe = new PEReader(new MemoryStream(image));
+        var reader = pe.GetMetadataReader();
+        var handle = reader.AssemblyReferences.Single(h => reader.GetString(reader.GetAssemblyReference(h).Name) == "System.Runtime");
+        var offset = pe.PEHeaders.MetadataStartOffset + reader.GetTableMetadataOffset(TableIndex.AssemblyRef) +
+            (MetadataTokens.GetRowNumber(handle) - 1) * reader.GetTableRowSize(TableIndex.AssemblyRef);
+        BinaryPrimitives.WriteUInt16LittleEndian(copy.AsSpan(offset), (ushort)version.Major);
+        return copy;
+    }
+
+    private static void ReferenceConversions()
+    {
+        using var directory = new TempDirectory();
+        const string provider = """
+            public interface IRoot { }
+            public interface ILeaf : IRoot { }
+            public sealed class Effect : ILeaf { }
+            public sealed class Other : IRoot { }
+            public delegate IRoot Callback(Effect value);
+            """;
+        const string author = """
+            public static class Entry
+            {
+                static Effect Handle(IRoot value) => (Effect)value;
+                public static Callback Make() => Handle;
+                public static bool Run() => Make()(new Effect()) is Effect;
+            }
+            """;
+        var providerBytes = Compile("VarianceProvider", provider, [CoreLib]);
+        var providerPath = Path.Combine(directory.Path, "VarianceProvider.dll");
+        File.WriteAllBytes(providerPath, providerBytes);
+        var authorBytes = Compile("VarianceAuthor", author, [CoreLib, providerPath]);
+        var evidence = TrustedDelegateProvider.Create(providerBytes, "Callback");
+        GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(authorBytes, [], Contract, Allow, [evidence]);
+
+        var different = Compile("VarianceProvider", provider.Replace("class Effect : ILeaf", "class Effect"),
+            [CoreLib]);
+        Reject(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(authorBytes, [], Contract, Allow,
+            [TrustedDelegateProvider.Create(different, "Callback")]), "handler signature");
+        var denied = Policy(ApiPolicyDefault.Allow, new ApiRule("deny-handler", ApiRuleEffect.Exclude, MemberName: "Handle", TypeName: "Entry"));
+        Reject(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(authorBytes, [], Contract, denied, [evidence]), "deny-handler");
+    }
+
     private static void InvalidHandlerAndIl()
     {
         using var f = new Fixture();

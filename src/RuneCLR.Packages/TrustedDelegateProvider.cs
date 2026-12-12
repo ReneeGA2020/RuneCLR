@@ -16,12 +16,15 @@ public sealed class TrustedDelegateProvider
     public string ImageSha256 { get; }
     public ImmutableArray<string> DelegateTypeNames { get; }
     internal ImmutableDictionary<string, Definition> Definitions { get; }
+    private readonly ImmutableDictionary<string, ImmutableArray<string>> referenceParents;
 
-    private TrustedDelegateProvider(string identity, string hash, ImmutableDictionary<string, Definition> definitions)
+    private TrustedDelegateProvider(string identity, string hash, ImmutableDictionary<string, Definition> definitions,
+        ImmutableDictionary<string, ImmutableArray<string>> referenceParents)
     {
         AssemblyIdentity = identity;
         ImageSha256 = hash;
         Definitions = definitions;
+        this.referenceParents = referenceParents;
         DelegateTypeNames = definitions.Keys.Order(StringComparer.Ordinal).ToImmutableArray();
     }
 
@@ -94,16 +97,61 @@ public sealed class TrustedDelegateProvider
                 definitions.Add(node.Name, new(arity, methods.ToImmutable()));
             }
             if (definitions.Count != selected.Count) throw Error("A selected delegate definition was not found in the provider.");
-            return new(identity, Convert.ToHexString(SHA256.HashData(snapshot)).ToLowerInvariant(), definitions.ToImmutable());
+            return new(identity, Convert.ToHexString(SHA256.HashData(snapshot)).ToLowerInvariant(), definitions.ToImmutable(),
+                ReadReferenceParents(reader, decoder));
         }
         catch (Exception e) when (e is BadImageFormatException or ArgumentException or InvalidOperationException or
             IndexOutOfRangeException or OverflowException)
         { throw Error("Malformed trusted delegate metadata: " + e.GetType().Name); }
     }
 
+    private static ImmutableDictionary<string, ImmutableArray<string>> ReadReferenceParents(MetadataReader reader, Decoder decoder)
+    {
+        var result = ImmutableDictionary.CreateBuilder<string, ImmutableArray<string>>(StringComparer.Ordinal);
+        foreach (var handle in reader.TypeDefinitions)
+        {
+            var type = reader.GetTypeDefinition(handle);
+            if (type.GetGenericParameters().Count != 0) continue;
+            var baseType = type.BaseType;
+            if (baseType.Kind == HandleKind.TypeReference)
+            {
+                var parent = decoder.Type(baseType);
+                if (parent.Name is "System.ValueType" or "System.Enum") continue;
+            }
+            var parents = ImmutableArray.CreateBuilder<string>();
+            if (!baseType.IsNil && baseType.Kind == HandleKind.TypeDefinition)
+                parents.Add(decoder.Type(baseType).Name);
+            foreach (var implemented in type.GetInterfaceImplementations())
+            {
+                var iface = reader.GetInterfaceImplementation(implemented).Interface;
+                if (iface.Kind == HandleKind.TypeDefinition)
+                    parents.Add(decoder.Type(iface).Name);
+            }
+            if (parents.Count != 0) result.Add(decoder.Type(handle).Name, parents.ToImmutable());
+        }
+        return result.ToImmutable();
+    }
+
+    internal bool HasReferenceConversion(string source, string target)
+    {
+        var pending = new Queue<string>();
+        var visited = new HashSet<string>(StringComparer.Ordinal) { source };
+        pending.Enqueue(source);
+        while (pending.TryDequeue(out var type) && visited.Count <= 256)
+        {
+            if (!referenceParents.TryGetValue(type, out var parents)) continue;
+            foreach (var parent in parents)
+            {
+                if (parent == target) return true;
+                if (visited.Add(parent)) pending.Enqueue(parent);
+            }
+        }
+        return false;
+    }
+
     internal sealed record Definition(int Arity, ImmutableDictionary<string, MethodShape> Methods);
     internal enum NodeKind { Primitive, Named, TypeParameter, MethodParameter, Generic, SzArray, Array, ByRef }
-    internal sealed record Node(NodeKind Kind, string Name, string Assembly, ImmutableArray<Node> Children)
+    internal sealed record Node(NodeKind Kind, string Name, string Assembly, ImmutableArray<Node> Children, byte SignatureKind = 0)
     {
         internal string Display => Kind switch
         {
@@ -112,9 +160,10 @@ public sealed class TrustedDelegateProvider
             NodeKind.SzArray => Children[0].Display + "[]", NodeKind.Array => Children[0].Display + Name,
             NodeKind.ByRef => Children[0].Display + "&", _ => Name
         };
-        internal bool Same(Node other) => Kind == other.Kind && Name == other.Name &&
-            StringComparer.OrdinalIgnoreCase.Equals(Assembly, other.Assembly) && Children.Length == other.Children.Length &&
-            Children.Zip(other.Children).All(p => p.First.Same(p.Second));
+        internal bool Same(Node other, Func<Node, Node, bool>? equivalent = null) => Kind == other.Kind && Name == other.Name &&
+            SignatureKind == other.SignatureKind &&
+            (StringComparer.OrdinalIgnoreCase.Equals(Assembly, other.Assembly) || equivalent?.Invoke(this, other) == true) &&
+            Children.Length == other.Children.Length && Children.Zip(other.Children).All(p => p.First.Same(p.Second, equivalent));
         internal Node Substitute(ImmutableArray<Node> types, ImmutableArray<Node> methods = default)
         {
             if (Kind == NodeKind.TypeParameter || Kind == NodeKind.MethodParameter)
@@ -142,8 +191,9 @@ public sealed class TrustedDelegateProvider
         internal bool CanonicalConstructor => Header == 0x20 && Arity == 0 && Return.Kind == NodeKind.Primitive &&
             Return.Name == "System.Void" && Parameters.Length == 2 && Parameters[0].Kind == NodeKind.Primitive &&
             Parameters[0].Name == "System.Object" && Parameters[1].Kind == NodeKind.Primitive && Parameters[1].Name == "System.IntPtr";
-        internal bool Same(MethodShape other) => Header == other.Header && Arity == other.Arity && Return.Same(other.Return) &&
-            Parameters.Length == other.Parameters.Length && Parameters.Zip(other.Parameters).All(p => p.First.Same(p.Second));
+        internal bool Same(MethodShape other, Func<Node, Node, bool>? equivalent = null) =>
+            Header == other.Header && Arity == other.Arity && Return.Same(other.Return, equivalent) &&
+            Parameters.Length == other.Parameters.Length && Parameters.Zip(other.Parameters).All(p => p.First.Same(p.Second, equivalent));
         internal MethodShape Substitute(ImmutableArray<Node> types, ImmutableArray<Node> methods = default) =>
             this with { Return = Return.Substitute(types, methods), Parameters = Parameters.Select(n => n.Substitute(types, methods)).ToImmutableArray() };
     }
@@ -218,7 +268,7 @@ public sealed class TrustedDelegateProvider
             var name = r.GetString(t.Name);
             if (!outer.IsNil) name = Type(outer).Name + "+" + name;
             else if (r.GetString(t.Namespace) is { Length: > 0 } ns) name = ns + "." + name;
-            return Leaf(NodeKind.Named, name, identity);
+            return Leaf(NodeKind.Named, name, identity) with { SignatureKind = kind };
         }
         public Node GetTypeFromReference(MetadataReader r, TypeReferenceHandle h, byte kind)
         {
@@ -227,11 +277,11 @@ public sealed class TrustedDelegateProvider
             if (t.ResolutionScope.Kind == HandleKind.TypeReference)
             {
                 var outer = Type(t.ResolutionScope);
-                return Leaf(NodeKind.Named, outer.Name + "+" + name, outer.Assembly);
+                return Leaf(NodeKind.Named, outer.Name + "+" + name, outer.Assembly) with { SignatureKind = kind };
             }
             if (t.ResolutionScope.Kind != HandleKind.AssemblyReference) throw Error("Type reference requires assembly scope.");
             if (r.GetString(t.Namespace) is { Length: > 0 } ns) name = ns + "." + name;
-            return Leaf(NodeKind.Named, name, Reference(r, (AssemblyReferenceHandle)t.ResolutionScope));
+            return Leaf(NodeKind.Named, name, Reference(r, (AssemblyReferenceHandle)t.ResolutionScope)) with { SignatureKind = kind };
         }
         public Node GetTypeFromSpecification(MetadataReader r, object? context, TypeSpecificationHandle h, byte kind)
         {
