@@ -16,7 +16,7 @@ public static partial class GameplayCapabilityPolicy
 
         private enum LookupValue : byte
         {
-            Unknown, Null, RuntimeType, TypeToken, DefaultBinder, EmptyTypes, Integer, Zero, String
+            Unknown, Null, RuntimeType, TypeToken, DefaultBinder, EmptyTypes, IndexTypes, Integer, Zero, String
         }
 
         private readonly record struct LookupInstruction(int Offset, int End, string Name, OperandType Operand, int Value);
@@ -51,7 +51,7 @@ public static partial class GameplayCapabilityPolicy
                 var uses = instructions.Where(i => i.Operand is OperandType.InlineMethod or OperandType.InlineTok
                     && tokens.Contains(i.Value)).ToArray();
                 if (uses.Length == 0) continue;
-                if (!body.ExceptionRegions.IsEmpty || uses.Any(i => i.Name is not ("call" or "callvirt"))
+                if (uses.Any(i => i.Name is not ("call" or "callvirt"))
                     || !ProveLookupBody(instructions, uses, body))
                 {
                     foreach (var use in uses) rejected.Add(use.Value);
@@ -133,10 +133,109 @@ public static partial class GameplayCapabilityPolicy
             return result;
         }
 
+        private enum LookupRegionKind { Outside, Try, Finally }
+
+        private static bool TryGetLookupFinally(MethodBodyBlock body, Dictionary<int, LookupInstruction> program,
+            out ExceptionRegion? cleanup)
+        {
+            cleanup = null;
+            if (body.ExceptionRegions.IsEmpty) return true;
+            if (body.ExceptionRegions is not [{ Kind: ExceptionRegionKind.Finally } region]) return false;
+            var end = body.GetILBytes()!.Length;
+            if (region.TryLength <= 0 || region.HandlerLength <= 0 || region.HandlerOffset <= 0 ||
+                !program.ContainsKey(region.TryOffset) || !program.ContainsKey(region.HandlerOffset) ||
+                (long)region.TryOffset + region.TryLength > region.HandlerOffset ||
+                (long)region.HandlerOffset + region.HandlerLength > end)
+                return false;
+            var tryEnd = region.TryOffset + region.TryLength;
+            var handlerEnd = region.HandlerOffset + region.HandlerLength;
+            if (!program.ContainsKey(tryEnd) || handlerEnd != end && !program.ContainsKey(handlerEnd)) return false;
+            cleanup = region;
+            return true;
+        }
+
+        private static LookupRegionKind LookupRegion(ExceptionRegion? cleanup, int offset)
+        {
+            if (cleanup is not { } region) return LookupRegionKind.Outside;
+            if ((uint)(offset - region.TryOffset) < (uint)region.TryLength) return LookupRegionKind.Try;
+            if ((uint)(offset - region.HandlerOffset) < (uint)region.HandlerLength) return LookupRegionKind.Finally;
+            return LookupRegionKind.Outside;
+        }
+
+        private Dictionary<int, int> FindIndexTypeInitializers(List<LookupInstruction> instructions, ExceptionRegion? cleanup)
+        {
+            var result = new Dictionary<int, int>();
+            if (instructions.Any(i => i.Operand == OperandType.InlineSwitch)) return result;
+            var targets = instructions.Where(i => i.Operand is OperandType.InlineBrTarget or OperandType.ShortInlineBrTarget)
+                .Select(i => (long)i.End + i.Value).ToHashSet();
+            for (var i = 1; i < instructions.Count; i++)
+            {
+                var start = instructions[i];
+                if (start.Name != "newarr" || !TryGetInteger(instructions[i - 1], out var length) ||
+                    length <= 0 || length > (instructions.Count - i - 1) / 5 ||
+                    !IsRuntimeType(MetadataTokens.EntityHandle(start.Value), typeof(Type)))
+                    continue;
+                var region = LookupRegion(cleanup, start.Offset);
+                var end = i + 1 + length * 5;
+                var safe = true;
+                for (var slot = 0; slot < length; slot++)
+                {
+                    var at = i + 1 + slot * 5;
+                    if (instructions[at].Name != "dup" ||
+                        !TryGetInteger(instructions[at + 1], out var index) || index != slot ||
+                        instructions[at + 2].Name != "ldtoken" ||
+                        !IsLookupTypeToken(MetadataTokens.EntityHandle(instructions[at + 2].Value)) ||
+                        !IsLookupTypeFromHandle(instructions[at + 3]) ||
+                        instructions[at + 4].Name != "stelem.ref")
+                    {
+                        safe = false;
+                        break;
+                    }
+                }
+                for (var at = i; safe && at < end; at++)
+                    safe = !targets.Contains(instructions[at].Offset) && LookupRegion(cleanup, instructions[at].Offset) == region;
+                if (safe && LookupRegion(cleanup, instructions[i - 1].Offset) == region)
+                    result.Add(start.Offset, instructions[end - 1].End);
+            }
+            return result;
+        }
+
+        private static bool TryGetInteger(LookupInstruction instruction, out int value)
+        {
+            value = instruction.Value;
+            if (instruction.Name is "ldc.i4" or "ldc.i4.s") return true;
+            if (instruction.Name is { Length: 8 } name && name.StartsWith("ldc.i4.", StringComparison.Ordinal)
+                && name[7] is >= '0' and <= '8')
+            {
+                value = name[7] - '0';
+                return true;
+            }
+            return false;
+        }
+
+        private static bool IsLookupTypeToken(EntityHandle handle) =>
+            handle.Kind is HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification;
+
+        private bool IsLookupTypeFromHandle(LookupInstruction instruction)
+        {
+            if (instruction.Name != "call") return false;
+            var handle = MetadataTokens.EntityHandle(instruction.Value);
+            if (handle.Kind != HandleKind.MemberReference) return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+            return member.GetKind() == MemberReferenceKind.Method && metadata.StringComparer.Equals(member.Name, "GetTypeFromHandle") &&
+                IsRuntimeType(member.Parent, typeof(Type)) && IsTypeFromHandleSignature(EvidenceDecoder.Method(member.Signature));
+        }
+
+        private bool IsTypeFromHandleSignature(MethodShape signature) =>
+            signature.Header == 0 && signature.Arity == 0 && signature.Parameters is [var token] &&
+            IsRuntimeType(token, typeof(RuntimeTypeHandle)) && IsRuntimeType(signature.Return, typeof(Type));
+
         private bool ProveLookupBody(List<LookupInstruction> instructions, LookupInstruction[] uses, MethodBodyBlock body)
         {
             var program = instructions.ToDictionary(i => i.Offset);
             var guarded = uses.Select(i => i.Offset).ToHashSet();
+            if (!TryGetLookupFinally(body, program, out var cleanup)) return false;
+            var arrays = FindIndexTypeInitializers(instructions, cleanup);
             var states = new Dictionary<int, LookupState>();
             var pending = new Queue<int>();
             var locals = 0;
@@ -148,18 +247,57 @@ public static partial class GameplayCapabilityPolicy
             if (instructions.Count > 8192 || body.MaxStack > 128) return false;
             states.Add(0, new([], new LookupValue[locals]));
             pending.Enqueue(0);
+            if (cleanup is { } finallyRegion)
+            {
+                // An exception can enter finally at any point in the try body.
+                states.Add(finallyRegion.HandlerOffset, new([], new LookupValue[locals]));
+                pending.Enqueue(finallyRegion.HandlerOffset);
+            }
             var remainingSteps = 32768;
             while (pending.TryDequeue(out var offset))
             {
                 if (--remainingSteps < 0) return false;
                 if (!program.TryGetValue(offset, out var instruction)) return false;
                 var state = states[offset].Copy();
+                var region = LookupRegion(cleanup, offset);
+                if (arrays.TryGetValue(offset, out var initialized))
+                {
+                    if (state.Stack.Count == 0 || state.Stack[^1] != LookupValue.Integer ||
+                        state.Stack.Count + 3 > body.MaxStack) return false;
+                    state.Stack[^1] = LookupValue.IndexTypes;
+                    if (!Follow(initialized, state, fallthrough: true)) return false;
+                    continue;
+                }
+                if (instruction.Name is "leave" or "leave.s")
+                {
+                    var target = instruction.End + instruction.Value;
+                    if (region != LookupRegionKind.Try || LookupRegion(cleanup, target) != LookupRegionKind.Outside ||
+                        !Merge(target, new([], new LookupValue[locals]))) return false;
+                    continue;
+                }
+                if (instruction.Name == "endfinally")
+                {
+                    if (region != LookupRegionKind.Finally || state.Stack.Count != 0) return false;
+                    continue;
+                }
                 if (!ApplyLookupInstruction(instruction, state, guarded.Contains(offset)) || state.Stack.Count > body.MaxStack)
                     return false;
-                if (instruction.Name == "ret") continue;
+                if (instruction.Name == "ret")
+                {
+                    if (region != LookupRegionKind.Outside) return false;
+                    continue;
+                }
                 var branch = instruction.Operand is OperandType.ShortInlineBrTarget or OperandType.InlineBrTarget;
-                if (branch && !Merge(instruction.End + instruction.Value, state)) return false;
-                if (instruction.Name is not ("br" or "br.s") && !Merge(instruction.End, state)) return false;
+                if (branch && !Follow(instruction.End + instruction.Value, state, fallthrough: false)) return false;
+                if (instruction.Name is not ("br" or "br.s") && !Follow(instruction.End, state, fallthrough: true)) return false;
+
+                bool Follow(int target, LookupState outgoing, bool fallthrough)
+                {
+                    var next = LookupRegion(cleanup, target);
+                    return (region == next || fallthrough && region == LookupRegionKind.Outside &&
+                        next == LookupRegionKind.Try && target == cleanup!.Value.TryOffset && outgoing.Stack.Count == 0)
+                        && Merge(target, outgoing);
+                }
             }
             return guarded.All(states.ContainsKey);
 
@@ -198,6 +336,7 @@ public static partial class GameplayCapabilityPolicy
             {
                 (LookupValue.Null, LookupValue.DefaultBinder) or (LookupValue.DefaultBinder, LookupValue.Null) => LookupValue.DefaultBinder,
                 (LookupValue.Zero, LookupValue.Integer) or (LookupValue.Integer, LookupValue.Zero) => LookupValue.Integer,
+                (LookupValue.EmptyTypes, LookupValue.IndexTypes) or (LookupValue.IndexTypes, LookupValue.EmptyTypes) => LookupValue.IndexTypes,
                 _ => LookupValue.Unknown,
             };
 
@@ -228,7 +367,7 @@ public static partial class GameplayCapabilityPolicy
                     if (!Pop(2)) return false;
                     stack.Add(LookupValue.Integer); return true;
                 case "ldtoken":
-                    stack.Add(MetadataTokens.EntityHandle(value).Kind is HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification
+                    stack.Add(IsLookupTypeToken(MetadataTokens.EntityHandle(value))
                         ? LookupValue.TypeToken : LookupValue.Unknown);
                     return true;
                 case "newarr":
@@ -244,7 +383,7 @@ public static partial class GameplayCapabilityPolicy
                     stack[^1] = LookupValue.Unknown;
                     return true;
                 case "newobj":
-                    return ApplyLookupCall(MetadataTokens.EntityHandle(value), stack, false, construct: true);
+                    return ApplyLookupCall(MetadataTokens.EntityHandle(value), state, false, construct: true);
                 case "call": case "callvirt":
                     if (guarded)
                     {
@@ -253,9 +392,9 @@ public static partial class GameplayCapabilityPolicy
                             stack[^5] is not (LookupValue.Integer or LookupValue.Zero) ||
                             stack[^4] is not (LookupValue.Null or LookupValue.DefaultBinder) ||
                             stack[^3] is not (LookupValue.RuntimeType or LookupValue.Null) ||
-                            stack[^2] != LookupValue.EmptyTypes || stack[^1] != LookupValue.Null) return false;
+                            stack[^2] is not (LookupValue.EmptyTypes or LookupValue.IndexTypes) || stack[^1] != LookupValue.Null) return false;
                     }
-                    return ApplyLookupCall(MetadataTokens.EntityHandle(value), stack, guarded);
+                    return ApplyLookupCall(MetadataTokens.EntityHandle(value), state, guarded);
             }
             if (name is "ldloc" or "ldloc.s" or "stloc" or "stloc.s")
                 return Local(name[0] == 'l', value);
@@ -280,6 +419,16 @@ public static partial class GameplayCapabilityPolicy
             }
         }
 
+        private static void ForgetIndexTypes(LookupState state)
+        {
+            // A call outside the verified lookup can retain or mutate an array. Drop all
+            // nonempty-array facts, including aliases in locals. Empty arrays have no slots.
+            for (var i = 0; i < state.Stack.Count; i++)
+                if (state.Stack[i] == LookupValue.IndexTypes) state.Stack[i] = LookupValue.Unknown;
+            for (var i = 0; i < state.Locals.Length; i++)
+                if (state.Locals[i] == LookupValue.IndexTypes) state.Locals[i] = LookupValue.Unknown;
+        }
+
         private bool IsEmptyTypesField(EntityHandle handle)
         {
             if (handle.Kind != HandleKind.MemberReference) return false;
@@ -288,8 +437,9 @@ public static partial class GameplayCapabilityPolicy
                 IsRuntimeType(member.Parent, typeof(Type)) && IsRuntimeArray(member.DecodeFieldSignature(EvidenceDecoder, null), typeof(Type));
         }
 
-        private bool ApplyLookupCall(EntityHandle handle, List<LookupValue> stack, bool guarded, bool construct = false)
+        private bool ApplyLookupCall(EntityHandle handle, LookupState state, bool guarded, bool construct = false)
         {
+            var stack = state.Stack;
             var methodSpec = handle.Kind == HandleKind.MethodSpecification
                 ? metadata.GetMethodSpecification((MethodSpecificationHandle)handle) : default;
             var target = handle.Kind == HandleKind.MethodSpecification ? methodSpec.Method : handle;
@@ -302,8 +452,7 @@ public static partial class GameplayCapabilityPolicy
                 signature = EvidenceDecoder.Method(member.Signature);
                 var name = metadata.GetString(member.Name);
                 if (handle == target && name == "GetTypeFromHandle" && IsRuntimeType(member.Parent, typeof(Type)) &&
-                    signature.Header == 0 && signature.Arity == 0 && signature.Parameters is [var token] &&
-                    IsRuntimeType(token, typeof(RuntimeTypeHandle)) && IsRuntimeType(signature.Return, typeof(Type)) &&
+                    IsTypeFromHandleSignature(signature) &&
                     stack.Count != 0 && stack[^1] == LookupValue.TypeToken)
                     result = LookupValue.RuntimeType;
                 else if (handle == target && name == "get_DefaultBinder" && IsRuntimeType(member.Parent, typeof(Type)) &&
@@ -320,6 +469,7 @@ public static partial class GameplayCapabilityPolicy
             else return false;
             var consumed = signature.Parameters.Length + (!construct && (signature.Header & 0x20) != 0 ? 1 : 0);
             if (stack.Count < consumed || guarded && consumed != 7 || (signature.Header & 0x0f) != 0) return false;
+            if (!guarded && (construct || result == LookupValue.Unknown)) ForgetIndexTypes(state);
             stack.RemoveRange(stack.Count - consumed, consumed);
             if (construct || signature.Return is not { Kind: NodeKind.Primitive, Name: "System.Void" })
                 stack.Add(construct ? LookupValue.Unknown : result);
