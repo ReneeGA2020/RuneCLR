@@ -48,6 +48,7 @@ internal static class TrustedDelegateCases
         yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
         yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
         yield return ("Generated locals have a separate bounded signature budget", GeneratedLocalSignatures);
+        yield return ("UTF-8 literals get readonly spans sourced from compiler data", StaticByteLiterals);
         yield return ("Trusted provider evidence snapshots bytes and exposes full identity and hash", EvidenceSnapshot);
         yield return ("Trusted evidence rejects nondelegate types, missing names and conflicting provider identities", InvalidEvidence);
         yield return ("Trusted provider cannot be reclassified as author private or impersonated by author", AuthorOwnership);
@@ -329,6 +330,33 @@ internal static class TrustedDelegateCases
             "Expected a compiler-generated local signature above the member limit");
         f.Validate(large);
         Reject(() => f.Validate(AuthorWithLocals(2100)), "2048-byte");
+    }
+
+    private static void StaticByteLiterals()
+    {
+        using var f = new Fixture();
+        var literals = f.Author("""
+            using System;
+            public static class Entry
+            {
+                static ReadOnlySpan<byte> Message => "星火\0!"u8;
+                public static int Run() { var prefix = "test"u8; return prefix[0] + Message.Length; }
+            }
+            """);
+        Reject(() => f.Validate(literals), "Pointer signatures");
+        f.Validate(literals, typeTokens: true);
+        Reject(() => f.Validate(literals, Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-span", ApiRuleEffect.Exclude, TypeName: "System.ReadOnlySpan`1", MemberName: ".ctor")),
+            typeTokens: true), "deny-span");
+
+        var pointer = f.Author("""
+            using System;
+            public static class Entry
+            {
+                public static unsafe ReadOnlySpan<byte> FromPointer(byte* p) => new(p, 1);
+            }
+            """, allowUnsafe: true);
+        Reject(() => f.Validate(pointer, typeTokens: true), "Pointer signatures");
     }
     private static void UnsafeAuthor()
     {

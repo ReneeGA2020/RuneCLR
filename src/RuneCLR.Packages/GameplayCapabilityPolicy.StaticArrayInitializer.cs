@@ -29,7 +29,7 @@ public static partial class GameplayCapabilityPolicy
                     return false;
             }
             var target = MetadataTokens.EntityHandle(BinaryPrimitives.ReadInt32LittleEndian(il.AsSpan(call + 1, 4)));
-            return IsArrayInitializerMethod(target) && HasCompilerArrayData(field);
+            return IsArrayInitializerMethod(target) && CompilerDataSize(field) > 0;
 
             bool Interior(long boundary) => boundary > array && boundary < call + 5;
         }
@@ -62,7 +62,7 @@ public static partial class GameplayCapabilityPolicy
                 IsTrustedBclAssembly(ReferenceIdentity(scope));
         }
 
-        private bool HasCompilerArrayData(FieldDefinitionHandle handle)
+        private int CompilerDataSize(FieldDefinitionHandle handle)
         {
             var field = metadata.GetFieldDefinition(handle);
             const FieldAttributes required = FieldAttributes.Static | FieldAttributes.InitOnly | FieldAttributes.HasFieldRVA;
@@ -73,9 +73,9 @@ public static partial class GameplayCapabilityPolicy
                 !metadata.StringComparer.Equals(declaring.Name, "<PrivateImplementationDetails>") ||
                 !declaring.Namespace.IsNil || !declaring.GetDeclaringType().IsNil ||
                 declaring.GetGenericParameters().Count != 0)
-                return false;
+                return 0;
             var signature = metadata.GetBlobReader(field.Signature);
-            if (signature.ReadByte() != 0x06) return false;
+            if (signature.ReadByte() != 0x06) return 0;
             var kind = signature.ReadByte();
             var size = (SignatureTypeCode)kind switch
             {
@@ -88,20 +88,20 @@ public static partial class GameplayCapabilityPolicy
             if (kind == 0x11)
             {
                 var typeHandle = signature.ReadTypeHandle();
-                if (typeHandle.Kind != HandleKind.TypeDefinition) return false;
+                if (typeHandle.Kind != HandleKind.TypeDefinition) return 0;
                 var type = metadata.GetTypeDefinition((TypeDefinitionHandle)typeHandle);
                 if (type.GetDeclaringType() != declaringHandle ||
                     !metadata.GetString(type.Name).StartsWith("__StaticArrayInitTypeSize=", StringComparison.Ordinal) ||
                     (type.Attributes & TypeAttributes.LayoutMask) != TypeAttributes.ExplicitLayout ||
                     type.GetGenericParameters().Count != 0 || type.GetFields().Count != 0 ||
                     !IsInitializerFrameworkType(type.BaseType, "System", "ValueType"))
-                    return false;
+                    return 0;
                 size = type.GetLayout().Size;
             }
             return signature.RemainingBytes == 0 && size > 0 && size <= ManagedAssemblyInspector.MaximumImageBytes &&
                 pe.PEHeaders.SectionHeaders.Any(section => rva >= section.VirtualAddress &&
                     (long)rva - section.VirtualAddress + size <= section.SizeOfRawData) &&
-                pe.GetSectionData(rva).Length >= size;
+                pe.GetSectionData(rva).Length >= size ? size : 0;
         }
     }
 }
