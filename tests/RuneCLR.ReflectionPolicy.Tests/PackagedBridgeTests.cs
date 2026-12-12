@@ -37,6 +37,25 @@ internal static partial class ReflectionPolicyTests
                 Pass("packaged bridge rejects the actual override before its body: " + name);
             }
 
+            var libraryCall = Bind("LibraryVirtual");
+            static bool Refused(Func<int> call)
+            {
+                try { _ = call(); return false; }
+                catch (InvalidOperationException error)
+                {
+                    return error.Message.StartsWith("Reflection access:", StringComparison.Ordinal);
+                }
+            }
+            var task = Task.Run(() => Refused(libraryCall));
+            Assert(task.Wait(TimeSpan.FromSeconds(5)) && task.Result && Count() == 1,
+                "The denied target executed through a task.");
+            bool threadRefused = false;
+            var thread = new Thread(() => threadRefused = Refused(libraryCall)) { IsBackground = true };
+            thread.Start();
+            Assert(thread.Join(TimeSpan.FromSeconds(5)) && threadRefused && Count() == 1,
+                "The denied target executed through a thread.");
+            Pass("packaged bridge checks author origins on task and thread callbacks");
+
             attachment.Dispose();
             Expect<ObjectDisposedException>(() => attachment.LoadOwnedImage(bytes));
             Expect<InvalidOperationException>(() => property());
