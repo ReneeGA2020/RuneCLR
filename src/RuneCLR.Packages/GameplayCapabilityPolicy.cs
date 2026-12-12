@@ -555,7 +555,11 @@ public static partial class GameplayCapabilityPolicy
             "System.Func`1", "System.Func`2", "System.Func`3", "System.Func`4", "System.Func`5",
             "System.Func`6", "System.Func`7", "System.Func`8", "System.Func`9", "System.Func`10",
             "System.Func`11", "System.Func`12", "System.Func`13", "System.Func`14", "System.Func`15",
-            "System.Func`16", "System.Func`17"
+            "System.Func`16", "System.Func`17",
+            // 官方 GameSparkCore DelayOnce/DelayRepeat/DelayLoop、GameSystemUI ShopWindow 与
+            // GameCore.Timers.Timer.Elapsed 的作者回调都直接构造该 BCL 委托；只承认这一个精确类型，
+            // 不放开 System.Timers 的定时器创建或线程能力。
+            "System.Timers.ElapsedEventHandler"
         };
 
         /// <summary>Trusted BCL identity by exact simple name plus the .NET public key token.</summary>
@@ -571,6 +575,8 @@ public static partial class GameplayCapabilityPolicy
                 {
                     "System.Private.CoreLib" => hex == "7cec85d7bea7798e",
                     "System.Runtime" => hex == "b03f5f7f11d50a3a",
+                    // ElapsedEventHandler 在 .NET 9+ 的 System.ComponentModel.TypeConverter 中。
+                    "System.ComponentModel.TypeConverter" => hex == "b03f5f7f11d50a3a",
                     _ => false
                 };
             }

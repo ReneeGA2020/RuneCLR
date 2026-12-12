@@ -50,6 +50,7 @@ internal static class TrustedDelegateCases
         yield return ("Generated locals have a separate bounded signature budget", GeneratedLocalSignatures);
         yield return ("UTF-8 literals get readonly spans sourced from compiler data", StaticByteLiterals);
         yield return ("Managed in, out and ref declarations and calls preserve type and member policy", ManagedByRefSignatures);
+        yield return ("System.Timers.ElapsedEventHandler is admitted by exact BCL identity and other delegates stay rejected", ElapsedHandler);
         yield return ("Trusted provider evidence snapshots bytes and exposes full identity and hash", EvidenceSnapshot);
         yield return ("Trusted evidence rejects nondelegate types, missing names and conflicting provider identities", InvalidEvidence);
         yield return ("Trusted provider cannot be reclassified as author private or impersonated by author", AuthorOwnership);
@@ -94,6 +95,37 @@ internal static class TrustedDelegateCases
         var error = Check.Throws<InvalidDataException>(action);
         Check.Assert(error.Message.Contains(contains, StringComparison.OrdinalIgnoreCase), error.Message);
     }
+    private static void ElapsedHandler()
+    {
+        var author = Compile("ElapsedAuthor", """
+            using System.Timers;
+            public static class Entry
+            {
+                static void Handle(object? sender, ElapsedEventArgs e) { }
+                public static ElapsedEventHandler Make() => new ElapsedEventHandler(Handle);
+            }
+            """, [CoreLib, typeof(System.Timers.ElapsedEventHandler).Assembly.Location, Assembly.Load("System.Runtime").Location]);
+        GameplayCapabilityPolicy.ValidateWithStandardManagedDelegates(author, [], Contract, Allow);
+        var timerCallback = Compile("TimerCallbackAuthor", """
+            using System.Threading;
+            public static class Entry
+            {
+                static void Handle(object? state) { }
+                public static TimerCallback Make() => new TimerCallback(Handle);
+            }
+            """, [CoreLib]);
+        Reject(() => GameplayCapabilityPolicy.ValidateWithStandardManagedDelegates(timerCallback, [], Contract, Allow), "IntPtr");
+        var lookalike = Compile("LookalikeAuthor", """
+            public delegate void ElapsedEventHandler(object sender, System.EventArgs e);
+            public static class Entry
+            {
+                static void Handle(object sender, System.EventArgs e) { }
+                public static ElapsedEventHandler Make() => new ElapsedEventHandler(Handle);
+            }
+            """, [CoreLib]);
+        Reject(() => GameplayCapabilityPolicy.ValidateWithStandardManagedDelegates(lookalike, [], Contract, Allow), "non-IL");
+    }
+
     private static void GenericTaskDelegate()
     {
         using var f = new Fixture();
