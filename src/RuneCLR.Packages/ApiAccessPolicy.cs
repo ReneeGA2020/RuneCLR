@@ -19,6 +19,9 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
 
     // Supplied by the runtime bridge for resolved metadata. Static references have no loaded member.
     public ApiRuntimeMember? RuntimeMember { get; init; }
+
+    /// <summary>Set by IL admission after proving a default-binder lookup on the verified runtime.</summary>
+    public bool IsProvenDefaultBinderLookup { get; internal init; }
 }
 
 public readonly record struct ApiRuntimeMember(Guid ModuleVersionId, int MetadataToken,

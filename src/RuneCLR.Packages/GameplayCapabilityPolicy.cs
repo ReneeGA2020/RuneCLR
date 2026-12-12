@@ -214,6 +214,8 @@ public static partial class GameplayCapabilityPolicy
             var ownName = metadata.GetString(definition.Name);
             if (!allowSessionAssemblyNames && Reserved(ownName)) throw Invalid($"Author assembly '{ownName}' spoofs a framework or host assembly name.");
             foreach (var handle in metadata.AssemblyReferences) ValidateAssembly(ReferenceIdentity(handle));
+            if (allowReflectionTypeTokens && resolveVerifiedRuntime is not null)
+                ProveDefaultBinderLookups();
             foreach (var handle in metadata.TypeReferences)
             {
                 // The table alone cannot distinguish a readonly-byref modifier from
@@ -312,7 +314,10 @@ public static partial class GameplayCapabilityPolicy
                 else
                 {
                     Demand(new(declaring.Assembly, member.GetKind() == MemberReferenceKind.Method ? ApiTargetKind.Method : ApiTargetKind.Field,
-                        declaring.Name, name, methodShape));
+                        declaring.Name, name, methodShape)
+                    {
+                        IsProvenDefaultBinderLookup = provenBinderReferences.Contains(handle)
+                    });
                 }
             }
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.MethodSpec); row++)
@@ -437,7 +442,10 @@ public static partial class GameplayCapabilityPolicy
                 }
                 else throw Invalid("Type references must have explicit assembly or nested-type scope.");
                 ValidateAssembly(identity);
-                Demand(new(identity, ApiTargetKind.Type, name));
+                Demand(new(identity, ApiTargetKind.Type, name)
+                {
+                    IsProvenDefaultBinderLookup = provenBinderSignatureTypes.Contains(handle)
+                });
                 return new(name, identity, privateIdentities.Contains(identity));
             }
             finally { depth--; }
