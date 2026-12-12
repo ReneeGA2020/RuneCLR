@@ -25,6 +25,20 @@ internal static partial class ReflectionPolicyTests
                 Console.WriteLine("REFLECTION_POLICY_STOCK_TESTS PASS");
                 return 0;
             }
+            if (args is ["--packaged-bridge"])
+            {
+                AppContext.SetSwitch("RuneCLR.EnableReflectionPolicy", true);
+                var context = ExercisePackagedBridge();
+                for (int i = 0; i < 15 && context.IsAlive; i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+                Assert(!context.IsAlive, "The packaged bridge retained the retired context.");
+                Pass("packaged bridge retires its Required context");
+                return 0;
+            }
             if (args.Length != 1 || args[0] != "--require-private-runtime") return 2;
             AppContext.SetSwitch("RuneCLR.EnableReflectionPolicy", true);
             using (PrototypeReflectionPolicy.Enter(GameplayCapabilityPolicy.CreateApiPolicy([], Contract))) { }

@@ -2,11 +2,20 @@ using System.Collections.Immutable;
 using System.Reflection;
 using RuneCLR.Packages;
 
+#if RUNECLR_PACKAGES_REFLECTION
+namespace RuneCLR.Packages;
+#else
 namespace RuneCLR.Runtime;
+#endif
 
 /// <summary>A trusted-boundary experiment, not automatic interception of author reflection.
 /// The shipped gameplay profile still denies general reflection; runtime entry coverage is separate.</summary>
-public sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
+#if RUNECLR_PACKAGES_REFLECTION
+internal
+#else
+public
+#endif
+sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
 {
     private readonly IApiAccessPolicy policy = policy ?? throw new ArgumentNullException(nameof(policy));
     private readonly Func<Assembly, bool>? sessionOwns;

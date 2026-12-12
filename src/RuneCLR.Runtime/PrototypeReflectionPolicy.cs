@@ -2,11 +2,20 @@ using System.Reflection;
 using System.Runtime.Loader;
 using RuneCLR.Packages;
 
+#if RUNECLR_PACKAGES_REFLECTION
+namespace RuneCLR.Packages;
+#else
 namespace RuneCLR.Runtime;
+#endif
 
 /// <summary>Installs a trusted host's policy for the private reflection experiment.
 /// This does not enable reflection in versioned gameplay packages or cover every reflection route.</summary>
-public static class PrototypeReflectionPolicy
+#if RUNECLR_PACKAGES_REFLECTION
+internal
+#else
+public
+#endif
+static class PrototypeReflectionPolicy
 {
     // Only the fixed CoreLib entry is cached, never a policy, session or author metadata.
     private static readonly Lazy<Func<Action<MemberInfo, object?, object?[]?, int>, IDisposable>> Entry = new(Bind);
@@ -53,7 +62,7 @@ public static class PrototypeReflectionPolicy
             var type = typeof(MethodInfo).Assembly.GetType("System.Reflection.RuneCLRReflectionPolicy", false)
                 ?? throw new PlatformNotSupportedException(
                     "The runtime does not provide the reflection-policy origin-scan capability.");
-            var method = RequiredInterpreterBridge.Method(type, "RuneCLR_GetReflectionPolicyCapabilities",
+            var method = Method(type, "RuneCLR_GetReflectionPolicyCapabilities",
                 isStatic: true, typeof(int));
             return method.CreateDelegate<Func<int>>();
         }
@@ -98,12 +107,14 @@ public static class PrototypeReflectionPolicy
         Func<Action<MemberInfo, object?, object?[]?, int>, IDisposable> enter;
         try
         {
+#if !RUNECLR_PACKAGES_REFLECTION
             _ = RequiredInterpreterBridge.Bind();
+#endif
             var type = typeof(MethodInfo).Assembly.GetType("System.Reflection.RuneCLRReflectionPolicy", throwOnError: true)!;
-            var version = RequiredInterpreterBridge.Method(type, "RuneCLR_GetReflectionPolicyVersion", true, typeof(int))
+            var version = Method(type, "RuneCLR_GetReflectionPolicyVersion", true, typeof(int))
                 .CreateDelegate<Func<int>>();
             if (version() != 4) throw new PlatformNotSupportedException("Reflection-policy version 4 is required.");
-            enter = RequiredInterpreterBridge.Method(type, "RuneCLR_EnterReflectionPolicy", true, typeof(IDisposable),
+            enter = Method(type, "RuneCLR_EnterReflectionPolicy", true, typeof(IDisposable),
                 typeof(Action<MemberInfo, object?, object?[]?, int>))
                 .CreateDelegate<Func<Action<MemberInfo, object?, object?[]?, int>, IDisposable>>();
         }
@@ -119,10 +130,25 @@ public static class PrototypeReflectionPolicy
     private static CreateSession BindSession()
     {
         _ = Entry.Value;
-        return RequiredInterpreterBridge.Method(typeof(MethodInfo).Assembly.GetType("System.Reflection.RuneCLRReflectionPolicy", true)!,
+        return Method(typeof(MethodInfo).Assembly.GetType("System.Reflection.RuneCLRReflectionPolicy", true)!,
             "RuneCLR_CreateReflectionPolicySession", true, typeof(IDisposable),
             typeof(Action<MemberInfo, object?, object?[]?, int>), typeof(AssemblyLoadContext), typeof(Action<byte[], string?>),
             typeof(Func<IDisposable>).MakeByRefType()).CreateDelegate<CreateSession>();
+    }
+
+    private static MethodInfo Method(Type type, string name, bool isStatic, Type result, params Type[] parameters)
+    {
+#if RUNECLR_PACKAGES_REFLECTION
+        var flags = BindingFlags.NonPublic | BindingFlags.DeclaredOnly |
+            (isStatic ? BindingFlags.Static : BindingFlags.Instance);
+        var method = type.GetMethod(name, flags, binder: null, types: parameters, modifiers: null);
+        if (method is null || !method.IsPrivate || method.IsStatic != isStatic || method.ReturnType != result ||
+            method.IsGenericMethod)
+            throw new PlatformNotSupportedException("The trusted CoreLib lacks the fixed " + name + " signature.");
+        return method;
+#else
+        return RequiredInterpreterBridge.Method(type, name, isStatic, result, parameters);
+#endif
     }
 }
 
