@@ -310,7 +310,7 @@ public static partial class GameplayCapabilityPolicy
                     try { signature = member.DecodeMethodSignature(this, null); }
                     catch (InvalidDataException error)
                     {
-                        throw Invalid($"{error.Message} MemberRef 0x{MetadataTokens.GetToken(handle):X8} {declaring.SignatureName}::{name}");
+                        throw Invalid($"{error.Message} MemberRef 0x{MetadataTokens.GetToken(handle):X8} {LogName(declaring.SignatureName)}::{LogName(name)}");
                     }
                     finally { decodingDelegateConstructor = false; decodingStaticByteSpanConstructor = false; }
                     CheckSignature(signature);
@@ -398,7 +398,41 @@ public static partial class GameplayCapabilityPolicy
             if (target.AssemblyIdentity == ownIdentity || privateIdentities.Contains(target.AssemblyIdentity))
                 target = target with { IsSessionCode = true };
             var decision = apiPolicy.Evaluate(target, ApiOperation.Reference);
-            if (!decision.Allowed) throw Invalid(decision.Reason!);
+            if (!decision.Allowed)
+            {
+                // Preserve the host's reason (including direct-IO classification) and
+                // the existing exception path. Only print bounded metadata names.
+                var reason = decision.Reason ?? "API reference denied.";
+                var detail = $"source={LogName(new AssemblyName(ownIdentity).Name)} reference={target.Kind}"
+                    + $" target={LogName(new AssemblyName(target.AssemblyIdentity).Name)}";
+                if (target.TypeName is not null) detail += " type=" + LogName(target.TypeName);
+                if (target.MemberName is not null) detail += " member=" + LogName(target.MemberName);
+                throw Invalid($"{LogText(reason, 512, identifier: false)} [{detail}]");
+            }
+        }
+
+        private static string LogName(string? name)
+        {
+            // Avoid paths, URLs and assignments even if supplied as legal metadata strings.
+            if (string.IsNullOrEmpty(name)) return "<empty>";
+            if (name.AsSpan().IndexOfAny("/\\:=@?&".AsSpan()) >= 0) return "<redacted>";
+            return LogText(name, 192, identifier: true);
+        }
+
+        private static string LogText(string text, int limit, bool identifier)
+        {
+            var result = new System.Text.StringBuilder(Math.Min(text.Length, limit));
+            foreach (var ch in text)
+            {
+                var escape = identifier
+                    ? !(char.IsLetterOrDigit(ch) || ch is '_' or '.' or '+' or '-' or '`')
+                    : char.IsControl(ch) || char.IsSurrogate(ch) || ch is '\u2028' or '\u2029'
+                        || char.GetUnicodeCategory(ch) == System.Globalization.UnicodeCategory.Format;
+                if (result.Length + (escape ? 6 : 1) > limit) return result.Append("...").ToString();
+                if (escape) result.Append("\\u").Append(((int)ch).ToString("X4"));
+                else result.Append(ch);
+            }
+            return result.ToString();
         }
 
         private Shape Type(EntityHandle handle) => handle.Kind switch

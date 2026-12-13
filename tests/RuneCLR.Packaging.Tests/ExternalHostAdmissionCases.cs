@@ -13,6 +13,7 @@ internal static class ExternalHostAdmissionCases
 
     public static IEnumerable<(string Name, Action Run)> Cases()
     {
+        yield return ("Reference denials identify bounded metadata without changing rule reasons", ReferenceDiagnostics);
         yield return ("Trusted host supports scoped readers and bounded stack spans", StackSpans);
         yield return ("Wide methods preserve bounds and inspect late parameters", WideMethods);
         yield return ("External public admission accepts method groups, closures and virtual BCL delegates", ManagedDelegates);
@@ -210,6 +211,45 @@ internal static class ExternalHostAdmissionCases
         var path = Path.Combine(directory.Path, "ExternalHostApi.dll");
         File.WriteAllBytes(path, api);
         run(CompilerFixture.ApprovedReferences().Append(path).ToArray());
+    }
+
+    private sealed class RejectHostReference(ApiTargetKind kind) : IApiAccessPolicy
+    {
+        public ApiDecision Evaluate(ApiTarget target, ApiOperation operation) =>
+            operation == ApiOperation.Reference && target.Kind == kind && target.TypeName == "Host.Api.Events"
+                ? ApiDecision.Deny("Host reference rejected.")
+                : ApiDecision.Allow;
+    }
+
+    private static void ReferenceDiagnostics()
+    {
+        WithHostApi(references =>
+        {
+            var image = Compile("ReferenceProbe", """
+                public static class Entry
+                {
+                    public static int Run() { Host.Api.Events.Sibling(); return Host.Api.Events.Calls; }
+                }
+                """, references);
+            string Reject(byte[] bytes, ApiTargetKind kind)
+            {
+                var policy = new RejectHostReference(kind);
+                var message = Check.Throws<InvalidDataException>(() => Validate(bytes, policy)).Message;
+                Check.Assert(message.Contains("Host reference rejected.")
+                    && message.Contains($"source=ReferenceProbe reference={kind} target=ExternalHostApi")
+                    && message.Length <= 2048 && !message.Any(char.IsControl), message);
+                return message;
+            }
+            Check.Assert(Reject(image, ApiTargetKind.Type).Contains("type=Host.Api.Events]"), "type");
+            Check.Assert(Reject(image, ApiTargetKind.Method).Contains("type=Host.Api.Events member=Sibling]"), "method");
+            Check.Assert(Reject(image, ApiTargetKind.Field).Contains("type=Host.Api.Events member=Calls]"), "field");
+            var offset = image.AsSpan().IndexOf("Sibling\0"u8);
+            Check.Assert(offset >= 0, "method metadata");
+            "A\r\nB] C"u8.CopyTo(image.AsSpan(offset));
+            Check.Assert(Reject(image, ApiTargetKind.Method).Contains(@"member=A\u000D\u000AB\u005D\u0020C]"), "escaped");
+            "C:/file"u8.CopyTo(image.AsSpan(offset));
+            Check.Assert(Reject(image, ApiTargetKind.Method).Contains("member=<redacted>]"), "path");
+        });
     }
 
     private static void TargetRules()
