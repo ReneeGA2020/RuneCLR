@@ -31,7 +31,7 @@ public static partial class GameplayCapabilityPolicy
             const int maxBytesPerInvocation = 4096;
             var method = metadata.GetMethodDefinition(caller);
             var body = pe.GetMethodBody(method.RelativeVirtualAddress);
-            var signature = method.DecodeSignature(this, null);
+            var signature = DecodeMethod(method.Signature);
             if (!body.LocalVariablesInitialized || authorStackTypes.Contains(signature.ReturnType.Name) ||
                 signature.ReturnType.IsByRef || signature.ReturnType.Name is "System.Span`1" or "System.ReadOnlySpan`1" ||
                 signature.ParameterTypes.Any(p => p.IsByRef))

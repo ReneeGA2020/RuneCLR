@@ -255,7 +255,7 @@ public static partial class GameplayCapabilityPolicy
                     foreach (var fieldHandle in type.GetFields())
                     {
                         var field = metadata.GetFieldDefinition(fieldHandle);
-                        CheckBlob(field.Signature);
+                        BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
                         if (field.DecodeSignature(this, null).IsByRef)
                             throw Invalid("Author byref-like types cannot store raw references.");
                     }
@@ -270,14 +270,13 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.FieldDefinitions)
             {
                 var field = metadata.GetFieldDefinition(handle);
-                CheckBlob(field.Signature);
+                BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
                 _ = field.DecodeSignature(this, null);
             }
             foreach (var handle in metadata.MethodDefinitions)
             {
                 var method = metadata.GetMethodDefinition(handle);
-                MethodSignatureBounds.Check(metadata, method.Signature);
-                CheckSignature(method.DecodeSignature(this, null));
+                CheckSignature(DecodeMethod(method.Signature));
                 if (metadata.GetString(metadata.GetTypeDefinition(method.GetDeclaringType()).Name) == "<Module>")
                     throw Invalid("Module initializers and global module methods are unsupported.");
                 if (method.RelativeVirtualAddress == 0) continue;
@@ -296,8 +295,6 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
-                if (member.GetKind() == MemberReferenceKind.Method) MethodSignatureBounds.Check(metadata, member.Signature);
-                else CheckBlob(member.Signature);
                 var declaring = Type(member.Parent);
                 var name = Identifier(member.Name);
                 ValidateTrustedMember(member, name);
@@ -307,7 +304,7 @@ public static partial class GameplayCapabilityPolicy
                     decodingDelegateConstructor = delegateConstructorTokens.Contains(MetadataTokens.GetToken(handle));
                     decodingStaticByteSpanConstructor = provenStaticByteSpanConstructors.Contains(MetadataTokens.GetToken(handle));
                     MethodSignature<Shape> signature;
-                    try { signature = member.DecodeMethodSignature(this, null); }
+                    try { signature = DecodeMethod(member.Signature); }
                     catch (InvalidDataException error)
                     {
                         throw Invalid($"{error.Message} MemberRef 0x{MetadataTokens.GetToken(handle):X8} {LogName(declaring.SignatureName)}::{LogName(name)}");
@@ -318,7 +315,11 @@ public static partial class GameplayCapabilityPolicy
                         signature.ParameterTypes.Select(type => type.SignatureName).ToImmutableArray(),
                         signature.GenericParameterCount, signature.Header.IsInstance);
                 }
-                else _ = member.DecodeFieldSignature(this, null);
+                else
+                {
+                    BoundedSignature.Check(metadata, member.Signature, SignatureKind.Field);
+                    _ = member.DecodeFieldSignature(this, null);
+                }
                 if (iteratorThreadIds.Contains(MetadataTokens.GetToken(handle)))
                     continue;
                 if (IsArrayMemberParent(member.Parent))
@@ -344,7 +345,7 @@ public static partial class GameplayCapabilityPolicy
                 if (staticByteSpanConstructors.Contains(MetadataTokens.GetToken(method.Method)) ||
                     stackSpanWidths.ContainsKey(MetadataTokens.GetToken(method.Method)))
                     throw Invalid("A static byte-span constructor cannot be a generic method instance.");
-                CheckBlob(method.Signature);
+                BoundedSignature.Check(metadata, method);
                 _ = method.DecodeSignature(this, null);
             }
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.StandAloneSig); row++)
@@ -353,17 +354,14 @@ public static partial class GameplayCapabilityPolicy
                 if (signature.GetKind() == StandaloneSignatureKind.LocalVariables)
                     CheckLocalSignature(signature);
                 else
-                {
-                    MethodSignatureBounds.Check(metadata, signature.Signature);
-                    CheckSignature(signature.DecodeMethodSignature(this, null));
-                }
+                    CheckSignature(DecodeMethod(signature.Signature));
             }
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.GenericParamConstraint); row++)
                 _ = Type(metadata.GetGenericParameterConstraint(MetadataTokens.GenericParameterConstraintHandle(row)).Type);
             foreach (var handle in metadata.PropertyDefinitions)
             {
                 var property = metadata.GetPropertyDefinition(handle);
-                CheckBlob(property.Signature);
+                BoundedSignature.Check(metadata, property.Signature, SignatureKind.Property);
                 CheckSignature(property.DecodeSignature(this, null), property: true);
             }
             foreach (var handle in metadata.EventDefinitions) _ = Type(metadata.GetEventDefinition(handle).Type);
@@ -530,32 +528,35 @@ public static partial class GameplayCapabilityPolicy
         public Shape GetTypeFromSpecification(MetadataReader reader, object? genericContext, TypeSpecificationHandle handle, byte rawTypeKind)
         {
             if (++depth > 64) throw Invalid("Type nesting exceeds the profile limit.");
-            var size = 0;
+            var outermost = activeSpecificationBytes == 0;
             try
             {
                 var type = reader.GetTypeSpecification(handle);
-                CheckBlob(type.Signature);
-                size = reader.GetBlobReader(type.Signature).Length;
-                activeSpecificationBytes += size;
-                if (activeSpecificationBytes > 1_024) throw Invalid("Nested type specifications exceed the profile limit.");
+                BoundedSignature.Check(reader, type.Signature, kind: null);
+                activeSpecificationBytes += reader.GetBlobReader(type.Signature).Length;
+                if (activeSpecificationBytes > BoundedSignature.MaxNestedTypeSpecificationBytes)
+                    throw Invalid("Nested type specifications exceed the profile limit.");
                 return type.DecodeSignature(this, genericContext);
             }
-            finally { activeSpecificationBytes -= size; depth--; }
+            finally
+            {
+                if (outermost) activeSpecificationBytes = 0;
+                depth--;
+            }
         }
 
-        private void CheckBlob(BlobHandle handle)
+        private MethodSignature<Shape> DecodeMethod(BlobHandle handle)
         {
-            if (metadata.GetBlobReader(handle).Length > 512)
-                throw Invalid("Signature exceeds the 512-byte profile limit.");
+            BoundedSignature.Check(metadata, handle, SignatureKind.Method);
+            var blob = metadata.GetBlobReader(handle);
+            return new SignatureDecoder<Shape, object?>(this, metadata, null).DecodeMethodSignature(ref blob);
         }
 
         private ImmutableArray<Shape> CheckLocalSignature(StandaloneSignature signature)
         {
             // Generated initialization can contain many typed temporaries. Bound
             // its local signature independently of member and TypeSpec signatures.
-            var blob = metadata.GetBlobReader(signature.Signature);
-            if (blob.Length > 2048)
-                throw Invalid("Local variable signature exceeds the 2048-byte profile limit.");
+            BoundedSignature.Check(metadata, signature.Signature, SignatureKind.LocalVariables);
             return signature.DecodeLocalSignature(this, null);
         }
 
@@ -652,11 +653,13 @@ public static partial class GameplayCapabilityPolicy
                 var member = metadata.GetMemberReference(handle);
                 if (member.GetKind() != MemberReferenceKind.Method || Identifier(member.Name) != ".ctor") continue;
                 if (!IsTrustedStandardDelegate(member.Parent) && !CollectTrustedDelegateConstructor(handle, member)) continue;
-                try { MethodSignatureBounds.Check(metadata, member.Signature); }
-                catch (InvalidDataException e) { throw Invalid("Invalid managed delegate constructor signature.", e); }
                 decodingDelegateConstructor = true;
                 MethodSignature<Shape> signature;
-                try { signature = member.DecodeMethodSignature(this, null); }
+                try { signature = DecodeMethod(member.Signature); }
+                catch (InvalidDataException error)
+                {
+                    throw Invalid($"Invalid managed delegate constructor signature: {error.Message}");
+                }
                 finally { decodingDelegateConstructor = false; }
                 CheckSignature(signature);
                 // A known BCL delegate constructor has exactly this ordinary instance signature.

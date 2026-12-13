@@ -102,8 +102,7 @@ public static partial class GameplayCapabilityPolicy
         private FinalizerSlot ResolveMethodSlot(MethodDefinitionHandle handle, int nesting)
         {
             var method = metadata.GetMethodDefinition(handle);
-            MethodSignatureBounds.Check(metadata, method.Signature);
-            var signature = method.DecodeSignature(this, null);
+            var signature = DecodeMethod(method.Signature);
             CheckSignature(signature);
             if (signature.Header.IsInstance == ((method.Attributes & MethodAttributes.Static) != 0) ||
                 signature.GenericParameterCount != method.GetGenericParameters().Count ||
@@ -158,8 +157,7 @@ public static partial class GameplayCapabilityPolicy
                     if (metadata.GetString(method.Name) == name &&
                         (method.Attributes & MethodAttributes.Virtual) != 0)
                     {
-                        MethodSignatureBounds.Check(metadata, method.Signature);
-                        var signature = method.DecodeSignature(this, null);
+                        var signature = DecodeMethod(method.Signature);
                         CheckSignature(signature);
                         if (!FinalizerSignature(signature)) continue;
                         if (!match.IsNil || !CanonicalFinalizerSignature(method.Signature))
@@ -191,8 +189,7 @@ public static partial class GameplayCapabilityPolicy
             if (declaration.Kind != HandleKind.MemberReference) return FinalizerSlot.Unknown;
             var member = metadata.GetMemberReference((MemberReferenceHandle)declaration);
             if (member.GetKind() != MemberReferenceKind.Method) return FinalizerSlot.Unknown;
-            MethodSignatureBounds.Check(metadata, member.Signature);
-            var signature = member.DecodeMethodSignature(this, null);
+            var signature = DecodeMethod(member.Signature);
             CheckSignature(signature);
             if (SlotTypeDefinition(member.Parent).Kind == HandleKind.TypeDefinition)
                 return DeclarationSlot(LocalMethod(declaration), nesting + 1, owner);
@@ -237,14 +234,14 @@ public static partial class GameplayCapabilityPolicy
                 var parent = SlotTypeDefinition(member.Parent);
                 if (parent.Kind == HandleKind.TypeDefinition && member.GetKind() == MemberReferenceKind.Method)
                 {
-                    MethodSignatureBounds.Check(metadata, member.Signature);
+                    BoundedSignature.Check(metadata, member.Signature, SignatureKind.Method);
                     var matches = metadata.GetTypeDefinition((TypeDefinitionHandle)parent).GetMethods()
                         .Where(candidate =>
                         {
                             var method = metadata.GetMethodDefinition(candidate);
-                            MethodSignatureBounds.Check(metadata, method.Signature);
-                            return metadata.StringComparer.Equals(method.Name, metadata.GetString(member.Name)) &&
-                                metadata.GetBlobBytes(method.Signature).AsSpan().SequenceEqual(metadata.GetBlobBytes(member.Signature));
+                            if (!metadata.StringComparer.Equals(method.Name, metadata.GetString(member.Name))) return false;
+                            BoundedSignature.Check(metadata, method.Signature, SignatureKind.Method);
+                            return metadata.GetBlobBytes(method.Signature).AsSpan().SequenceEqual(metadata.GetBlobBytes(member.Signature));
                         }).Take(2).ToArray();
                     if (matches.Length == 1) return matches[0];
                 }
@@ -260,7 +257,6 @@ public static partial class GameplayCapabilityPolicy
             // than relying on a decoder that accepts trailing data or ignores class arity.
             _ = Type(type);
             var signature = metadata.GetTypeSpecification((TypeSpecificationHandle)type).Signature;
-            CheckBlob(signature);
             var blob = metadata.GetBlobReader(signature);
             if (blob.ReadByte() != 0x15 /* GENERICINST */ || blob.ReadByte() != 0x12 /* CLASS */)
                 throw Invalid("Unresolved finalizer generic type shape.");

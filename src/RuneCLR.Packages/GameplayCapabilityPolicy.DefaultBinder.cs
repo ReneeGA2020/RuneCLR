@@ -434,7 +434,7 @@ public static partial class GameplayCapabilityPolicy
             if (handle.Kind != HandleKind.MemberReference) return false;
             var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
             return member.GetKind() == MemberReferenceKind.Field && metadata.StringComparer.Equals(member.Name, "EmptyTypes") &&
-                IsRuntimeType(member.Parent, typeof(Type)) && IsRuntimeArray(member.DecodeFieldSignature(EvidenceDecoder, null), typeof(Type));
+                IsRuntimeType(member.Parent, typeof(Type)) && IsRuntimeArray(EvidenceDecoder.Field(member), typeof(Type));
         }
 
         private bool ApplyLookupCall(EntityHandle handle, LookupState state, bool guarded, bool construct = false)
@@ -461,7 +461,7 @@ public static partial class GameplayCapabilityPolicy
                 else if (handle != target && name == "Empty" && IsRuntimeType(member.Parent, typeof(Array)) &&
                     signature.Header == 0x10 && signature.Arity == 1 && signature.Parameters.IsEmpty &&
                     signature.Return is { Kind: NodeKind.SzArray, Children: [{ Kind: NodeKind.MethodParameter, Name: "0" }] } &&
-                    methodSpec.DecodeSignature(EvidenceDecoder, null) is [var item] && IsRuntimeType(item, typeof(Type)))
+                    EvidenceDecoder.MethodArguments(methodSpec) is [var item] && IsRuntimeType(item, typeof(Type)))
                     result = LookupValue.EmptyTypes;
             }
             else if (target.Kind == HandleKind.MethodDefinition)

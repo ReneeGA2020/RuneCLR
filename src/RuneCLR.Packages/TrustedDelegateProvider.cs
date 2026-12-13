@@ -230,6 +230,7 @@ public sealed class TrustedDelegateProvider
     internal sealed class Decoder(MetadataReader reader, string identity) : ISignatureTypeProvider<Node, object?>
     {
         private int depth;
+        private int activeSpecificationBytes;
         private static Node Leaf(NodeKind kind, string name, string assembly = "") => new(kind, name, assembly, []);
         internal Node Type(EntityHandle handle)
         {
@@ -250,16 +251,27 @@ public sealed class TrustedDelegateProvider
         }
         internal MethodShape Method(BlobHandle blob)
         {
-            MethodSignatureBounds.Check(reader, blob);
+            BoundedSignature.Check(reader, blob, SignatureKind.Method);
             var signature = new SignatureDecoder<Node, object?>(this, reader, null);
             var bytes = reader.GetBlobReader(blob);
             var method = signature.DecodeMethodSignature(ref bytes);
-            if (bytes.RemainingBytes != 0 || method.RequiredParameterCount != method.ParameterTypes.Length ||
+            if (method.RequiredParameterCount != method.ParameterTypes.Length ||
                 method.Header.CallingConvention != SignatureCallingConvention.Default || method.Header.HasExplicitThis)
                 throw Error("Unsupported or trailing method signature data.");
             return new(method.Header.RawValue, method.GenericParameterCount, method.ReturnType, method.ParameterTypes);
         }
-        private void Bound(BlobHandle blob) { if (reader.GetBlobReader(blob).Length > 512) throw Error("Signature exceeds 512 bytes."); }
+        internal ImmutableArray<Node> MethodArguments(MethodSpecification method)
+        {
+            BoundedSignature.Check(reader, method);
+            return method.DecodeSignature(this, null);
+        }
+
+        internal Node Field(MemberReference member)
+        {
+            BoundedSignature.Check(reader, member.Signature, SignatureKind.Field);
+            return member.DecodeFieldSignature(this, null);
+        }
+
         public Node GetPrimitiveType(PrimitiveTypeCode code) => Leaf(NodeKind.Primitive, "System." + code);
         public Node GetTypeFromDefinition(MetadataReader r, TypeDefinitionHandle h, byte kind)
         {
@@ -286,17 +298,22 @@ public sealed class TrustedDelegateProvider
         public Node GetTypeFromSpecification(MetadataReader r, object? context, TypeSpecificationHandle h, byte kind)
         {
             if (++depth > 64) throw Error("Type specification nesting exceeds 64.");
+            var outermost = activeSpecificationBytes == 0;
             try
             {
                 var blob = r.GetTypeSpecification(h).Signature;
-                Bound(blob);
-                // The depth guard also bounds cyclic TypeSpec rows.
+                BoundedSignature.Check(r, blob, kind: null);
                 var bytes = r.GetBlobReader(blob);
-                var result = new SignatureDecoder<Node, object?>(this, r, null).DecodeType(ref bytes);
-                if (bytes.RemainingBytes != 0) throw Error("Trailing type signature data.");
-                return result;
+                activeSpecificationBytes += bytes.Length;
+                if (activeSpecificationBytes > BoundedSignature.MaxNestedTypeSpecificationBytes)
+                    throw Error("Nested type specifications exceed the profile limit.");
+                return new SignatureDecoder<Node, object?>(this, r, null).DecodeType(ref bytes);
             }
-            finally { depth--; }
+            finally
+            {
+                if (outermost) activeSpecificationBytes = 0;
+                depth--;
+            }
         }
         public Node GetGenericInstantiation(Node type, ImmutableArray<Node> args) => new(NodeKind.Generic, "", "", args.Insert(0, type));
         public Node GetGenericTypeParameter(object? c, int index) => Leaf(NodeKind.TypeParameter, index.ToString(System.Globalization.CultureInfo.InvariantCulture));

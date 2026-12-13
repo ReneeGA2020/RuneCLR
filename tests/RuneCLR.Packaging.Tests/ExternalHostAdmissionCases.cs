@@ -138,12 +138,12 @@ internal static class ExternalHostAdmissionCases
         var trailing = (byte[])bytes.Clone();
         trailing[start + 4]--;
         var trailingError = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithApiPolicy(trailing, [], Contract, AllowAll, allowReflectionTypeTokens: true));
-        Check.Assert(trailingError.ToString().Contains("trailing"), trailingError.ToString());
+        Check.Assert(trailingError.ToString().Contains("trailing", StringComparison.OrdinalIgnoreCase), trailingError.ToString());
         var count = (byte[])bytes.Clone();
         count.AsSpan(start + 3, 4).Fill(0xff);
         count[start + 3] = 0xdf;
         var countError = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithApiPolicy(count, [], Contract, AllowAll, allowReflectionTypeTokens: true));
-        Check.Assert(countError.ToString().Contains("parameter count"), countError.ToString());
+        Check.Assert(countError.ToString().Contains("Signature count", StringComparison.OrdinalIgnoreCase), countError.ToString());
     }
 
     private static void ManagedDelegates()

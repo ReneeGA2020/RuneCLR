@@ -110,7 +110,7 @@ public static partial class GameplayCapabilityPolicy
             if (handle.Kind == HandleKind.MethodSpecification)
             {
                 var spec = metadata.GetMethodSpecification((MethodSpecificationHandle)handle);
-                var args = spec.DecodeSignature(decoder, null);
+                var args = decoder.MethodArguments(spec);
                 foreach (var arg in args) DemandEvidenceType(arg);
                 return Handler(spec.Method, args);
             }
