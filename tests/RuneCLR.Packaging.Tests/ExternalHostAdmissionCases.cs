@@ -13,6 +13,7 @@ internal static class ExternalHostAdmissionCases
 
     public static IEnumerable<(string Name, Action Run)> Cases()
     {
+        yield return ("Trusted host supports scoped readers and bounded stack spans", StackSpans);
         yield return ("Wide methods preserve bounds and inspect late parameters", WideMethods);
         yield return ("External public admission accepts method groups, closures and virtual BCL delegates", ManagedDelegates);
         yield return ("External delegate opt-in does not implicitly allow type tokens or reserved assembly names", IndependentOptions);
@@ -52,6 +53,67 @@ internal static class ExternalHostAdmissionCases
         var error = Check.Throws<InvalidDataException>(() => Validate(image, policy));
         Check.Assert(error.Message.Contains(reason, StringComparison.OrdinalIgnoreCase),
             "Expected rejection containing '" + reason + "': " + error.Message);
+    }
+
+    private static void StackSpans()
+    {
+        static void Admit(byte[] image) => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            image, [], Contract, AllowAll, [], true, false, Assembly.Load);
+
+        const string source = """
+            using System;
+            public readonly ref struct Reader
+            {
+                private readonly ReadOnlySpan<byte> data;
+                public Reader(ReadOnlySpan<byte> data) { this.data = data; }
+                public byte At(int n) => data[n];
+            }
+            public static class C
+            {
+                public static int Read()
+                {
+                    Span<byte> data = stackalloc byte[8];
+                    data[1] = 7;
+                    return new Reader(data).At(1);
+                }
+            }
+            """;
+        var image = Compile("StackReader", source);
+        Admit(image);
+        Admit(Compile("BoundedStack", """
+            using System;
+            public static class C
+            {
+                public static int Guard(int n)
+                {
+                    Span<byte> a = (uint)n <= 256 ? stackalloc byte[n] : new byte[1];
+                    return a.Length;
+                }
+                public static int Mask(int n)
+                {
+                    Span<int> a = stackalloc int[n & 31];
+                    return a.Length;
+                }
+            }
+            """));
+        Check.Throws<InvalidDataException>(() => Validate(image, allowReflectionTypeTokens: true));
+
+        void Reject(string body) => Check.Throws<InvalidDataException>(() =>
+            Admit(Compile("BadStack", "using System;public static class C { public static int Test(int n) {" + body + "} }")));
+        Reject("Span<byte> a = stackalloc byte[4097]; return a.Length;");
+        Reject("Span<int> a = stackalloc int[n]; return a[0];");
+        Reject("Span<byte> a = n <= 256 ? stackalloc byte[n] : new byte[1]; return a.Length;");
+        Reject("Span<byte> a = stackalloc byte[3000]; Span<int> b = stackalloc int[512]; return a.Length + b.Length;");
+        Reject("int s=0; for(int i=0;i<n;i++){Span<byte> a=stackalloc byte[32]; s+=a[0];} return s;");
+        var field = Compile("RefField", "public ref struct C { public ref int Value; }");
+        Check.Throws<InvalidDataException>(() => Admit(field));
+
+        // Alter the count after allocation while retaining the same BCL constructor.
+        var wrongLength = (byte[])image.Clone();
+        var site = wrongLength.AsSpan().IndexOf(new byte[] { 0x1e, 0xe0, 0xfe, 0x0f, 0x1e, 0x73 });
+        Check.Assert(site >= 0, "Expected a byte span allocation.");
+        wrongLength[site + 4] = 0x1d;
+        Check.Throws<InvalidDataException>(() => Admit(wrongLength));
     }
 
     private static void WideMethods()

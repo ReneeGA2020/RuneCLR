@@ -238,10 +238,27 @@ public static partial class GameplayCapabilityPolicy
                     _ = Type(metadata.GetInterfaceImplementation(implementation).Interface);
                 foreach (var attribute in type.GetCustomAttributes())
                 {
-                    var constructor = metadata.GetCustomAttribute(attribute).Constructor;
-                    if (constructor.Kind == HandleKind.MemberReference &&
-                        Type(metadata.GetMemberReference((MemberReferenceHandle)constructor).Parent).Name == "System.Runtime.CompilerServices.IsByRefLikeAttribute")
-                        throw Invalid("Author byref-like types are unsupported.");
+                    var ctor = metadata.GetCustomAttribute(attribute).Constructor;
+                    if (ctor.Kind != HandleKind.MemberReference) continue;
+                    var marker = metadata.GetMemberReference((MemberReferenceHandle)ctor);
+                    if (Type(marker.Parent).Name != "System.Runtime.CompilerServices.IsByRefLikeAttribute") continue;
+                    // Only the trusted-host intake supports stack-only value types.
+                    // A marker alone cannot authorize explicit layouts or raw ref fields.
+                    if (trustedDelegateProviders is null ||
+                        !IsFrameworkTypeReference(marker.Parent, "System.Runtime.CompilerServices", "IsByRefLikeAttribute") ||
+                        !IsFrameworkTypeReference(type.BaseType, "System", "ValueType") ||
+                        (type.Attributes & (TypeAttributes.Sealed | TypeAttributes.ExplicitLayout | TypeAttributes.Interface)) != TypeAttributes.Sealed ||
+                        !metadata.StringComparer.Equals(marker.Name, ".ctor") ||
+                        !metadata.GetBlobBytes(marker.Signature).AsSpan().SequenceEqual(new byte[] { 0x20, 0, 1 }))
+                        throw Invalid("Unsupported author byref-like type or marker.");
+                    authorStackTypes.Add(DefinitionTypeName(handle, 0));
+                    foreach (var fieldHandle in type.GetFields())
+                    {
+                        var field = metadata.GetFieldDefinition(fieldHandle);
+                        CheckBlob(field.Signature);
+                        if (field.DecodeSignature(this, null).IsByRef)
+                            throw Invalid("Author byref-like types cannot store raw references.");
+                    }
                 }
             }
             // Opt-in routes: identify metadata-proven managed delegate constructors before any body scan.
@@ -324,7 +341,8 @@ public static partial class GameplayCapabilityPolicy
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.MethodSpec); row++)
             {
                 var method = metadata.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle(row));
-                if (staticByteSpanConstructors.Contains(MetadataTokens.GetToken(method.Method)))
+                if (staticByteSpanConstructors.Contains(MetadataTokens.GetToken(method.Method)) ||
+                    stackSpanWidths.ContainsKey(MetadataTokens.GetToken(method.Method)))
                     throw Invalid("A static byte-span constructor cannot be a generic method instance.");
                 CheckBlob(method.Signature);
                 _ = method.DecodeSignature(this, null);
@@ -660,6 +678,7 @@ public static partial class GameplayCapabilityPolicy
             // Pass 1: collect branch/switch targets so a newobj can never be reached by a jump.
             var branchTargets = new HashSet<int>();
             var instructionStarts = new HashSet<int>();
+            var hasStackAllocation = false;
             {
                 var scan = 0;
                 while (scan < bytes.Length)
@@ -672,6 +691,7 @@ public static partial class GameplayCapabilityPolicy
                         if (scan >= bytes.Length) throw Invalid($"Truncated IL opcode at IL offset {at}.");
                         value = (ushort)(0xfe00 | bytes[scan++]);
                     }
+                    hasStackAllocation |= value == 0xfe0f;
                     if (!GameplayCapabilityOpcodes.ByValue.ContainsKey(value))
                         throw Invalid($"Unknown IL opcode 0x{value:X4} at IL offset {at}.");
                     if (!TryInstructionSize(value, bytes, scan, out var step) || step < 0)
@@ -699,6 +719,7 @@ public static partial class GameplayCapabilityPolicy
                 }
             }
             var offset = 0;
+            var stackProof = hasStackAllocation && stackSpanWidths.Count > 0 ? ProveStackSpans(bytes, branchTargets, regions, locals, caller) : null;
             ushort previousValue = 0;
             var previousEnd = -1;
             var previousStart = -1;
@@ -715,10 +736,10 @@ public static partial class GameplayCapabilityPolicy
                 }
                 if (!GameplayCapabilityOpcodes.ByValue.TryGetValue(value, out var opcode)) throw Invalid($"Unknown IL opcode at IL offset {start}.");
                 // Values checked against the checked-in catalog; no reflection at runtime.
-                if (value == 0x0029 /* calli */ || value == 0xFE0F /* localloc */ || value == 0x0027 /* jmp */ ||
+                if (value == 0x0029 /* calli */ || value == 0x0027 /* jmp */ ||
                     value == 0x00D0 /* ldtoken */ && !allowReflectionTypeTokens || value == 0x00C6 /* mkrefany */ ||
                     value == 0xFE1D /* refanytype */ || value == 0x00C2 /* refanyval */ ||
-                    value == 0xFE17 /* cpblk */ || value == 0xFE18 /* initblk */)
+                    (value is 0xFE0F or 0xFE17 or 0xFE18) && stackProof?.Contains(start) != true)
                     throw Invalid($"IL opcode '{opcode.Name}' is unsupported at IL offset {start}.");
                 var size = opcode.Operand switch
                 {
@@ -741,9 +762,13 @@ public static partial class GameplayCapabilityPolicy
                 if (size == 4 && opcode.Operand is OperandType.InlineMethod or OperandType.InlineTok)
                 {
                     var memberToken = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
-                    if (staticByteSpanConstructors.Contains(memberToken))
+                    if (stackProof?.Contains(start) == true)
+                        provenStaticByteSpanConstructors.Add(memberToken);
+                    else if (staticByteSpanConstructors.Contains(memberToken))
                         CheckStaticByteSpanConstruction(bytes, value, start, offset + size, thirdPreviousStart,
                             beforePreviousStart, previousStart, memberToken, branchTargets, regions, locals);
+                    else if (stackSpanWidths.ContainsKey(memberToken))
+                        throw Invalid("Span pointer constructor without a proven stack allocation.");
                 }
                 if (value == 0x00D0 /* ldtoken */)
                 {

@@ -23,13 +23,18 @@ public static partial class GameplayCapabilityPolicy
                     !metadata.GetBlobBytes(member.Signature).AsSpan().SequenceEqual(new byte[] { 0x20, 0x02, 0x01, 0x0f, 0x01, 0x08 }))
                     continue;
                 var parent = metadata.GetBlobReader(metadata.GetTypeSpecification((TypeSpecificationHandle)member.Parent).Signature);
-                // Exactly the trusted BCL value type ReadOnlySpan<byte>, not an
-                // author-named substitute, mutable Span, other T, or modified type.
-                if (parent.ReadByte() != 0x15 || parent.ReadByte() != 0x11 ||
-                    !IsFrameworkTypeReference(parent.ReadTypeHandle(), "System", "ReadOnlySpan`1") ||
-                    parent.ReadCompressedInteger() != 1 || parent.ReadByte() != 0x05 || parent.RemainingBytes != 0)
-                    continue;
-                staticByteSpanConstructors.Add(MetadataTokens.GetToken(handle));
+                if (parent.ReadByte() != 0x15 || parent.ReadByte() != 0x11) continue;
+                var type = parent.ReadTypeHandle();
+                var readOnly = IsFrameworkTypeReference(type, "System", "ReadOnlySpan`1");
+                if (!readOnly && !IsFrameworkTypeReference(type, "System", "Span`1")) continue;
+                if (parent.ReadCompressedInteger() != 1 || parent.RemainingBytes != 1) continue;
+                var element = (SignatureTypeCode)parent.ReadByte();
+                var token = MetadataTokens.GetToken(handle);
+                if (readOnly && element == SignatureTypeCode.Byte)
+                    staticByteSpanConstructors.Add(token);
+                // The writable constructor is never accepted for static RVA data.
+                if (trustedDelegateProviders is not null && ElementWidth(element) is > 0 and var width)
+                    stackSpanWidths.Add(token, width);
             }
         }
 
