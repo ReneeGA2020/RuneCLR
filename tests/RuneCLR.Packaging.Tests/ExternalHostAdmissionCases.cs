@@ -13,6 +13,7 @@ internal static class ExternalHostAdmissionCases
 
     public static IEnumerable<(string Name, Action Run)> Cases()
     {
+        yield return ("Wide methods preserve bounds and inspect late parameters", WideMethods);
         yield return ("External public admission accepts method groups, closures and virtual BCL delegates", ManagedDelegates);
         yield return ("External delegate opt-in does not implicitly allow type tokens or reserved assembly names", IndependentOptions);
         yield return ("External default-deny delegate admission needs explicit framework dependencies", DefaultDeny);
@@ -51,6 +52,35 @@ internal static class ExternalHostAdmissionCases
         var error = Check.Throws<InvalidDataException>(() => Validate(image, policy));
         Check.Assert(error.Message.Contains(reason, StringComparison.OrdinalIgnoreCase),
             "Expected rejection containing '" + reason + "': " + error.Message);
+    }
+
+    private static void WideMethods()
+    {
+        var fields = string.Join(",", Enumerable.Range(0, 200).Select(i => $"Cell V{i}"));
+        var bytes = Compile("WideRecord", $"public record struct Cell(int X); public record Data({fields});");
+        using var pe = new PEReader(new MemoryStream(bytes));
+        var metadata = pe.GetMetadataReader();
+        var wide = metadata.MethodDefinitions.Select(metadata.GetMethodDefinition)
+            .Single(m => metadata.StringComparer.Equals(m.Name, "Deconstruct") && metadata.GetBlobReader(m.Signature).Length > 512);
+        Validate(bytes, allowReflectionTypeTokens: true);
+        var parameters = string.Join(",", Enumerable.Range(0, 200).Select(i => $"ref Cell p{i}"));
+        Denied(Compile("WideNative", $"public struct Cell {{}} public class C {{ public void F({parameters}, System.IntPtr bad) {{}} }}"),
+            "IntPtr");
+
+        // Preserve the blob length. A shortened declared count leaves a trailing
+        // parameter, and an oversized compressed count must fail before allocation.
+        var start = pe.PEHeaders.MetadataStartOffset + metadata.GetHeapMetadataOffset(HeapIndex.Blob)
+            + MetadataTokens.GetHeapOffset(wide.Signature);
+        Check.Assert((bytes[start] & 0xc0) == 0x80 && bytes[start + 2] == 0x20, "expected instance method and two-byte blob size");
+        var trailing = (byte[])bytes.Clone();
+        trailing[start + 4]--;
+        var trailingError = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithApiPolicy(trailing, [], Contract, AllowAll, allowReflectionTypeTokens: true));
+        Check.Assert(trailingError.ToString().Contains("trailing"), trailingError.ToString());
+        var count = (byte[])bytes.Clone();
+        count.AsSpan(start + 3, 4).Fill(0xff);
+        count[start + 3] = 0xdf;
+        var countError = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithApiPolicy(count, [], Contract, AllowAll, allowReflectionTypeTokens: true));
+        Check.Assert(countError.ToString().Contains("parameter count"), countError.ToString());
     }
 
     private static void ManagedDelegates()

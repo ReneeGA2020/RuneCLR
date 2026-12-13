@@ -259,7 +259,7 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.MethodDefinitions)
             {
                 var method = metadata.GetMethodDefinition(handle);
-                CheckBlob(method.Signature);
+                MethodSignatureBounds.Check(metadata, method.Signature);
                 CheckSignature(method.DecodeSignature(this, null));
                 if (metadata.GetString(metadata.GetTypeDefinition(method.GetDeclaringType()).Name) == "<Module>")
                     throw Invalid("Module initializers and global module methods are unsupported.");
@@ -279,7 +279,8 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
-                CheckBlob(member.Signature);
+                if (member.GetKind() == MemberReferenceKind.Method) MethodSignatureBounds.Check(metadata, member.Signature);
+                else CheckBlob(member.Signature);
                 var declaring = Type(member.Parent);
                 var name = Identifier(member.Name);
                 ValidateTrustedMember(member, name);
@@ -335,7 +336,7 @@ public static partial class GameplayCapabilityPolicy
                     CheckLocalSignature(signature);
                 else
                 {
-                    CheckBlob(signature.Signature);
+                    MethodSignatureBounds.Check(metadata, signature.Signature);
                     CheckSignature(signature.DecodeMethodSignature(this, null));
                 }
             }
@@ -599,6 +600,8 @@ public static partial class GameplayCapabilityPolicy
                 var member = metadata.GetMemberReference(handle);
                 if (member.GetKind() != MemberReferenceKind.Method || Identifier(member.Name) != ".ctor") continue;
                 if (!IsTrustedStandardDelegate(member.Parent) && !CollectTrustedDelegateConstructor(handle, member)) continue;
+                try { MethodSignatureBounds.Check(metadata, member.Signature); }
+                catch (InvalidDataException e) { throw Invalid("Invalid managed delegate constructor signature.", e); }
                 decodingDelegateConstructor = true;
                 MethodSignature<Shape> signature;
                 try { signature = member.DecodeMethodSignature(this, null); }

@@ -102,7 +102,7 @@ public static partial class GameplayCapabilityPolicy
         private FinalizerSlot ResolveMethodSlot(MethodDefinitionHandle handle, int nesting)
         {
             var method = metadata.GetMethodDefinition(handle);
-            CheckBlob(method.Signature);
+            MethodSignatureBounds.Check(metadata, method.Signature);
             var signature = method.DecodeSignature(this, null);
             CheckSignature(signature);
             if (signature.Header.IsInstance == ((method.Attributes & MethodAttributes.Static) != 0) ||
@@ -158,7 +158,7 @@ public static partial class GameplayCapabilityPolicy
                     if (metadata.GetString(method.Name) == name &&
                         (method.Attributes & MethodAttributes.Virtual) != 0)
                     {
-                        CheckBlob(method.Signature);
+                        MethodSignatureBounds.Check(metadata, method.Signature);
                         var signature = method.DecodeSignature(this, null);
                         CheckSignature(signature);
                         if (!FinalizerSignature(signature)) continue;
@@ -191,7 +191,7 @@ public static partial class GameplayCapabilityPolicy
             if (declaration.Kind != HandleKind.MemberReference) return FinalizerSlot.Unknown;
             var member = metadata.GetMemberReference((MemberReferenceHandle)declaration);
             if (member.GetKind() != MemberReferenceKind.Method) return FinalizerSlot.Unknown;
-            CheckBlob(member.Signature);
+            MethodSignatureBounds.Check(metadata, member.Signature);
             var signature = member.DecodeMethodSignature(this, null);
             CheckSignature(signature);
             if (SlotTypeDefinition(member.Parent).Kind == HandleKind.TypeDefinition)
@@ -237,12 +237,12 @@ public static partial class GameplayCapabilityPolicy
                 var parent = SlotTypeDefinition(member.Parent);
                 if (parent.Kind == HandleKind.TypeDefinition && member.GetKind() == MemberReferenceKind.Method)
                 {
-                    CheckBlob(member.Signature);
+                    MethodSignatureBounds.Check(metadata, member.Signature);
                     var matches = metadata.GetTypeDefinition((TypeDefinitionHandle)parent).GetMethods()
                         .Where(candidate =>
                         {
                             var method = metadata.GetMethodDefinition(candidate);
-                            CheckBlob(method.Signature);
+                            MethodSignatureBounds.Check(metadata, method.Signature);
                             return metadata.StringComparer.Equals(method.Name, metadata.GetString(member.Name)) &&
                                 metadata.GetBlobBytes(method.Signature).AsSpan().SequenceEqual(metadata.GetBlobBytes(member.Signature));
                         }).Take(2).ToArray();

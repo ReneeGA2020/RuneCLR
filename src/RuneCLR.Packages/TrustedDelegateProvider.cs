@@ -250,7 +250,7 @@ public sealed class TrustedDelegateProvider
         }
         internal MethodShape Method(BlobHandle blob)
         {
-            Bound(blob);
+            MethodSignatureBounds.Check(reader, blob);
             var signature = new SignatureDecoder<Node, object?>(this, reader, null);
             var bytes = reader.GetBlobReader(blob);
             var method = signature.DecodeMethodSignature(ref bytes);
