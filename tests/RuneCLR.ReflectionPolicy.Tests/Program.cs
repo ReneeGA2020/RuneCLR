@@ -25,10 +25,11 @@ internal static partial class ReflectionPolicyTests
                 Console.WriteLine("REFLECTION_POLICY_STOCK_TESTS PASS");
                 return 0;
             }
-            if (args is ["--packaged-bridge"])
+            if (args is ["--packaged-bridge" or "--environment-guard"])
             {
                 AppContext.SetSwitch("RuneCLR.EnableReflectionPolicy", true);
-                var context = ExercisePackagedBridge();
+                bool guard = args[0] == "--environment-guard";
+                var context = ExercisePackagedBridge(guard);
                 for (int i = 0; i < 15 && context.IsAlive; i++)
                 {
                     GC.Collect();

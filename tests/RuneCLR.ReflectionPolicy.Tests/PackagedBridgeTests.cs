@@ -7,7 +7,7 @@ using RuneCLR.Packages;
 internal static partial class ReflectionPolicyTests
 {
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static WeakReference ExercisePackagedBridge()
+    private static WeakReference ExercisePackagedBridge(bool guard)
     {
         var create = typeof(AssemblyLoadContext).GetMethod("RuneCLR_CreateInterpreterRequired", BindingFlags.Static | BindingFlags.NonPublic)!
             .CreateDelegate<Func<string, Func<AssemblyLoadContext, AssemblyName, Assembly?>, AssemblyLoadContext>>();
@@ -21,7 +21,18 @@ internal static partial class ReflectionPolicyTests
             var policy = new DenyAccess(basePolicy, ApiOperation.Invoke, "ReflectionPolicy.Author.DispatchChild", "Read");
             using var attachment = RequiredAuthorReflection.TryAttach(context, policy)
                 ?? throw new InvalidOperationException("The packaged bridge requires an explicit origin-scan configuration.");
+            if (guard) Assert(attachment.TryEnableEnvironmentGuard(), "Required environment guard V1 unavailable.");
             var assembly = attachment.LoadOwnedImage(bytes);
+            if (guard)
+            {
+                Assert(!attachment.TryEnableEnvironmentGuard(), "Late enablement must fail.");
+                var export = assembly.GetType("ReflectionPolicy.Author.EnvironmentEntry")!
+                    .GetMethod("Export")!.CreateDelegate<Func<Func<string, string?>>>();
+                var read = export();
+                Expect<UnauthorizedAccessException>(() => read(null!));
+                Expect<ArgumentNullException>(() => Environment.GetEnvironmentVariable(null!));
+                Pass("guarded delegate throws before validation, trusted caller retains normal argument checks");
+            }
             var entry = assembly.GetType("ReflectionPolicy.Author.DispatchEntry")!;
             int Count() => (int)entry.GetField("Runs")!.GetValue(null)!;
             Func<int> Bind(string name) => entry.GetMethod(name)!.CreateDelegate<Func<int>>();

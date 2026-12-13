@@ -52,6 +52,25 @@ public sealed class RequiredAuthorReflection : IDisposable
         }
     }
 
+    /// <summary>Opt into V1 call and delegate guards before the first owned image.
+    /// A missing bridge or an older native runtime leaves admission fail-closed.</summary>
+    public bool TryEnableEnvironmentGuard()
+    {
+        var owner = context ?? throw new ObjectDisposedException(nameof(RequiredAuthorReflection));
+        if (owner.Assemblies.Any()) return false;
+        var enable = typeof(AssemblyLoadContext).GetMethod("RuneCLR_EnableEnvironmentGuardV1",
+            BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null);
+        if (enable is null || enable.ReturnType != typeof(int) || enable.IsGenericMethod) return false;
+        try
+        {
+            return enable.CreateDelegate<Func<int>>(owner)() == 1;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Loads the buffer already verified by the host's normal author admission.</summary>
     public Assembly LoadOwnedImage(byte[] bytes)
     {

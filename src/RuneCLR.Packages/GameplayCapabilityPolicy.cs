@@ -335,6 +335,10 @@ public static partial class GameplayCapabilityPolicy
                     Demand(new(declaring.Assembly, member.GetKind() == MemberReferenceKind.Method ? ApiTargetKind.Method : ApiTargetKind.Field,
                         declaring.Name, name, methodShape)
                     {
+                        IsEnvironmentReadV1 = declaring.Name == "System.Environment" &&
+                            declaring.Assembly == "System.Runtime, Version=9.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" &&
+                            member.Parent.Kind == HandleKind.TypeReference &&
+                            IsEnvironmentReadV1(member, name),
                         IsProvenDefaultBinderLookup = provenBinderReferences.Contains(handle)
                     });
                 }
@@ -384,6 +388,21 @@ public static partial class GameplayCapabilityPolicy
             if ((reference.Flags & AssemblyFlags.PublicKey) != 0) identity.SetPublicKey(key);
             else identity.SetPublicKeyToken(key);
             return identity.FullName!;
+        }
+
+        private bool IsEnvironmentReadV1(MemberReference member, string name)
+        {
+            // Decoded shapes erase custom modifiers. Match the complete original blob.
+            var type = metadata.GetTypeReference((TypeReferenceHandle)member.Parent);
+            if (type.ResolutionScope.Kind != HandleKind.AssemblyReference ||
+                !metadata.StringComparer.Equals(type.Namespace, "System") ||
+                !metadata.StringComparer.Equals(type.Name, "Environment")) return false;
+            return (name, metadata.GetBlobBytes(member.Signature)) switch
+            {
+                ("GetEnvironmentVariable", [0, 1, 0x0e, 0x0e]) => true,
+                ("get_MachineName", [0, 0, 0x0e]) => true,
+                _ => false
+            };
         }
 
         private void ValidateAssembly(string full)

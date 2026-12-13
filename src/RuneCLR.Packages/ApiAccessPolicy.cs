@@ -20,6 +20,10 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
     // Supplied by the runtime bridge for resolved metadata. Static references have no loaded member.
     public ApiRuntimeMember? RuntimeMember { get; init; }
 
+    /// <summary>Exact net9 System.Runtime MemberRef, including unmodified ECMA signature.
+    /// Identifies the reference only. Admission also requires a guarded Required context.</summary>
+    public bool IsEnvironmentReadV1 { get; internal init; }
+
     /// <summary>Set by IL admission after proving a default-binder lookup on the verified runtime.</summary>
     public bool IsProvenDefaultBinderLookup { get; internal init; }
 }
