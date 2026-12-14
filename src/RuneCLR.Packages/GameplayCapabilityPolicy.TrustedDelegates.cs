@@ -10,7 +10,8 @@ namespace RuneCLR.Packages;
 public static partial class GameplayCapabilityPolicy
 {
     /// <summary>Opt-in author intake with standard BCL delegates and selected actual definitions from
-    /// host-controlled trusted framework bytes. The host must bind each provider's recorded hash and
+    /// host-controlled trusted framework bytes, plus standard delegate definitions in the owned
+    /// author image. The host must bind each provider's recorded hash and
     /// full identity to its real shared assembly; metadata itself does not authenticate a provider.
     /// Strict and standard-only entry points do not enable this optional capability.</summary>
     public static void ValidateWithTrustedManagedDelegates(ReadOnlyMemory<byte> image,
@@ -52,19 +53,46 @@ public static partial class GameplayCapabilityPolicy
     {
         private readonly ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders;
         private readonly Dictionary<int, MethodShape> trustedConstructors = new();
+        private readonly Dictionary<TypeDefinitionHandle, Definition> ownedDelegates = new();
+        private readonly HashSet<MethodDefinitionHandle> ownedDelegateConstructors = new();
         private readonly Func<AssemblyName, Assembly?>? resolveVerifiedRuntime;
         private Decoder EvidenceDecoder => new(metadata, ownIdentity);
+
+        private void CollectOwnedDelegateDefinitions(HashSet<int> constructors)
+        {
+            if (trustedDelegateProviders is null) return;
+            var decoder = EvidenceDecoder;
+            foreach (var handle in metadata.TypeDefinitions)
+            {
+                var type = metadata.GetTypeDefinition(handle);
+                if (!HasStandardDelegateBase(metadata, type)) continue;
+                var name = decoder.Type(handle).Name;
+                var definition = ReadDefinition(metadata, handle, decoder, name);
+                ownedDelegates.Add(handle, definition);
+                var constructor = type.GetMethods().Single(method =>
+                    metadata.StringComparer.Equals(metadata.GetMethodDefinition(method).Name, ".ctor"));
+                ownedDelegateConstructors.Add(constructor);
+                var token = MetadataTokens.GetToken(constructor);
+                constructors.Add(token);
+                trustedConstructors.Add(token, definition.Methods["Invoke"]);
+            }
+        }
 
         private bool TrustedDefinition(EntityHandle parent, out Definition definition, out ImmutableArray<Node> arguments)
         {
             definition = null!;
             arguments = [];
-            if (trustedDelegateProviders is null || parent.Kind is not (HandleKind.TypeReference or HandleKind.TypeSpecification)) return false;
+            if (trustedDelegateProviders is null ||
+                parent.Kind is not (HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification)) return false;
             // CLR array members are validated by the ordinary type/member policy.
             if (IsArrayMemberParent(parent)) return false;
             var type = EvidenceDecoder.Type(parent);
             var root = type.Kind == NodeKind.Generic ? type.Children[0] : type;
-            if (!trustedDelegateProviders.TryGetValue(root.Assembly, out var provider) ||
+            if (!root.DefinitionHandle.IsNil)
+            {
+                if (!ownedDelegates.TryGetValue(root.DefinitionHandle, out definition!)) return false;
+            }
+            else if (!trustedDelegateProviders.TryGetValue(root.Assembly, out var provider) ||
                 !provider.Definitions.TryGetValue(root.Name, out definition!)) return false;
             if (type.Kind == NodeKind.Generic) arguments = type.Children.RemoveAt(0);
             if (arguments.Length != definition.Arity) throw Invalid("Trusted delegate generic arity does not match its definition.");
@@ -91,6 +119,25 @@ public static partial class GameplayCapabilityPolicy
                 throw Invalid("Trusted delegate member signature does not match its provider definition.");
             if (name != ".ctor")
                 foreach (var part in method.Substitute(arguments).Types) DemandEvidenceType(part);
+        }
+
+        private void DemandOwnedDelegateMember(int token)
+        {
+            if (ownedDelegates.Count == 0 || (token & unchecked((int)0xff000000)) != 0x06000000) return;
+            var handle = (MethodDefinitionHandle)MetadataTokens.EntityHandle(token);
+            var method = metadata.GetMethodDefinition(handle);
+            if (!ownedDelegates.ContainsKey(method.GetDeclaringType())) return;
+            var name = Identifier(method.Name);
+            decodingDelegateConstructor = ownedDelegateConstructors.Contains(handle);
+            try
+            {
+                var signature = DecodeMethod(method.Signature);
+                Demand(new(ownIdentity, ApiTargetKind.Method, DefinitionTypeName(method.GetDeclaringType(), 0), name,
+                    new(signature.ReturnType.SignatureName,
+                        signature.ParameterTypes.Select(part => part.SignatureName).ToImmutableArray(),
+                        signature.GenericParameterCount, signature.Header.IsInstance)));
+            }
+            finally { decodingDelegateConstructor = false; }
         }
 
         private void DemandEvidenceType(Node node)
@@ -154,8 +201,11 @@ public static partial class GameplayCapabilityPolicy
 
             var method = metadata.GetMethodDefinition(caller);
             var callerName = DefinitionTypeName(method.GetDeclaringType(), 0) + "::" + Identifier(method.Name);
-            var member = metadata.GetMemberReference((MemberReferenceHandle)MetadataTokens.EntityHandle(constructor));
-            var delegateName = EvidenceDecoder.Type(member.Parent).Display;
+            var constructorHandle = MetadataTokens.EntityHandle(constructor);
+            var declaring = constructorHandle.Kind == HandleKind.MethodDefinition
+                ? (EntityHandle)metadata.GetMethodDefinition((MethodDefinitionHandle)constructorHandle).GetDeclaringType()
+                : metadata.GetMemberReference((MemberReferenceHandle)constructorHandle).Parent;
+            var delegateName = EvidenceDecoder.Type(declaring).Display;
             throw Invalid("Trusted delegate handler signature does not match the substituted Invoke definition. "
                 + $"{callerName} IL_{offset:X4} constructs {delegateName} (0x{constructor:X8}); "
                 + $"handler 0x{MetadataTokens.GetToken(handle):X8}, {difference}.");

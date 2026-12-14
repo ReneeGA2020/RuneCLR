@@ -276,7 +276,9 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.MethodDefinitions)
             {
                 var method = metadata.GetMethodDefinition(handle);
-                CheckSignature(DecodeMethod(method.Signature));
+                decodingDelegateConstructor = ownedDelegateConstructors.Contains(handle);
+                try { CheckSignature(DecodeMethod(method.Signature)); }
+                finally { decodingDelegateConstructor = false; }
                 if (metadata.GetString(metadata.GetTypeDefinition(method.GetDeclaringType()).Name) == "<Module>")
                     throw Invalid("Module initializers and global module methods are unsupported.");
                 if (method.RelativeVirtualAddress == 0) continue;
@@ -667,6 +669,7 @@ public static partial class GameplayCapabilityPolicy
         private HashSet<int> CollectManagedDelegateConstructors()
         {
             var tokens = new HashSet<int>();
+            CollectOwnedDelegateDefinitions(tokens);
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
@@ -693,9 +696,8 @@ public static partial class GameplayCapabilityPolicy
             return tokens;
         }
 
-        /// <summary>Supported scope: trusted standard BCL delegate types only. Author-defined delegates
-        /// stay on the strict path (their IntPtr constructor signature is rejected), which is deliberate
-        /// for this slice rather than an unproven custom-type acceptance.</summary>
+        /// <summary>Recognizes the fixed set of standard BCL delegate types. Provider and local
+        /// definitions are independently proven from their owned metadata.</summary>
         private bool IsTrustedStandardDelegate(EntityHandle parent)
         {
             if (parent.Kind is not (HandleKind.TypeReference or HandleKind.TypeSpecification)) return false;
@@ -842,6 +844,7 @@ public static partial class GameplayCapabilityPolicy
                     guarded.Operand is OperandType.InlineMethod or OperandType.InlineTok)
                 {
                     var token = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
+                    DemandOwnedDelegateMember(token);
                     if (delegateConstructors.Contains(token))
                     {
                         if (value != 0x0073)

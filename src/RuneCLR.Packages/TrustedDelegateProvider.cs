@@ -57,44 +57,7 @@ public sealed class TrustedDelegateProvider
             {
                 var node = decoder.Type(handle);
                 if (!selected.Contains(node.Name)) continue;
-                var type = reader.GetTypeDefinition(handle);
-                var parent = decoder.Type(type.BaseType);
-                if (parent.Kind != NodeKind.Named || parent.Name != "System.MulticastDelegate" || !IsBcl(parent.Assembly) ||
-                    (type.Attributes & TypeAttributes.Sealed) == 0 || type.GetFields().Count != 0 ||
-                    type.GetInterfaceImplementations().Count != 0)
-                    throw Error("Selected type is not a sealed standard-shaped managed delegate: " + node.Name);
-                var arity = type.GetGenericParameters().Count;
-                var parameters = type.GetGenericParameters().Select(reader.GetGenericParameter).ToArray();
-                if (!parameters.Select(p => p.Index).Order().SequenceEqual(Enumerable.Range(0, arity)))
-                    throw Error("Inconsistent delegate generic parameters.");
-                var methods = ImmutableDictionary.CreateBuilder<string, MethodShape>(StringComparer.Ordinal);
-                foreach (var methodHandle in type.GetMethods())
-                {
-                    var method = reader.GetMethodDefinition(methodHandle);
-                    var name = reader.GetString(method.Name);
-                    if (name is not (".ctor" or "Invoke" or "BeginInvoke" or "EndInvoke") || methods.ContainsKey(name) ||
-                        (method.Attributes & (MethodAttributes.Static | MethodAttributes.PinvokeImpl | MethodAttributes.Abstract)) != 0 ||
-                        (method.Attributes & MethodAttributes.MemberAccessMask) != MethodAttributes.Public ||
-                        method.ImplAttributes != MethodImplAttributes.Runtime || method.RelativeVirtualAddress != 0)
-                        throw Error("Unsupported managed delegate method definition: " + node.Name + "." + name);
-                    var shape = decoder.Method(method.Signature);
-                    if (shape.Header != 0x20 || shape.Arity != 0 ||
-                        name != ".ctor" && (method.Attributes & (MethodAttributes.Virtual | MethodAttributes.NewSlot)) !=
-                            (MethodAttributes.Virtual | MethodAttributes.NewSlot))
-                        throw Error("Delegate methods require ordinary instance runtime signatures.");
-                    if (name == ".ctor")
-                    {
-                        if (!shape.CanonicalConstructor ||
-                            (method.Attributes & (MethodAttributes.SpecialName | MethodAttributes.RTSpecialName)) !=
-                                (MethodAttributes.SpecialName | MethodAttributes.RTSpecialName))
-                            throw Error("Delegate constructor requires instance void(object, native int) and constructor flags.");
-                    }
-                    else foreach (var part in shape.Types) part.CheckSafe(arity);
-                    methods.Add(name, shape);
-                }
-                if (!methods.ContainsKey(".ctor") || !methods.ContainsKey("Invoke"))
-                    throw Error("Delegate constructor or Invoke definition is missing.");
-                definitions.Add(node.Name, new(arity, methods.ToImmutable()));
+                definitions.Add(node.Name, ReadDefinition(reader, handle, decoder, node.Name));
             }
             if (definitions.Count != selected.Count) throw Error("A selected delegate definition was not found in the provider.");
             return new(identity, Convert.ToHexString(SHA256.HashData(snapshot)).ToLowerInvariant(), definitions.ToImmutable(),
@@ -104,6 +67,81 @@ public sealed class TrustedDelegateProvider
             IndexOutOfRangeException or OverflowException)
         { throw Error("Malformed trusted delegate metadata: " + e.GetType().Name); }
     }
+
+    internal static bool HasStandardDelegateBase(MetadataReader reader, TypeDefinition type)
+    {
+        if (type.BaseType.IsNil || type.BaseType.Kind != HandleKind.TypeReference) return false;
+        var parent = reader.GetTypeReference((TypeReferenceHandle)type.BaseType);
+        return parent.ResolutionScope.Kind == HandleKind.AssemblyReference &&
+            reader.StringComparer.Equals(parent.Namespace, "System") &&
+            reader.StringComparer.Equals(parent.Name, "MulticastDelegate") &&
+            HasFrameworkIdentity(Reference(reader, (AssemblyReferenceHandle)parent.ResolutionScope));
+    }
+
+    internal static Definition ReadDefinition(MetadataReader reader, TypeDefinitionHandle handle, Decoder decoder, string name)
+    {
+        var type = reader.GetTypeDefinition(handle);
+        if (!HasStandardDelegateBase(reader, type) ||
+            (type.Attributes & (TypeAttributes.Sealed | TypeAttributes.Interface | TypeAttributes.Abstract)) != TypeAttributes.Sealed ||
+            type.GetFields().Count != 0 || type.GetInterfaceImplementations().Count != 0 ||
+            type.GetMethodImplementations().Count != 0)
+            throw Error("Selected type is not a sealed standard-shaped managed delegate: " + name);
+        var arity = type.GetGenericParameters().Count;
+        var parameters = type.GetGenericParameters().Select(reader.GetGenericParameter).ToArray();
+        if (!parameters.Select(p => p.Index).Order().SequenceEqual(Enumerable.Range(0, arity)))
+            throw Error("Inconsistent delegate generic parameters.");
+        var methods = ImmutableDictionary.CreateBuilder<string, MethodShape>(StringComparer.Ordinal);
+        foreach (var methodHandle in type.GetMethods())
+        {
+            var method = reader.GetMethodDefinition(methodHandle);
+            var memberName = reader.GetString(method.Name);
+            if (memberName is not (".ctor" or "Invoke" or "BeginInvoke" or "EndInvoke") || methods.ContainsKey(memberName) ||
+                (method.Attributes & (MethodAttributes.Static | MethodAttributes.PinvokeImpl | MethodAttributes.Abstract)) != 0 ||
+                (method.Attributes & MethodAttributes.MemberAccessMask) != MethodAttributes.Public ||
+                method.ImplAttributes != MethodImplAttributes.Runtime || method.RelativeVirtualAddress != 0)
+                throw Error("Unsupported managed delegate method definition: " + name + "." + memberName);
+            var shape = decoder.Method(method.Signature);
+            if (shape.Header != 0x20 || shape.Arity != 0 ||
+                memberName != ".ctor" && (method.Attributes & (MethodAttributes.Virtual | MethodAttributes.NewSlot)) !=
+                    (MethodAttributes.Virtual | MethodAttributes.NewSlot))
+                throw Error("Delegate methods require ordinary instance runtime signatures.");
+            if (memberName == ".ctor")
+            {
+                if (!shape.CanonicalConstructor ||
+                    (method.Attributes & (MethodAttributes.SpecialName | MethodAttributes.RTSpecialName)) !=
+                        (MethodAttributes.SpecialName | MethodAttributes.RTSpecialName))
+                    throw Error("Delegate constructor requires instance void(object, native int) and constructor flags.");
+            }
+            else foreach (var part in shape.Types) part.CheckSafe(arity);
+            methods.Add(memberName, shape);
+        }
+        if (!methods.ContainsKey(".ctor") || !methods.ContainsKey("Invoke"))
+            throw Error("Delegate constructor or Invoke definition is missing.");
+        var invoke = methods["Invoke"];
+        var hasBegin = methods.TryGetValue("BeginInvoke", out var begin);
+        var hasEnd = methods.TryGetValue("EndInvoke", out var end);
+        if (hasBegin != hasEnd || hasBegin && !HasStandardAsyncSignatures(invoke, begin!, end!))
+            throw Error("Delegate BeginInvoke and EndInvoke do not match the Invoke signature.");
+        return new(arity, methods.ToImmutable());
+    }
+
+    private static bool HasStandardAsyncSignatures(MethodShape invoke, MethodShape begin, MethodShape end)
+    {
+        var byReferences = invoke.Parameters.Where(node => node.Kind == NodeKind.ByRef).ToArray();
+        return begin.Parameters.Length == invoke.Parameters.Length + 2 &&
+            invoke.Parameters.Zip(begin.Parameters).All(pair => pair.First.Same(pair.Second)) &&
+            IsFrameworkClass(begin.Return, "System.IAsyncResult") &&
+            IsFrameworkClass(begin.Parameters[^2], "System.AsyncCallback") &&
+            begin.Parameters[^1] is { Kind: NodeKind.Primitive, Name: "System.Object" } &&
+            end.Parameters.Length == byReferences.Length + 1 &&
+            byReferences.Zip(end.Parameters).All(pair => pair.First.Same(pair.Second)) &&
+            IsFrameworkClass(end.Parameters[^1], "System.IAsyncResult") &&
+            end.Return.Same(invoke.Return);
+    }
+
+    private static bool IsFrameworkClass(Node node, string name) =>
+        node.Kind == NodeKind.Named && node.Name == name && node.SignatureKind == (byte)SignatureTypeKind.Class
+        && HasFrameworkIdentity(node.Assembly);
 
     private static ImmutableDictionary<string, ImmutableArray<string>> ReadReferenceParents(MetadataReader reader, Decoder decoder)
     {
@@ -153,6 +191,7 @@ public sealed class TrustedDelegateProvider
     internal enum NodeKind { Primitive, Named, TypeParameter, MethodParameter, Generic, SzArray, Array, ByRef }
     internal sealed record Node(NodeKind Kind, string Name, string Assembly, ImmutableArray<Node> Children, byte SignatureKind = 0)
     {
+        internal TypeDefinitionHandle DefinitionHandle { get; init; }
         internal string Display => Kind switch
         {
             NodeKind.TypeParameter => "!" + Name, NodeKind.MethodParameter => "!!" + Name,
@@ -205,6 +244,13 @@ public sealed class TrustedDelegateProvider
         var token = Convert.ToHexString(name.GetPublicKeyToken() ?? []).ToLowerInvariant();
         return name.Name == "System.Runtime" && token == "b03f5f7f11d50a3a" ||
             name.Name == "System.Private.CoreLib" && token == "7cec85d7bea7798e";
+    }
+    internal static bool HasFrameworkIdentity(string identity)
+    {
+        var name = new AssemblyName(identity);
+        return name.Version is not null && string.IsNullOrEmpty(name.CultureName)
+            && name.ContentType == AssemblyContentType.Default
+            && (name.Flags & AssemblyNameFlags.Retargetable) == 0 && IsBcl(identity);
     }
     internal static string Identity(MetadataReader reader)
     {
@@ -280,7 +326,7 @@ public sealed class TrustedDelegateProvider
             var name = r.GetString(t.Name);
             if (!outer.IsNil) name = Type(outer).Name + "+" + name;
             else if (r.GetString(t.Namespace) is { Length: > 0 } ns) name = ns + "." + name;
-            return Leaf(NodeKind.Named, name, identity) with { SignatureKind = kind };
+            return Leaf(NodeKind.Named, name, identity) with { SignatureKind = kind, DefinitionHandle = h };
         }
         public Node GetTypeFromReference(MetadataReader r, TypeReferenceHandle h, byte kind)
         {

@@ -163,6 +163,8 @@ public static class ManagedAssemblyInspector
                     throw Invalid("A field has a malformed signature header.");
             }
         }
+        var runtimeDelegates = new HashSet<TypeDefinitionHandle>();
+        TrustedDelegateProvider.Decoder? delegateDecoder = null;
         foreach (var handle in metadata.MethodDefinitions)
         {
             var method = metadata.GetMethodDefinition(handle);
@@ -175,7 +177,21 @@ public static class ManagedAssemblyInspector
             var isNativeRuntime = allowPInvoke &&
                 (method.ImplAttributes & MethodImplAttributes.InternalCall) != 0 &&
                 (method.ImplAttributes & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.Native;
-            if (!isNativeRuntime &&
+            var isDelegateRuntime = false;
+            if (method.ImplAttributes == MethodImplAttributes.Runtime)
+            {
+                var owner = method.GetDeclaringType();
+                if (TrustedDelegateProvider.HasStandardDelegateBase(metadata, metadata.GetTypeDefinition(owner)))
+                {
+                    if (runtimeDelegates.Add(owner))
+                    {
+                        delegateDecoder ??= new(metadata, DefinitionIdentity(metadata));
+                        _ = TrustedDelegateProvider.ReadDefinition(metadata, owner, delegateDecoder, delegateDecoder.Type(owner).Name);
+                    }
+                    isDelegateRuntime = true;
+                }
+            }
+            if (!isNativeRuntime && !isDelegateRuntime &&
                 ((method.ImplAttributes & MethodImplAttributes.CodeTypeMask) != MethodImplAttributes.IL ||
                 (method.ImplAttributes & (MethodImplAttributes.Unmanaged | MethodImplAttributes.ForwardRef)) != 0))
                 throw Invalid($"Method '{name}' token 0x{MetadataTokens.GetToken(handle):X8} has a non-IL/unmanaged/forward implementation, unsupported in managed-il-v1.");
@@ -204,8 +220,8 @@ public static class ManagedAssemblyInspector
             }
             var isNativeDeclaration = (method.Attributes & MethodAttributes.PinvokeImpl) != 0 ||
             (method.ImplAttributes & MethodImplAttributes.InternalCall) != 0;
-        if (isNativeDeclaration && allowPInvoke) { continue; }
-        if (method.RelativeVirtualAddress <= 0)
+            if (isDelegateRuntime || isNativeDeclaration && allowPInvoke) continue;
+            if (method.RelativeVirtualAddress <= 0)
                 throw Invalid($"Managed method '{name}' token 0x{MetadataTokens.GetToken(handle):X8} is missing its IL body.");
             var body = pe.GetMethodBody(method.RelativeVirtualAddress);
             var code = body.GetILBytes();
