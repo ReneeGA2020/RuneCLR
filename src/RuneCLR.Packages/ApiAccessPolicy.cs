@@ -26,6 +26,10 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
 
     /// <summary>Set by IL admission after proving a default-binder lookup on the verified runtime.</summary>
     public bool IsProvenDefaultBinderLookup { get; internal init; }
+
+    /// <summary>Only for static references consumed exclusively by a checked local inline-array
+    /// construction. This is not authority to call the referenced member through reflection.</summary>
+    public bool IsProvenInlineArrayAccess { get; internal init; }
 }
 
 public readonly record struct ApiRuntimeMember(Guid ModuleVersionId, int MetadataToken,

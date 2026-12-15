@@ -219,7 +219,10 @@ public static partial class GameplayCapabilityPolicy
             if (!allowSessionAssemblyNames && Reserved(ownName)) throw Invalid($"Author assembly '{ownName}' spoofs a framework or host assembly name.");
             foreach (var handle in metadata.AssemblyReferences) ValidateAssembly(ReferenceIdentity(handle));
             if (allowReflectionTypeTokens && resolveVerifiedRuntime is not null)
+            {
                 ProveDefaultBinderLookups();
+                ProveInlineArrays();
+            }
             foreach (var handle in metadata.TypeReferences)
             {
                 // The table alone cannot distinguish a readonly-byref modifier from
@@ -227,7 +230,7 @@ public static partial class GameplayCapabilityPolicy
                 if (IsFrameworkTypeReference(handle, "System.Runtime.InteropServices", "InAttribute"))
                     readonlyByRefModifiers.Add(handle, false);
                 else
-                    _ = ResolveTypeReference(metadata, handle);
+                    _ = ResolveTypeReference(metadata, handle, inlineTypes.Contains(handle));
             }
             ValidateFinalizerSlots();
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.TypeSpec); row++)
@@ -301,7 +304,10 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
-                var declaring = Type(member.Parent);
+                var provenInline = inlineMembers.Contains(handle);
+                var declaring = provenInline
+                    ? ResolveTypeReference(metadata, (TypeReferenceHandle)member.Parent, true)
+                    : Type(member.Parent);
                 var name = Identifier(member.Name);
                 ValidateTrustedMember(member, name);
                 ApiMethodSignature? methodShape = null;
@@ -345,7 +351,8 @@ public static partial class GameplayCapabilityPolicy
                             declaring.Assembly == "System.Runtime, Version=9.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" &&
                             member.Parent.Kind == HandleKind.TypeReference &&
                             IsEnvironmentReadV1(member, name),
-                        IsProvenDefaultBinderLookup = provenBinderReferences.Contains(handle)
+                        IsProvenDefaultBinderLookup = provenBinderReferences.Contains(handle),
+                        IsProvenInlineArrayAccess = provenInline
                     });
                 }
             }
@@ -492,7 +499,7 @@ public static partial class GameplayCapabilityPolicy
             return ResolveTypeReference(reader, handle);
         }
 
-        private Shape ResolveTypeReference(MetadataReader reader, TypeReferenceHandle handle)
+        private Shape ResolveTypeReference(MetadataReader reader, TypeReferenceHandle handle, bool inline = false)
         {
             if (++depth > 64) throw Invalid("Type nesting exceeds the profile limit.");
             try
@@ -520,7 +527,8 @@ public static partial class GameplayCapabilityPolicy
                 ValidateAssembly(identity);
                 Demand(new(identity, ApiTargetKind.Type, name)
                 {
-                    IsProvenDefaultBinderLookup = provenBinderSignatureTypes.Contains(handle)
+                    IsProvenDefaultBinderLookup = provenBinderSignatureTypes.Contains(handle),
+                    IsProvenInlineArrayAccess = inline
                 });
                 return new(name, identity, privateIdentities.Contains(identity));
             }

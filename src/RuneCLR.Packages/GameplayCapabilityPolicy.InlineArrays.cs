@@ -1,0 +1,400 @@
+using System.Buffers.Binary;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using static RuneCLR.Packages.TrustedDelegateProvider;
+
+namespace RuneCLR.Packages;
+
+public static partial class GameplayCapabilityPolicy
+{
+    private sealed partial class Inspection
+    {
+        private readonly HashSet<TypeReferenceHandle> inlineTypes = [];
+        private readonly HashSet<MemberReferenceHandle> inlineMembers = [];
+
+        // Recognize a closed subset of the collection-expression lowering, never an API by
+        // name. Track both levels of generic calls. The inner operations must occur only in
+        // the two exact bodies, and every use of either body must belong to a proven local.
+        private void ProveInlineArrays()
+        {
+            if (!metadata.MemberReferences.Any(h =>
+            {
+                var m = metadata.GetMemberReference(h);
+                return metadata.StringComparer.Equals(m.Name, "CreateReadOnlySpan") &&
+                    IsRuntimeType(m.Parent, typeof(MemoryMarshal));
+            })) return;
+
+            var sensitive = new HashSet<int>();
+            foreach (var h in metadata.MemberReferences)
+            {
+                var parent = metadata.GetMemberReference(h).Parent;
+                if (IsRuntimeType(parent, typeof(Unsafe)) || IsRuntimeType(parent, typeof(MemoryMarshal)))
+                    sensitive.Add(MetadataTokens.GetToken(h));
+            }
+            var specs = new Dictionary<int, int>();
+            for (int i = 1; i <= metadata.GetTableRowCount(TableIndex.MethodSpec); ++i)
+            {
+                var h = MetadataTokens.MethodSpecificationHandle(i);
+                specs.Add(MetadataTokens.GetToken(h), MetadataTokens.GetToken(metadata.GetMethodSpecification(h).Method));
+            }
+
+            var helpers = new Dictionary<int, bool>();
+            var inner = new HashSet<int>();
+            var owners = new HashSet<TypeDefinitionHandle>();
+            foreach (var h in metadata.MethodDefinitions)
+            {
+                var method = metadata.GetMethodDefinition(h);
+                if (method.RelativeVirtualAddress == 0) continue;
+                var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+                var ops = DecodeLookupInstructions(body.GetILBytes()!);
+                if (!ops.Any(i => InlineToken(i) && sensitive.Contains(specs.GetValueOrDefault(i.Value, i.Value)))) continue;
+                if (!CheckInlineHelper(method, body, ops, inner, out var span)) return;
+                owners.Add(method.GetDeclaringType());
+                helpers.Add(MetadataTokens.GetToken(h), span);
+            }
+            if (helpers.Count != 2 || helpers.Values.Distinct().Count() != 2 || owners.Count != 1) return;
+            // No friend grants or alternative references to the non-public helper class.
+            if (metadata.TypeReferences.Any(h => IsFrameworkTypeReference(h,
+                "System.Runtime.CompilerServices", "InternalsVisibleToAttribute"))) return;
+            var owner = owners.Single();
+            var ownerName = DefinitionTypeName(owner, 0);
+            foreach (var h in metadata.MemberReferences)
+            {
+                var parent = metadata.GetMemberReference(h).Parent;
+                if (parent == owner || parent.Kind == HandleKind.MethodDefinition &&
+                    helpers.ContainsKey(MetadataTokens.GetToken(parent))) return;
+                if (parent.Kind is HandleKind.TypeSpecification or HandleKind.TypeReference &&
+                    EvidenceDecoder.Type(parent).Name == ownerName) return;
+            }
+
+            var outer = new HashSet<int>();
+            foreach (var h in metadata.MethodDefinitions)
+            {
+                var method = metadata.GetMethodDefinition(h);
+                if (method.RelativeVirtualAddress == 0) continue;
+                var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+                var ops = DecodeLookupInstructions(body.GetILBytes()!);
+                if (!ops.Any(i => InlineToken(i) && helpers.ContainsKey(specs.GetValueOrDefault(i.Value, i.Value)))) continue;
+                if (!CheckInlineCaller(body, ops, helpers, specs, outer)) return;
+            }
+            foreach (var (token, method) in specs)
+                if (sensitive.Contains(method) && !inner.Contains(token) || helpers.ContainsKey(method) && !outer.Contains(token))
+                    return;
+            if (outer.Count == 0) return;
+            foreach (var token in inner)
+            {
+                var member = (MemberReferenceHandle)MetadataTokens.EntityHandle(specs[token]);
+                inlineMembers.Add(member);
+                inlineTypes.Add((TypeReferenceHandle)metadata.GetMemberReference(member).Parent);
+            }
+        }
+
+        private static bool InlineToken(LookupInstruction i) => i.Operand is OperandType.InlineMethod or
+            OperandType.InlineTok or OperandType.InlineField or OperandType.InlineType;
+
+        private static bool IsInt(Node n) => n is { Kind: NodeKind.Primitive, Name: "System.Int32" };
+        private static bool MVar(Node n, string index) => n.Kind == NodeKind.MethodParameter && n.Name == index;
+        private static bool RefVar(Node n, string index) =>
+            n is { Kind: NodeKind.ByRef, Children: [var item] } && MVar(item, index);
+
+        private bool SpanOf(Node n, Node element) => n is { Kind: NodeKind.Generic, Children: [var type, var item] } &&
+            IsRuntimeType(type, typeof(ReadOnlySpan<>)) && item.Same(element);
+
+        private bool CheckInlineHelper(MethodDefinition method, MethodBodyBlock body, List<LookupInstruction> ops,
+            HashSet<int> inner, out bool span)
+        {
+            // Some compilers first probe the address for null. The caller proof requires
+            // a real initialized local, and the byte read is discarded immediately.
+            if (ops is [{ Name: "ldarg.0" }, { Name: "ldind.u1" }, { Name: "pop" }, ..])
+                ops = ops.GetRange(3, ops.Count - 3);
+            span = ops.Count == 6;
+            var owner = metadata.GetTypeDefinition(method.GetDeclaringType());
+            if (owner.Attributes != TypeAttributes.Sealed || !IsRuntimeType(owner.BaseType, typeof(object)) ||
+                owner.GetGenericParameters().Count != 0 || method.Attributes !=
+                    (MethodAttributes.Static | MethodAttributes.Assembly | MethodAttributes.HideBySig) ||
+                method.ImplAttributes != MethodImplAttributes.IL || method.GetGenericParameters().Count != 2 ||
+                !body.LocalSignature.IsNil || !body.ExceptionRegions.IsEmpty || ops.Count is not (5 or 6) ||
+                ops[0].Name != "ldarg.0" || ops[^3].Name != "ldarg.1" || ops[^1].Name != "ret") return false;
+
+            var sig = EvidenceDecoder.Method(method.Signature);
+            if (sig.Header != 0x10 || sig.Arity != 2 || sig.Parameters is not [var buffer, var size] ||
+                !RefVar(buffer, "0") || !IsInt(size)) return false;
+            var t = new Node(NodeKind.MethodParameter, "1", "", []);
+            if (!(span ? SpanOf(sig.Return, t) : RefVar(sig.Return, "1"))) return false;
+            return (!span || Check(ops[1], "AsRef")) && Check(ops[^4], "As") &&
+                Check(ops[^2], span ? "CreateReadOnlySpan" : "Add");
+
+            bool Check(LookupInstruction op, string name)
+            {
+                if (op.Name != "call" || MetadataTokens.EntityHandle(op.Value) is not
+                    { Kind: HandleKind.MethodSpecification } token) return false;
+                var spec = metadata.GetMethodSpecification((MethodSpecificationHandle)token);
+                if (spec.Method.Kind != HandleKind.MemberReference) return false;
+                var member = metadata.GetMemberReference((MemberReferenceHandle)spec.Method);
+                if (!metadata.StringComparer.Equals(member.Name, name) || !IsRuntimeType(member.Parent,
+                    name == "CreateReadOnlySpan" ? typeof(MemoryMarshal) : typeof(Unsafe))) return false;
+                var args = EvidenceDecoder.MethodArguments(spec);
+                var m = EvidenceDecoder.Method(member.Signature);
+                if (m.Header != 0x10 || m.Arity != args.Length || m.Parameters.IsEmpty || !RefVar(m.Parameters[0], "0"))
+                    return false;
+                inner.Add(op.Value);
+                if (name == "As") return args is [var a, var b] && MVar(a, "0") && MVar(b, "1") &&
+                    m.Parameters.Length == 1 && RefVar(m.Return, "1");
+                if (args is not [var arg]) return false;
+                if (name == "AsRef") return MVar(arg, "0") && m.Parameters.Length == 1 && RefVar(m.Return, "0");
+                return MVar(arg, "1") && m.Parameters.Length == 2 && IsInt(m.Parameters[1]) &&
+                    (name == "Add" ? RefVar(m.Return, "0") : SpanOf(m.Return, m.Parameters[0].Children[0]));
+            }
+        }
+
+        private const int MaxInlineElements = 256;
+
+        private int InlineLength(Node buffer, Node element)
+        {
+            if (buffer is not { Kind: NodeKind.Generic, Children: [var root, var value] } ||
+                !value.Same(element) || root.SignatureKind != (byte)SignatureTypeKind.ValueType)
+                return 0;
+            if (root.DefinitionHandle.IsNil) return RuntimeInlineLength(root);
+            var type = metadata.GetTypeDefinition(root.DefinitionHandle);
+            if (type.Attributes != (TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit) ||
+                !IsRuntimeType(type.BaseType, typeof(ValueType)) || !type.GetLayout().IsDefault ||
+                type.GetGenericParameters().Count != 1 || type.GetFields().Count != 1 ||
+                type.GetMethods().Count != 0 || type.GetInterfaceImplementations().Count != 0) return 0;
+            var field = metadata.GetFieldDefinition(type.GetFields().Single());
+            if (field.Attributes != FieldAttributes.Private || field.GetOffset() != -1 ||
+                !metadata.GetBlobBytes(field.Signature).AsSpan().SequenceEqual(new byte[] { 6, 0x13, 0 })) return 0;
+            int length = 0;
+            foreach (var h in type.GetCustomAttributes())
+            {
+                var a = metadata.GetCustomAttribute(h);
+                if (a.Constructor.Kind != HandleKind.MemberReference) return 0;
+                var ctor = metadata.GetMemberReference((MemberReferenceHandle)a.Constructor);
+                if (IsRuntimeType(ctor.Parent, typeof(CompilerGeneratedAttribute))) continue;
+                if (length != 0 || !IsRuntimeType(ctor.Parent, typeof(InlineArrayAttribute)) ||
+                    !metadata.StringComparer.Equals(ctor.Name, ".ctor") ||
+                    !metadata.GetBlobBytes(ctor.Signature).AsSpan().SequenceEqual(new byte[] { 0x20, 1, 1, 8 }))
+                    return 0;
+                var blob = metadata.GetBlobReader(a.Value);
+                if (blob.Length != 8 || blob.ReadUInt16() != 1) return 0;
+                length = blob.ReadInt32();
+                if (length is < 1 or > MaxInlineElements || blob.ReadUInt16() != 0) return 0;
+            }
+            return length;
+        }
+
+        // A compiler can use a runtime-provided generic buffer instead of emitting a
+        // local definition. Inspect the actual bound definition, never an author-supplied
+        // file or an inferred capacity from a type name. Do not instantiate attributes.
+        private int RuntimeInlineLength(Node root)
+        {
+            const BindingFlags declared = BindingFlags.DeclaredOnly | BindingFlags.Instance |
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            if (root.Assembly == ownIdentity || privateIdentities.Contains(root.Assembly)) return 0;
+            var type = VerifiedRuntimeType(root);
+            if (type is null || type.Assembly != typeof(InlineArrayAttribute).Assembly ||
+                !type.IsGenericTypeDefinition || type.BaseType != typeof(ValueType) || !type.IsSealed ||
+                type.IsByRefLike || type.StructLayoutAttribute is not { Value: LayoutKind.Sequential, Size: 0 } ||
+                type.GetGenericArguments() is not [var parameter] || parameter.GenericParameterAttributes != GenericParameterAttributes.None ||
+                parameter.GetGenericParameterConstraints().Length != 0 ||
+                type.GetFields(declared) is not [{ Attributes: FieldAttributes.Private } field] ||
+                field.FieldType != parameter || field.GetRequiredCustomModifiers().Length != 0 ||
+                field.GetOptionalCustomModifiers().Length != 0 || type.GetInterfaces().Length != 0 ||
+                type.GetMethods(declared).Length != 0 || type.GetConstructors(declared).Length != 0) return 0;
+
+            int length = 0;
+            foreach (var attribute in type.GetCustomAttributesData())
+            {
+                if (attribute.AttributeType != typeof(InlineArrayAttribute)) continue;
+                if (length != 0 || attribute.NamedArguments.Count != 0 ||
+                    attribute.ConstructorArguments is not [{ Value: int count }] ||
+                    count is < 1 or > MaxInlineElements) return 0;
+                length = count;
+            }
+            return length;
+        }
+
+        private static int Slot(LookupInstruction i) => i.Name switch
+        {
+            "ldloc.0" or "stloc.0" => 0,
+            "ldloc.1" or "stloc.1" => 1,
+            "ldloc.2" or "stloc.2" => 2,
+            "ldloc.3" or "stloc.3" => 3,
+            "ldloc.s" or "ldloc" or "ldloca.s" or "ldloca" or "stloc" or "stloc.s" => i.Value,
+            _ => -1
+        };
+
+        private bool CheckInlineCaller(MethodBodyBlock body, List<LookupInstruction> ops,
+            Dictionary<int, bool> helpers, Dictionary<int, int> specs, HashSet<int> used)
+        {
+            if (!body.LocalVariablesInitialized || body.LocalSignature.IsNil || !body.ExceptionRegions.IsEmpty) return false;
+            var signature = metadata.GetStandaloneSignature(body.LocalSignature);
+            BoundedSignature.Check(metadata, signature.Signature, SignatureKind.LocalVariables);
+            var locals = signature.DecodeLocalSignature(EvidenceDecoder, null);
+            var targets = new HashSet<int>();
+            var data = body.GetILBytes()!;
+            foreach (var op in ops)
+            {
+                if (op.Operand is OperandType.InlineBrTarget or OperandType.ShortInlineBrTarget)
+                    targets.Add(op.End + op.Value);
+                if (op.Operand == OperandType.InlineSwitch)
+                    for (int j = op.Offset + 5; j < op.End; j += 4)
+                        targets.Add(op.End + BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(j)));
+            }
+
+            var buffers = new HashSet<int>();
+            var spans = new Dictionary<int, Node>();
+            var consumed = new HashSet<int>();
+            for (var pos = 0; pos < ops.Count; pos++)
+            {
+                var op = ops[pos];
+                if (!InlineToken(op) || !helpers.TryGetValue(specs.GetValueOrDefault(op.Value, op.Value), out var span))
+                    continue;
+                if (op.Name != "call" || !specs.ContainsKey(op.Value) || pos < 4 || span) return false;
+                var start = pos - 4;
+                var slot = Slot(ops[start]);
+                if ((uint)slot >= locals.Length || !buffers.Add(slot) ||
+                    !Address(ops[start], slot) || ops[start + 1].Name != "initobj") return false;
+                var buffer = locals[slot];
+                if (buffer is not { Kind: NodeKind.Generic, Children: [_, var element] } ||
+                    !SameBuffer(EvidenceDecoder.Type(MetadataTokens.EntityHandle(ops[start + 1].Value)), buffer) ||
+                    !IsInlineElement(element)) return false;
+                var length = InlineLength(buffer, element);
+                if (length == 0) return false;
+                int i = start + 2;
+                for (int index = 0; index <= length; index++)
+                {
+                    if (i + 3 >= ops.Count || !Address(ops[i], slot) || !TryGetInteger(ops[i + 1], out var n) || n != index)
+                        return false;
+                    var call = ops[i + 2];
+                    if (call.Name != "call" || !specs.TryGetValue(call.Value, out var method) ||
+                        !helpers.TryGetValue(method, out var final) || final != (index == length)) return false;
+                    var spec = metadata.GetMethodSpecification((MethodSpecificationHandle)MetadataTokens.EntityHandle(call.Value));
+                    if (EvidenceDecoder.MethodArguments(spec) is not [var b, var e] ||
+                        !SameBuffer(b, buffer) || !e.Same(element)) return false;
+                    used.Add(call.Value);
+                    i += 3;
+                    if (!final && !ConsumeInlineStore(ops, ref i, element)) return false;
+                }
+                // The resulting span must immediately initialize a distinct local.
+                var result = Slot(ops[i]);
+                if ((uint)result >= locals.Length || !ops[i].Name.StartsWith("stloc", StringComparison.Ordinal) ||
+                    !SpanOf(locals[result], element) || !spans.TryAdd(result, element) || !Protect(start, i)) return false;
+                pos = i;
+            }
+
+            // No copy, capture, alternate address use or writable reference can leave a
+            // recognized expression. The only reads are length or a bounds-checked index
+            // followed immediately by a by-value read of the exact element or a scalar.
+            for (int i = 0; i < ops.Count; i++)
+            {
+                if (consumed.Contains(i)) continue;
+                var slot = Slot(ops[i]);
+                if (buffers.Contains(slot)) return false;
+                if (!spans.TryGetValue(slot, out var element)) continue;
+                if (!Address(ops[i], slot) || i + 1 >= ops.Count) return false;
+                int j = i + 1;
+                if (ops[j].Name != "call")
+                {
+                    var index = Slot(ops[j]);
+                    if (!TryGetInteger(ops[j], out _) && !(ops[j].Name.StartsWith("ldloc", StringComparison.Ordinal) &&
+                        !Address(ops[j], index) && (uint)index < locals.Length && IsInt(locals[index]))) return false;
+                    j++;
+                }
+                if (j >= ops.Count || ops[j].Name != "call" ||
+                    MetadataTokens.EntityHandle(ops[j].Value) is not { Kind: HandleKind.MemberReference } h) return false;
+                var member = metadata.GetMemberReference((MemberReferenceHandle)h);
+                if (!SpanOf(EvidenceDecoder.Type(member.Parent), element)) return false;
+                var m = EvidenceDecoder.Method(member.Signature);
+                if (m.Header != 0x20 || m.Arity != 0) return false;
+                if (j == i + 1)
+                {
+                    if (!metadata.StringComparer.Equals(member.Name, "get_Length") || !m.Parameters.IsEmpty || !IsInt(m.Return))
+                        return false;
+                }
+                else
+                {
+                    if (!metadata.StringComparer.Equals(member.Name, "get_Item") || m.Parameters is not [var arg] || !IsInt(arg)
+                        || m.Return is not { Kind: NodeKind.Modified, Children: [var modifier,
+                            { Kind: NodeKind.ByRef, Children: [{ Kind: NodeKind.TypeParameter, Name: "0" }] }] }
+                        || !ResolvesRuntimeType(modifier.Assembly, typeof(InAttribute)) ||
+                        ++j >= ops.Count || !ConsumeInlineRead(ops[j], element)) return false;
+                }
+                if (!Protect(i, j)) return false;
+                i = j;
+            }
+            return buffers.Count > 0;
+
+            bool Protect(int first, int last)
+            {
+                for (int i = first; i <= last; i++)
+                    if (!consumed.Add(i) || i != first && targets.Contains(ops[i].Offset)) return false;
+                return true;
+            }
+            static bool Address(LookupInstruction op, int index) => op.Name is "ldloca" or "ldloca.s" && op.Value == index;
+            static bool SameBuffer(Node b, Node local) => b.Same(local) &&
+                b.Children[0].DefinitionHandle == local.Children[0].DefinitionHandle;
+        }
+
+        private bool IsInlineElement(Node element) => IsInt(element) ||
+            element.SignatureKind == (byte)SignatureTypeKind.ValueType &&
+            element.DefinitionHandle.IsNil && VerifiedRuntimeType(element) is
+                { IsValueType: true, IsByRefLike: false, IsGenericType: false, IsPrimitive: false, IsEnum: false };
+
+        private bool SameElement(EntityHandle handle, Node element)
+        {
+            if (handle.Kind != HandleKind.TypeReference) return false;
+            var type = EvidenceDecoder.Type(handle);
+            return type.Name == element.Name && type.Assembly == element.Assembly;
+        }
+
+        // Keep the destination under a fully accounted straight-line value expression.
+        // No stack duplication, aliasing, indirect call, arbitrary stack pop or branch.
+        private bool ConsumeInlineStore(List<LookupInstruction> ops, ref int i, Node element)
+        {
+            var start = i;
+            while (i < ops.Count && TryGetInteger(ops[i], out _)) i++;
+            if (i >= ops.Count) return false;
+            if (ops[i].Name == "call")
+            {
+                var h = MetadataTokens.EntityHandle(ops[i++].Value);
+                var sig = h.Kind switch
+                {
+                    HandleKind.MethodDefinition => metadata.GetMethodDefinition((MethodDefinitionHandle)h).Signature,
+                    HandleKind.MemberReference => metadata.GetMemberReference((MemberReferenceHandle)h).Signature,
+                    _ => default
+                };
+                if (sig.IsNil) return false;
+                var factory = EvidenceDecoder.Method(sig);
+                if (factory.Header != 0 || !factory.Return.Same(element) || factory.Parameters.Length != i - start - 1 ||
+                    !factory.Parameters.All(IsInt)) return false;
+            }
+            else if (!IsInt(element) || i != start + 1) return false;
+            if (i >= ops.Count) return false;
+            var store = ops[i++];
+            return IsInt(element) ? store.Name == "stind.i4" :
+                store.Name == "stobj" && SameElement(MetadataTokens.EntityHandle(store.Value), element);
+        }
+
+        private bool ConsumeInlineRead(LookupInstruction op, Node element)
+        {
+            if (IsInt(element)) return op.Name == "ldind.i4";
+            if (op.Name == "ldobj") return SameElement(MetadataTokens.EntityHandle(op.Value), element);
+            if (op.Name is not ("call" or "ldfld") || MetadataTokens.EntityHandle(op.Value) is not
+                { Kind: HandleKind.MemberReference } h) return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)h);
+            if (!SameElement(member.Parent, element)) return false;
+            if (op.Name == "ldfld") return Scalar(EvidenceDecoder.Field(member));
+            var getter = EvidenceDecoder.Method(member.Signature);
+            return getter.Header == 0x20 && getter.Parameters.IsEmpty && Scalar(getter.Return) &&
+                metadata.GetString(member.Name).StartsWith("get_", StringComparison.Ordinal);
+
+            static bool Scalar(Node n) => n.Kind == NodeKind.Primitive && n.Name is
+                "System.Boolean" or "System.Byte" or "System.SByte" or "System.Char" or "System.Int16" or "System.UInt16"
+                or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Single" or "System.Double";
+        }
+    }
+}
