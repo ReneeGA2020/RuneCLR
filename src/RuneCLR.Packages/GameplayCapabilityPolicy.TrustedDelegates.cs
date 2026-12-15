@@ -401,8 +401,23 @@ public static partial class GameplayCapabilityPolicy
         private bool SameRuntimeType(Node left, Node right)
         {
             if (resolveVerifiedRuntime is null || left.Kind != NodeKind.Named || right.Kind != NodeKind.Named ||
-                !IsBcl(left.Assembly) || !IsBcl(right.Assembly) || left.Name.IndexOfAny(['[', ']', ',', '&', '*', '\\']) >= 0)
-                return false;
+                left.Name != right.Name || left.SignatureKind != right.SignatureKind ||
+                left.Name.IndexOfAny(['[', ']', ',', '&', '*', '\\']) >= 0) return false;
+            if (!IsBcl(left.Assembly) || !IsBcl(right.Assembly))
+            {
+                // Invoke may use the runtime version while the handler references an earlier contract.
+                // Require the same signed identity apart from version and verify both bindings independently.
+                var a = new AssemblyName(left.Assembly);
+                var b = new AssemblyName(right.Assembly);
+                if (a.Name != b.Name || a.Version == b.Version || a.CultureName != b.CultureName ||
+                    a.ContentType != AssemblyContentType.Default || b.ContentType != AssemblyContentType.Default ||
+                    ((a.Flags | b.Flags) & AssemblyNameFlags.Retargetable) != 0 ||
+                    a.GetPublicKeyToken() is not { Length: 8 } token || !token.AsSpan().SequenceEqual(b.GetPublicKeyToken()))
+                    return false;
+                return VerifiedRuntimeType(left) is { } actual && actual.Assembly.GetName().Name == a.Name &&
+                    actual.IsValueType == (left.SignatureKind == (byte)SignatureTypeKind.ValueType) &&
+                    ReferenceEquals(actual, VerifiedRuntimeType(right));
+            }
             var core = typeof(object).Assembly;
             var definition = core.GetType(left.Name, throwOnError: false);
             return definition is { IsVisible: true } && definition.FullName == left.Name && definition.Assembly == core &&

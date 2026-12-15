@@ -23,6 +23,7 @@ internal static class ManagedDelegateCompatibilityCases
         yield return ("Delegate signature compatibility rejects unrelated references and byref substitution", InvalidSignatures);
         yield return ("Ordinary closure, event, generic and multicast lowering remains supported", CompilerLowering);
         yield return ("Verified framework nested generic delegates support actual weak-table callback creation", FrameworkNestedDelegates);
+        yield return ("Runtime delegate signatures require one verified type across framework versions", RuntimeDelegateVersions);
         yield return ("A host-authorized callback factory remains an explicit capability with checked API access", AuthorizedFactory);
     }
 
@@ -262,6 +263,58 @@ internal static class ManagedDelegateCompatibilityCases
             """, Assembly.Load("System.Threading").Location);
         Validate(image);
         Execute(image);
+    }
+
+    private static void RuntimeDelegateVersions()
+    {
+        var library = typeof(System.Timers.ElapsedEventHandler).Assembly;
+        var identity = library.GetName();
+        var image = Compile("TimerCallback", """
+            using System.Timers;
+            public static class Entry
+            {
+                static int calls;
+                static void Tick(object sender, ElapsedEventArgs args) => calls++;
+                public static int Run()
+                {
+                    ElapsedEventHandler callback = Tick;
+                    callback(null, null);
+                    return calls == 1 ? 11 : 0;
+                }
+            }
+            """, library.Location, Assembly.Load("System.Runtime").Location);
+        using var pe = new PEReader(new MemoryStream(image));
+        var reader = pe.GetMetadataReader();
+        var reference = reader.AssemblyReferences.Single(h =>
+            reader.GetString(reader.GetAssemblyReference(h).Name) == identity.Name);
+        var offset = pe.PEHeaders.MetadataStartOffset + reader.GetTableMetadataOffset(TableIndex.AssemblyRef)
+            + (MetadataTokens.GetRowNumber(reference) - 1) * reader.GetTableRowSize(TableIndex.AssemblyRef);
+        byte[] WithMajor(int major)
+        {
+            var copy = image.ToArray();
+            BinaryPrimitives.WriteUInt16LittleEndian(copy.AsSpan(offset), checked((ushort)major));
+            return copy;
+        }
+        var prior = WithMajor(identity.Version!.Major - 1);
+        Assembly? Resolve(AssemblyName name) => name.Name == identity.Name ? library : null;
+        void ValidateWith(byte[] bytes, Func<AssemblyName, Assembly?> resolver) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(bytes, [], typeof(RuneCLR.IMapScript).Assembly.FullName!,
+                Allow, [], true, true, resolver);
+        ValidateWith(prior, Resolve);
+        Execute(prior);
+        var earlier = WithMajor(identity.Version.Major - 2);
+        ValidateWith(earlier, Resolve);
+        Execute(earlier);
+        Reject(() => ValidateWith(WithMajor(identity.Version.Major + 1), Resolve), "signature");
+        Reject(() => ValidateWith(prior, _ => typeof(object).Assembly), "signature");
+        Reject(() => ValidateWith(prior, n => n.Version == identity.Version ? null : Resolve(n)), "signature");
+        var other = new AssemblyLoadContext("other-runtime", true);
+        try
+        {
+            var duplicate = other.LoadFromAssemblyPath(library.Location);
+            Reject(() => ValidateWith(prior, n => n.Version == identity.Version ? duplicate : Resolve(n)), "signature");
+        }
+        finally { other.Unload(); }
     }
 
     private static void FrameworkNestedDelegates()
