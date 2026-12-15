@@ -24,6 +24,7 @@ internal static class ManagedDelegateCompatibilityCases
         yield return ("Ordinary closure, event, generic and multicast lowering remains supported", CompilerLowering);
         yield return ("Verified framework nested generic delegates support actual weak-table callback creation", FrameworkNestedDelegates);
         yield return ("Runtime delegate signatures require one verified type across framework versions", RuntimeDelegateVersions);
+        yield return ("Reference-only providers prove interface conversions without selecting delegates", ReferenceOnlyProviders);
         yield return ("A host-authorized callback factory remains an explicit capability with checked API access", AuthorizedFactory);
     }
 
@@ -263,6 +264,51 @@ internal static class ManagedDelegateCompatibilityCases
             """, Assembly.Load("System.Threading").Location);
         Validate(image);
         Execute(image);
+    }
+
+    private static void ReferenceOnlyProviders()
+    {
+        using var directory = new TempDirectory();
+        const string contract = "public interface IItem {} public delegate int Callback();";
+        var api = Compile("Items", contract);
+        var apiPath = Path.Combine(directory.Path, "Items.dll");
+        File.WriteAllBytes(apiPath, api);
+        var implementation = Compile("Implementations", """
+            public sealed class Item : IItem {}
+            public struct Value : IItem {}
+            public sealed class Unrelated {}
+            """, apiPath);
+        var implPath = Path.Combine(directory.Path, "Implementations.dll");
+        File.WriteAllBytes(implPath, implementation);
+        var author = Compile("Consumer", """
+            public static class Entry
+            {
+                static Item Read() => new Item();
+                static IItem General() => Read();
+                static Value Box() => default;
+                static Unrelated Other() => new Unrelated();
+                public static System.Func<IItem> Make() => Read;
+                public static System.Func<Item> Exact() => Read;
+            }
+            """, apiPath, implPath);
+        var source = TrustedDelegateProvider.CreateReferenceOnly(implementation);
+        var target = TrustedDelegateProvider.CreateReferenceOnly(api);
+        Check.Assert(target.DelegateTypeNames.IsEmpty, "Type relationships must not select any delegate.");
+        void Inspect(byte[] image, params TrustedDelegateProvider[] providers) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(image, [], typeof(RuneCLR.IMapScript).Assembly.FullName!,
+                Allow, providers, true, true);
+        Inspect(author, source, target);
+        Reject(() => Inspect(author, source), "handler signature");
+        Reject(() => Inspect(author, target), "handler signature");
+        var impostor = TrustedDelegateProvider.CreateReferenceOnly(Compile("OtherItems", contract));
+        Reject(() => Inspect(author, source, impostor), "handler signature");
+        Reject(() => Inspect(Retarget(author, "Make", "Other"), source, target), "handler signature");
+        Reject(() => Inspect(Retarget(author, "Make", "Box"), source, target), "handler signature");
+        Reject(() => Inspect(Retarget(author, "Exact", "General"), source, target), "handler signature");
+        var callback = Compile("CallbackConsumer",
+            "public static class Entry { public static Callback Make() => () => 11; }", apiPath);
+        Reject(() => Inspect(callback, target), "IntPtr");
+        Inspect(callback, TrustedDelegateProvider.Create(api, "Callback"));
     }
 
     private static void RuntimeDelegateVersions()

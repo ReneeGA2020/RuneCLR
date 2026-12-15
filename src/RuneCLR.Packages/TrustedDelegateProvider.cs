@@ -34,10 +34,21 @@ public sealed class TrustedDelegateProvider
     public static TrustedDelegateProvider Create(ReadOnlyMemory<byte> providerImage, params string[] delegateTypeNames)
     {
         ArgumentNullException.ThrowIfNull(delegateTypeNames);
-        if (providerImage.IsEmpty || providerImage.Length > ManagedAssemblyInspector.MaximumImageBytes)
-            throw new InvalidDataException("A trusted delegate provider must be a bounded managed image.");
         if (delegateTypeNames.Length is < 1 or > 256)
             throw new ArgumentException("Select between 1 and 256 delegate definitions.", nameof(delegateTypeNames));
+        return ReadProvider(providerImage, delegateTypeNames);
+    }
+
+    /// <summary>Supplies type relationships for delegate conversions from a host-verified image.
+    /// No delegate constructors or methods are selected, even if the image defines delegates.
+    /// The host must verify and bind the image just as it does for Create.</summary>
+    public static TrustedDelegateProvider CreateReferenceOnly(ReadOnlyMemory<byte> providerImage)
+        => ReadProvider(providerImage, []);
+
+    private static TrustedDelegateProvider ReadProvider(ReadOnlyMemory<byte> providerImage, string[] delegateTypeNames)
+    {
+        if (providerImage.IsEmpty || providerImage.Length > ManagedAssemblyInspector.MaximumImageBytes)
+            throw new InvalidDataException("A trusted delegate provider must be a bounded managed image.");
         var names = delegateTypeNames.ToArray();
         if (names.Any(n => string.IsNullOrWhiteSpace(n) || n.Length > 1024) ||
             names.Distinct(StringComparer.Ordinal).Count() != names.Length)
