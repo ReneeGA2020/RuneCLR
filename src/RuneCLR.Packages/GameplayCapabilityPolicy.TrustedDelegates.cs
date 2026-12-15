@@ -301,6 +301,8 @@ public static partial class GameplayCapabilityPolicy
         {
             if (expected.Header != actual.Header || expected.Arity != actual.Arity)
                 return "different calling convention or generic arity";
+            if (actual.Return.Kind == NodeKind.Modified && expected.Return.Kind != NodeKind.Modified)
+                return "a readonly managed-reference return cannot supply a writable delegate return";
             if (!Convertible(actual.Return, expected.Return))
                 return "return type " + TypeDifference(expected.Return, actual.Return);
             if (expected.Parameters.Length != actual.Parameters.Length)

@@ -211,6 +211,18 @@ internal static class ManagedDelegateCompatibilityCases
             """);
         Validate(image);
         Reject(() => Validate(Retarget(image, "Make", "Wrong")), "handler signature");
+        var readonlyReturn = Compile("ReadonlyReturnDirection", """
+            public delegate ref int Callback();
+            public static class Entry
+            {
+                static int value;
+                static ref int Good()=>ref value;
+                static ref readonly int Wrong()=>ref value;
+                public static Callback Make()=>Good;
+            }
+            """);
+        Validate(readonlyReturn);
+        Reject(() => Validate(Retarget(readonlyReturn, "Make", "Wrong")), "handler signature");
     }
 
     private static byte[] Retarget(byte[] image, string caller, string target)
