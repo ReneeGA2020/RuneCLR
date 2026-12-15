@@ -79,7 +79,7 @@ public static partial class GameplayCapabilityPolicy
                 var body = pe.GetMethodBody(method.RelativeVirtualAddress);
                 var ops = DecodeLookupInstructions(body.GetILBytes()!);
                 if (!ops.Any(i => InlineToken(i) && helpers.ContainsKey(specs.GetValueOrDefault(i.Value, i.Value)))) continue;
-                if (!CheckInlineCaller(body, ops, helpers, specs, outer)) return;
+                if (!CheckInlineCaller(method, body, ops, helpers, specs, outer)) return;
             }
             foreach (var (token, method) in specs)
                 if (sensitive.Contains(method) && !inner.Contains(token) || helpers.ContainsKey(method) && !outer.Contains(token))
@@ -227,17 +227,22 @@ public static partial class GameplayCapabilityPolicy
             _ => -1
         };
 
-        private bool CheckInlineCaller(MethodBodyBlock body, List<LookupInstruction> ops,
+        private bool CheckInlineCaller(MethodDefinition caller, MethodBodyBlock body, List<LookupInstruction> ops,
             Dictionary<int, bool> helpers, Dictionary<int, int> specs, HashSet<int> used)
         {
             if (!body.LocalVariablesInitialized || body.LocalSignature.IsNil || !body.ExceptionRegions.IsEmpty) return false;
             var signature = metadata.GetStandaloneSignature(body.LocalSignature);
             BoundedSignature.Check(metadata, signature.Signature, SignatureKind.LocalVariables);
             var locals = signature.DecodeLocalSignature(EvidenceDecoder, null);
+            var arguments = EvidenceDecoder.Method(caller.Signature).Parameters;
+            if ((caller.Attributes & MethodAttributes.Static) == 0)
+                arguments = arguments.Insert(0, EvidenceDecoder.Type(caller.GetDeclaringType()));
             var targets = new HashSet<int>();
+            var firstUse = new Dictionary<int, int>();
             var data = body.GetILBytes()!;
             foreach (var op in ops)
             {
+                if (Slot(op) is var local && local >= 0) firstUse.TryAdd(local, op.Offset);
                 if (op.Operand is OperandType.InlineBrTarget or OperandType.ShortInlineBrTarget)
                     targets.Add(op.End + op.Value);
                 if (op.Operand == OperandType.InlineSwitch)
@@ -277,27 +282,46 @@ public static partial class GameplayCapabilityPolicy
                         !SameBuffer(b, buffer) || !e.Same(element)) return false;
                     used.Add(call.Value);
                     i += 3;
-                    if (!final && !ConsumeInlineStore(ops, ref i, element)) return false;
+                    if (!final && !ConsumeInlineStore(ops, ref i, element, locals, arguments)) return false;
                 }
-                // The resulting span must immediately initialize a distinct local.
-                var result = Slot(ops[i]);
-                if ((uint)result >= locals.Length || !ops[i].Name.StartsWith("stloc", StringComparison.Ordinal) ||
-                    !SpanOf(locals[result], element) || !spans.TryAdd(result, element) || !Protect(start, i)) return false;
+                // Allow a direct by-value consumer or a distinct local whose every use is checked below.
+                if (IsInlineStringConsumer(ops[i], element, out var separator))
+                {
+                    if (!ProtectConsumer(start, i, separator)) return false;
+                    pos = i;
+                    continue;
+                }
+                // The optimizer can initialize a scalar accumulator above the span
+                // before spilling the span itself for iteration.
+                if (i + 2 < ops.Count && TryGetInteger(ops[i], out _) &&
+                    ops[i + 1].Name.StartsWith("stloc", StringComparison.Ordinal) &&
+                    (uint)Slot(ops[i + 1]) < locals.Length && IsInt(locals[Slot(ops[i + 1])])) i += 2;
+                if (!StoreSpan(i, element) || !Protect(start, i)) return false;
                 pos = i;
             }
 
-            // No copy, capture, alternate address use or writable reference can leave a
-            // recognized expression. The only reads are length or a bounds-checked index
-            // followed immediately by a by-value read of the exact element or a scalar.
+            // No untracked copy, capture or writable reference may leave a recognized expression.
             for (int i = 0; i < ops.Count; i++)
             {
                 if (consumed.Contains(i)) continue;
                 var slot = Slot(ops[i]);
                 if (buffers.Contains(slot)) return false;
                 if (!spans.TryGetValue(slot, out var element)) continue;
-                if (!Address(ops[i], slot) || i + 1 >= ops.Count) return false;
+                if (i + 1 >= ops.Count) return false;
+                if (ops[i].Name.StartsWith("ldloc", StringComparison.Ordinal) && !Address(ops[i], slot))
+                {
+                    if (StoreSpan(i + 1, element))
+                    {
+                        if (!Protect(i, i + 1)) return false;
+                    }
+                    else if (!IsInlineStringConsumer(ops[i + 1], element, out var separator) ||
+                        !ProtectConsumer(i, i + 1, separator)) return false;
+                    i++;
+                    continue;
+                }
+                if (!Address(ops[i], slot)) return false;
                 int j = i + 1;
-                if (ops[j].Name != "call")
+                while (j < ops.Count && j <= i + 2 && ops[j].Name != "call")
                 {
                     var index = Slot(ops[j]);
                     if (!TryGetInteger(ops[j], out _) && !(ops[j].Name.StartsWith("ldloc", StringComparison.Ordinal) &&
@@ -312,12 +336,23 @@ public static partial class GameplayCapabilityPolicy
                 if (m.Header != 0x20 || m.Arity != 0) return false;
                 if (j == i + 1)
                 {
-                    if (!metadata.StringComparer.Equals(member.Name, "get_Length") || !m.Parameters.IsEmpty || !IsInt(m.Return))
+                    if (!m.Parameters.IsEmpty || !(metadata.StringComparer.Equals(member.Name, "get_Length") && IsInt(m.Return)
+                        || metadata.StringComparer.Equals(member.Name, "get_IsEmpty") &&
+                            m.Return is { Kind: NodeKind.Primitive, Name: "System.Boolean" }
+                        || metadata.StringComparer.Equals(member.Name, "ToArray") &&
+                            m.Return is { Kind: NodeKind.SzArray, Children: [{ Kind: NodeKind.TypeParameter, Name: "0" }] }))
                         return false;
+                }
+                else if (metadata.StringComparer.Equals(member.Name, "Slice"))
+                {
+                    if (m.Parameters.Length != j - i - 1 || !m.Parameters.All(IsInt) ||
+                        m.Return is not { Kind: NodeKind.Generic, Children: [var spanType,
+                            { Kind: NodeKind.TypeParameter, Name: "0" }] } ||
+                        !IsRuntimeType(spanType, typeof(ReadOnlySpan<>)) || !StoreSpan(++j, element)) return false;
                 }
                 else
                 {
-                    if (!metadata.StringComparer.Equals(member.Name, "get_Item") || m.Parameters is not [var arg] || !IsInt(arg)
+                    if (j != i + 2 || !metadata.StringComparer.Equals(member.Name, "get_Item") || m.Parameters is not [var arg] || !IsInt(arg)
                         || m.Return is not { Kind: NodeKind.Modified, Children: [var modifier,
                             { Kind: NodeKind.ByRef, Children: [{ Kind: NodeKind.TypeParameter, Name: "0" }] }] }
                         || !ResolvesRuntimeType(modifier.Assembly, typeof(InAttribute)) ||
@@ -327,6 +362,26 @@ public static partial class GameplayCapabilityPolicy
                 i = j;
             }
             return buffers.Count > 0;
+
+            // An alias must start at a fresh, exactly typed local. No prior use can
+            // have escaped checking when we add the alias during the second pass.
+            bool StoreSpan(int index, Node element)
+            {
+                if (index >= ops.Count || !ops[index].Name.StartsWith("stloc", StringComparison.Ordinal)) return false;
+                int slot = Slot(ops[index]);
+                return (uint)slot < locals.Length && firstUse[slot] == ops[index].Offset &&
+                    SpanOf(locals[slot], element) && spans.TryAdd(slot, element);
+            }
+
+            bool ProtectConsumer(int first, int last, Node? separator)
+            {
+                if (separator is not null)
+                {
+                    if (first == 0 || InlineLoad(ops[--first], locals, arguments) is not { } value ||
+                        !InlineAssignable(value, separator)) return false;
+                }
+                return Protect(first, last);
+            }
 
             bool Protect(int first, int last)
             {
@@ -339,7 +394,7 @@ public static partial class GameplayCapabilityPolicy
                 b.Children[0].DefinitionHandle == local.Children[0].DefinitionHandle;
         }
 
-        private bool IsInlineElement(Node element) => IsInt(element) ||
+        private bool IsInlineElement(Node element) => InlineAccess(element) is not null ||
             element.SignatureKind == (byte)SignatureTypeKind.ValueType &&
             element.DefinitionHandle.IsNil && VerifiedRuntimeType(element) is
                 { IsValueType: true, IsByRefLike: false, IsGenericType: false, IsPrimitive: false, IsEnum: false };
@@ -351,37 +406,9 @@ public static partial class GameplayCapabilityPolicy
             return type.Name == element.Name && type.Assembly == element.Assembly;
         }
 
-        // Keep the destination under a fully accounted straight-line value expression.
-        // No stack duplication, aliasing, indirect call, arbitrary stack pop or branch.
-        private bool ConsumeInlineStore(List<LookupInstruction> ops, ref int i, Node element)
-        {
-            var start = i;
-            while (i < ops.Count && TryGetInteger(ops[i], out _)) i++;
-            if (i >= ops.Count) return false;
-            if (ops[i].Name == "call")
-            {
-                var h = MetadataTokens.EntityHandle(ops[i++].Value);
-                var sig = h.Kind switch
-                {
-                    HandleKind.MethodDefinition => metadata.GetMethodDefinition((MethodDefinitionHandle)h).Signature,
-                    HandleKind.MemberReference => metadata.GetMemberReference((MemberReferenceHandle)h).Signature,
-                    _ => default
-                };
-                if (sig.IsNil) return false;
-                var factory = EvidenceDecoder.Method(sig);
-                if (factory.Header != 0 || !factory.Return.Same(element) || factory.Parameters.Length != i - start - 1 ||
-                    !factory.Parameters.All(IsInt)) return false;
-            }
-            else if (!IsInt(element) || i != start + 1) return false;
-            if (i >= ops.Count) return false;
-            var store = ops[i++];
-            return IsInt(element) ? store.Name == "stind.i4" :
-                store.Name == "stobj" && SameElement(MetadataTokens.EntityHandle(store.Value), element);
-        }
-
         private bool ConsumeInlineRead(LookupInstruction op, Node element)
         {
-            if (IsInt(element)) return op.Name == "ldind.i4";
+            if (InlineAccess(element) is { } access) return op.Name == access.Load;
             if (op.Name == "ldobj") return SameElement(MetadataTokens.EntityHandle(op.Value), element);
             if (op.Name is not ("call" or "ldfld") || MetadataTokens.EntityHandle(op.Value) is not
                 { Kind: HandleKind.MemberReference } h) return false;

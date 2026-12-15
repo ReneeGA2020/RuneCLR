@@ -48,6 +48,77 @@ internal static class InlineArrayCases
 
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Inline initializers track local values, arithmetic and by-value calls", () =>
+        {
+            var image = Compile("""
+                public static class Values
+                {
+                    static int Add(int a, int b) => a + b;
+                    public static int Sum(int n, int k)
+                    {
+                        int offset = Add(n, k);
+                        ReadOnlySpan<int> numbers = [offset, 7, n + 1, Add(n, k)];
+                        int sum = 0;
+                        foreach (var x in numbers) sum += x;
+                        return sum;
+                    }
+                    public static long Select(long n)
+                    {
+                        ReadOnlySpan<long> values = [n, 9L, n + 2];
+                        return values.Slice(1, 2)[0];
+                    }
+                    public static byte[] Copy(byte n)
+                    {
+                        ReadOnlySpan<byte> values = [n, 4];
+                        return values.ToArray();
+                    }
+                }
+                """);
+            Inspect(image, new Policy());
+        });
+        yield return ("Inline strings support literal, getter, scalar formatting and verified consumers", () =>
+        {
+            var image = Compile("""
+                public sealed class Labels
+                {
+                    public string Text => "word";
+                    public int Size => 4;
+                    public static string JoinValues(Labels item) =>
+                        string.Join("-", "first", item.Text, item.Size.ToString(), item.Text, "last");
+                    public static string Merge(string a, string b)
+                    {
+                        ReadOnlySpan<string> words = [a, b, "end"];
+                        return string.Concat(words);
+                    }
+                    public static string Make(char value)
+                    {
+                        ReadOnlySpan<char> chars = [value, '!'];
+                        return new string(chars);
+                    }
+                }
+                """);
+            var policy = new Policy();
+            Inspect(image, policy);
+            Check.Assert(policy.Proven > 0, "Expected verified string storage.");
+            Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(true)));
+        });
+        yield return ("An unrelated consumer or a returned element reference cannot inherit inline proof", () =>
+        {
+            foreach (var code in new[]
+            {
+                "static string Join(string s, ReadOnlySpan<string> v) => s; " +
+                "public static string Run(string s) => Join(s, [s, s, s]);",
+                "static ref readonly int Other(ReadOnlySpan<int> s) => ref s[0]; " +
+                "public static int Run(int n) => Other([n, 2, n + 3]);",
+                "public static int Run(int n) { ReadOnlySpan<int> s = [n, 3]; " +
+                "var copy = s; return Read(copy); } static int Read(ReadOnlySpan<int> s) => s[0];"
+            })
+            {
+                var image = Compile("public class Receiver { " + code + " }");
+                var error = Check.Throws<InvalidDataException>(() => Inspect(image, new Policy()));
+                Check.Assert(error.Message.Contains("restricted intrinsic"), error.Message);
+            }
+        });
         yield return ("Checked inline storage requires a verified runtime and policy consent", () =>
         {
             var bytes = Compile();
