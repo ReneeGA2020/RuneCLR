@@ -2,6 +2,7 @@ var cases = BoundedSignatureCases.Cases().Concat(CompilerCases.Cases()).Concat(I
     .Concat(PipelineCases.Cases()).Concat(CapabilityCases.Cases()).Concat(HostContractCapabilityCases.Cases())
     .Concat(ApiAccessCases.Cases()).Concat(ApiRuleCases.Cases()).Concat(OpcodeCatalogCases.Cases())
     .Concat(GroupedDelegateCapabilityCases.Cases()).Concat(ExternalHostAdmissionCases.Cases()).Concat(TrustedDelegateCases.Cases())
+    .Concat(ManagedDelegateCompatibilityCases.Cases())
     .Concat(FinalizerCapabilityCases.Cases()).Concat(AssemblyIdentityContractCases.Cases())
     .Concat(IteratorThreadAffinityCases.Cases()).ToArray();
 var failed = 0;

@@ -22,15 +22,29 @@ public static partial class GameplayCapabilityPolicy
             allowReflectionTypeTokens, allowSessionAssemblyNames, resolveVerifiedRuntime: null);
 
     /// <summary>The resolver must follow the host's verified runtime binding and may return no evidence.
-    /// It is consulted only for strongly identified BCL references whose signature identities differ.</summary>
+    /// It supplies actual Default bindings for runtime delegate definitions, reference conversions and
+    /// signature type forwards. Each result, including a forwarded definition, must be verified by the host.</summary>
     public static void ValidateWithTrustedManagedDelegates(ReadOnlyMemory<byte> image,
         IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
         IReadOnlyCollection<TrustedDelegateProvider> trustedProviders,
         bool allowReflectionTypeTokens, bool allowSessionAssemblyNames, Func<AssemblyName, Assembly?>? resolveVerifiedRuntime)
+        => ValidateWithTrustedManagedDelegates(image, privateAssemblyIdentities, contractAssemblyIdentity, apiPolicy,
+            trustedProviders, allowReflectionTypeTokens, allowSessionAssemblyNames, resolveVerifiedRuntime, []);
+
+    /// <summary>Uses host-owned private image snapshots for delegate definitions and reference conversions.
+    /// Every private image must also pass the host's ordinary author admission before any image is loaded.
+    /// Definition evidence does not grant provider trust, API permission or execution mode.</summary>
+    public static void ValidateWithTrustedManagedDelegates(ReadOnlyMemory<byte> image,
+        IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
+        IReadOnlyCollection<TrustedDelegateProvider> trustedProviders,
+        bool allowReflectionTypeTokens, bool allowSessionAssemblyNames, Func<AssemblyName, Assembly?>? resolveVerifiedRuntime,
+        IReadOnlyCollection<ReadOnlyMemory<byte>> privateAssemblyImages)
     {
         ArgumentNullException.ThrowIfNull(privateAssemblyIdentities);
         ArgumentNullException.ThrowIfNull(apiPolicy);
         ArgumentNullException.ThrowIfNull(trustedProviders);
+        ArgumentNullException.ThrowIfNull(privateAssemblyImages);
+        if (privateAssemblyImages.Count > 256) throw new ArgumentException("At most 256 private images are supported.", nameof(privateAssemblyImages));
         if (trustedProviders.Count > 64) throw new ArgumentException("At most 64 trusted delegate providers are supported.", nameof(trustedProviders));
         var providers = ImmutableDictionary.CreateBuilder<string, TrustedDelegateProvider>(StringComparer.OrdinalIgnoreCase);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -44,24 +58,38 @@ public static partial class GameplayCapabilityPolicy
             throw Invalid("Provide a nonempty assembly within the managed-IL image limit.");
         var snapshot = image.ToArray();
         _ = ManagedAssemblyInspector.Inspect(snapshot);
+        var privateDefinitions = ImmutableDictionary.CreateBuilder<string, TrustedDelegateProvider>(StringComparer.OrdinalIgnoreCase);
+        var privateIdentities = privateAssemblyIdentities.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var privateImage in privateAssemblyImages)
+        {
+            var definition = TrustedDelegateProvider.FromAuthorImage(privateImage);
+            if (!privateIdentities.Contains(definition.AssemblyIdentity) || providers.ContainsKey(definition.AssemblyIdentity) ||
+                !privateDefinitions.TryAdd(definition.AssemblyIdentity, definition))
+                throw Invalid("Private delegate definitions require unique, admitted author identities and cannot be trusted providers.");
+        }
         ValidateCore(snapshot, privateAssemblyIdentities, contractAssemblyIdentity, null, null, apiPolicy,
             allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction: true,
-            trustedDelegateProviders: providers.ToImmutable(), resolveVerifiedRuntime: resolveVerifiedRuntime);
+            trustedDelegateProviders: providers.ToImmutable(), resolveVerifiedRuntime: resolveVerifiedRuntime,
+            privateDelegateDefinitions: privateDefinitions.ToImmutable());
     }
 
     private sealed partial class Inspection
     {
         private readonly ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders;
+        private readonly ImmutableDictionary<string, TrustedDelegateProvider>? privateDelegateDefinitions;
+        private ImmutableDictionary<string, ReferenceType> ownedReferenceTypes = ImmutableDictionary<string, ReferenceType>.Empty;
         private readonly Dictionary<int, MethodShape> trustedConstructors = new();
         private readonly Dictionary<TypeDefinitionHandle, Definition> ownedDelegates = new();
         private readonly HashSet<MethodDefinitionHandle> ownedDelegateConstructors = new();
         private readonly Func<AssemblyName, Assembly?>? resolveVerifiedRuntime;
+        private readonly Dictionary<string, Definition> runtimeDelegates = new(StringComparer.Ordinal);
         private Decoder EvidenceDecoder => new(metadata, ownIdentity);
 
         private void CollectOwnedDelegateDefinitions(HashSet<int> constructors)
         {
             if (trustedDelegateProviders is null) return;
             var decoder = EvidenceDecoder;
+            ownedReferenceTypes = ReadReferenceTypes(metadata, decoder);
             foreach (var handle in metadata.TypeDefinitions)
             {
                 var type = metadata.GetTypeDefinition(handle);
@@ -92,11 +120,47 @@ public static partial class GameplayCapabilityPolicy
             {
                 if (!ownedDelegates.TryGetValue(root.DefinitionHandle, out definition!)) return false;
             }
-            else if (!trustedDelegateProviders.TryGetValue(root.Assembly, out var provider) ||
-                !provider.Definitions.TryGetValue(root.Name, out definition!)) return false;
+            else if (trustedDelegateProviders.TryGetValue(root.Assembly, out var provider) ||
+                privateDelegateDefinitions?.TryGetValue(root.Assembly, out provider) == true)
+            {
+                if (!provider.Definitions.TryGetValue(root.Name, out definition!)) return false;
+            }
+            else if (!TryRuntimeDelegate(root, out definition)) return false;
             if (type.Kind == NodeKind.Generic) arguments = type.Children.RemoveAt(0);
             if (arguments.Length != definition.Arity) throw Invalid("Trusted delegate generic arity does not match its definition.");
             foreach (var argument in arguments) DemandEvidenceType(argument);
+            return true;
+        }
+
+        private Type? VerifiedRuntimeType(Node node)
+        {
+            if (resolveVerifiedRuntime is null || node.Kind != NodeKind.Named ||
+                node.Name.IndexOfAny(['[', ']', ',', '&', '*', '\\']) >= 0) return null;
+            var request = new AssemblyName(node.Assembly);
+            if (request.Version is null || string.IsNullOrEmpty(request.Name)) return null;
+            var assembly = resolveVerifiedRuntime(request);
+            if (assembly is null || AssemblyLoadContext.GetLoadContext(assembly) != AssemblyLoadContext.Default) return null;
+            var actual = assembly.GetName();
+            if (request.Name != actual.Name || actual.Version < request.Version || request.CultureName != actual.CultureName ||
+                !(actual.GetPublicKeyToken() ?? []).AsSpan().SequenceEqual(request.GetPublicKeyToken())) return null;
+            var type = assembly.GetType(node.Name, throwOnError: false);
+            if (type is not { IsVisible: true } || type.FullName != node.Name ||
+                AssemblyLoadContext.GetLoadContext(type.Assembly) != AssemblyLoadContext.Default) return null;
+            // A forwarded definition must be backed by the same verified binding contract too.
+            return type.Assembly == assembly || ReferenceEquals(resolveVerifiedRuntime(type.Assembly.GetName()), type.Assembly) ? type : null;
+        }
+
+        private bool TryRuntimeDelegate(Node root, out Definition definition)
+        {
+            var key = root.Assembly + "/" + root.Name;
+            if (runtimeDelegates.TryGetValue(key, out definition!)) return true;
+            var type = VerifiedRuntimeType(root);
+            if (type is null || !type.IsSealed || type.BaseType != typeof(MulticastDelegate)) return false;
+            var constructor = new MethodShape(0x20, 0, new(NodeKind.Primitive, "System.Void", "", []),
+                [new(NodeKind.Primitive, "System.Object", "", []), new(NodeKind.Primitive, "System.IntPtr", "", [])]);
+            definition = new(type.GetGenericArguments().Length,
+                ImmutableDictionary<string, MethodShape>.Empty.Add(".ctor", constructor).Add("Invoke", RuntimeInvoke(type)));
+            runtimeDelegates.Add(key, definition);
             return true;
         }
 
@@ -109,6 +173,23 @@ public static partial class GameplayCapabilityPolicy
             foreach (var part in invoke.Types) DemandEvidenceType(part);
             trustedConstructors.Add(MetadataTokens.GetToken(handle), invoke);
             return true;
+        }
+
+        private void CollectStandardDelegateConstructor(MemberReferenceHandle handle, MemberReference member)
+        {
+            var type = EvidenceDecoder.Type(member.Parent);
+            var root = type.Kind == NodeKind.Generic ? type.Children[0] : type;
+            // The fixed standard surface binds to actual framework definitions. No author assembly is loaded.
+            var assembly = root.Name == "System.Timers.ElapsedEventHandler"
+                ? typeof(System.Timers.ElapsedEventHandler).Assembly : typeof(Action).Assembly;
+            var runtimeType = assembly.GetType(root.Name, throwOnError: true)!;
+            var shape = RuntimeInvoke(runtimeType);
+            var arguments = type.Kind == NodeKind.Generic ? type.Children.RemoveAt(0) : ImmutableArray<Node>.Empty;
+            if (arguments.Length != runtimeType.GetGenericArguments().Length)
+                throw Invalid("Standard delegate generic arity does not match its framework definition.");
+            var invoke = shape.Substitute(arguments);
+            foreach (var part in invoke.Types) DemandEvidenceType(part);
+            trustedConstructors.Add(MetadataTokens.GetToken(handle), invoke);
         }
 
         private void ValidateTrustedMember(MemberReference member, string name)
@@ -142,6 +223,11 @@ public static partial class GameplayCapabilityPolicy
 
         private void DemandEvidenceType(Node node)
         {
+            if (node.Kind == NodeKind.Modified)
+            {
+                DemandEvidenceType(node.Children[1]);
+                return;
+            }
             node.CheckSafe(int.MaxValue);
             if (node.Kind == NodeKind.Named)
             {
@@ -227,12 +313,87 @@ public static partial class GameplayCapabilityPolicy
 
         private bool Convertible(Node source, Node target)
         {
+            source = source.Unmodified;
+            target = target.Unmodified;
+            var remaining = 256;
+            return ReferenceConversion(source, target, new HashSet<string>(StringComparer.Ordinal), ref remaining);
+        }
+
+        private bool ReferenceConversion(Node source, Node target, HashSet<string> visited, ref int remaining)
+        {
+            if (--remaining < 0) throw Invalid("Delegate reference conversion exceeds the metadata traversal limit.");
             if (source.Same(target, SameRuntimeType)) return true;
-            return source.Kind == NodeKind.Named && target.Kind == NodeKind.Named &&
-                source.SignatureKind == (byte)SignatureTypeKind.Class && target.SignatureKind == (byte)SignatureTypeKind.Class &&
-                StringComparer.OrdinalIgnoreCase.Equals(source.Assembly, target.Assembly) &&
-                trustedDelegateProviders!.TryGetValue(source.Assembly, out var provider) &&
-                provider.HasReferenceConversion(source.Name, target.Name);
+            if (!IsReference(source) || !IsReference(target)) return false;
+            if (SameDefinition(source, target)) return true;
+            if (target.Kind == NodeKind.Primitive && target.Name == "System.Object") return true;
+            var key = source.Display + "[" + source.Assembly + "]>" + target.Display + "[" + target.Assembly + "]";
+            if (!visited.Add(key)) return false;
+            try
+            {
+                if (source.Kind == NodeKind.SzArray && target.Kind == NodeKind.SzArray)
+                    return IsReference(source.Children[0]) && IsReference(target.Children[0]) &&
+                        ReferenceConversion(source.Children[0], target.Children[0], visited, ref remaining);
+                if (source.Kind == NodeKind.Generic && target.Kind == NodeKind.Generic &&
+                    SameDefinition(source.Children[0], target.Children[0]) && source.Children.Length == target.Children.Length &&
+                    ReferenceDefinition(source.Children[0]) is { } generic && generic.Parameters.Length == source.Children.Length - 1 &&
+                    (generic.IsInterface || generic.Parents.Any(parent => parent.Name == "System.MulticastDelegate" && HasFrameworkIdentity(parent.Assembly))))
+                {
+                    var compatible = true;
+                    for (var index = 0; index < generic.Parameters.Length; index++)
+                    {
+                        var from = source.Children[index + 1];
+                        var to = target.Children[index + 1];
+                        if (from.Same(to, SameRuntimeType)) continue;
+                        var variance = generic.Parameters[index] & GenericParameterAttributes.VarianceMask;
+                        compatible &= variance switch
+                        {
+                            GenericParameterAttributes.Covariant => ReferenceConversion(from, to, visited, ref remaining),
+                            GenericParameterAttributes.Contravariant => ReferenceConversion(to, from, visited, ref remaining),
+                            _ => false
+                        };
+                    }
+                    if (compatible) return true;
+                }
+                var definition = source.Kind == NodeKind.Generic ? source.Children[0] : source;
+                if (ReferenceDefinition(definition) is not { } fact) return false;
+                var arguments = source.Kind == NodeKind.Generic ? source.Children.RemoveAt(0) : ImmutableArray<Node>.Empty;
+                foreach (var parent in fact.Parents)
+                    if (ReferenceConversion(parent.Substitute(arguments), target, visited, ref remaining)) return true;
+                return false;
+            }
+            finally { visited.Remove(key); }
+        }
+
+        private bool SameDefinition(Node left, Node right) => left.Kind == NodeKind.Named && right.Kind == NodeKind.Named &&
+            left.Name == right.Name && (StringComparer.OrdinalIgnoreCase.Equals(left.Assembly, right.Assembly) || SameRuntimeType(left, right));
+
+        private bool IsReference(Node type)
+        {
+            if (type.Kind == NodeKind.Primitive) return type.Name is "System.Object" or "System.String";
+            if (type.Kind is NodeKind.SzArray or NodeKind.Array) return true;
+            var root = type.Kind == NodeKind.Generic ? type.Children[0] : type;
+            if (root.Kind != NodeKind.Named) return false;
+            return ReferenceDefinition(root) is { } definition ? !definition.IsValueType
+                : root.SignatureKind == (byte)SignatureTypeKind.Class;
+        }
+
+        private ReferenceType? ReferenceDefinition(Node type)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(type.Assembly, ownIdentity))
+                return ownedReferenceTypes.GetValueOrDefault(type.Name);
+            if (privateDelegateDefinitions?.TryGetValue(type.Assembly, out var author) == true)
+                return author.ReferenceTypes.GetValueOrDefault(type.Name);
+            if (trustedDelegateProviders?.TryGetValue(type.Assembly, out var provider) == true)
+                return provider.ReferenceTypes.GetValueOrDefault(type.Name);
+            if (VerifiedRuntimeType(type) is { } runtimeType)
+            {
+                var parents = runtimeType.GetInterfaces().Select(RuntimeType).ToList();
+                if (runtimeType.BaseType is { } parent) parents.Add(RuntimeType(parent));
+                return new(runtimeType.IsGenericTypeDefinition
+                    ? runtimeType.GetGenericArguments().Select(parameter => parameter.GenericParameterAttributes).ToImmutableArray() : [],
+                    parents.ToImmutableArray(), runtimeType.IsInterface, runtimeType.IsValueType);
+            }
+            return null;
         }
 
         private bool SameRuntimeType(Node left, Node right)

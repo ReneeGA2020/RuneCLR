@@ -16,15 +16,15 @@ public sealed class TrustedDelegateProvider
     public string ImageSha256 { get; }
     public ImmutableArray<string> DelegateTypeNames { get; }
     internal ImmutableDictionary<string, Definition> Definitions { get; }
-    private readonly ImmutableDictionary<string, ImmutableArray<string>> referenceParents;
+    internal ImmutableDictionary<string, ReferenceType> ReferenceTypes { get; }
 
     private TrustedDelegateProvider(string identity, string hash, ImmutableDictionary<string, Definition> definitions,
-        ImmutableDictionary<string, ImmutableArray<string>> referenceParents)
+        ImmutableDictionary<string, ReferenceType> referenceTypes)
     {
         AssemblyIdentity = identity;
         ImageSha256 = hash;
         Definitions = definitions;
-        this.referenceParents = referenceParents;
+        ReferenceTypes = referenceTypes;
         DelegateTypeNames = definitions.Keys.Order(StringComparer.Ordinal).ToImmutableArray();
     }
 
@@ -61,11 +61,35 @@ public sealed class TrustedDelegateProvider
             }
             if (definitions.Count != selected.Count) throw Error("A selected delegate definition was not found in the provider.");
             return new(identity, Convert.ToHexString(SHA256.HashData(snapshot)).ToLowerInvariant(), definitions.ToImmutable(),
-                ReadReferenceParents(reader, decoder));
+                ReadReferenceTypes(reader, decoder));
         }
         catch (Exception e) when (e is BadImageFormatException or ArgumentException or InvalidOperationException or
             IndexOutOfRangeException or OverflowException)
         { throw Error("Malformed trusted delegate metadata: " + e.GetType().Name); }
+    }
+
+    internal static TrustedDelegateProvider FromAuthorImage(ReadOnlyMemory<byte> image)
+    {
+        if (image.IsEmpty || image.Length > ManagedAssemblyInspector.MaximumImageBytes)
+            throw Error("Private delegate evidence exceeds the managed image limit.");
+        var bytes = image.ToArray();
+        // Definition evidence is metadata, not admission. The host checks every private image's
+        // actual role, restrictions and content before publishing the author closure.
+        if (!ManagedAssemblyInspector.TryReadIdentity(bytes, out _, out _))
+            throw Error("Private delegate evidence requires a bounded managed assembly.");
+        using var pe = new PEReader(ImmutableArray.CreateRange(bytes));
+        var reader = pe.GetMetadataReader();
+        var identity = Identity(reader);
+        var decoder = new Decoder(reader, identity);
+        var definitions = ImmutableDictionary.CreateBuilder<string, Definition>(StringComparer.Ordinal);
+        foreach (var handle in reader.TypeDefinitions)
+        {
+            if (!HasStandardDelegateBase(reader, reader.GetTypeDefinition(handle))) continue;
+            var name = decoder.Type(handle).Name;
+            definitions.Add(name, ReadDefinition(reader, handle, decoder, name));
+        }
+        return new(identity, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), definitions.ToImmutable(),
+            ReadReferenceTypes(reader, decoder));
     }
 
     internal static bool HasStandardDelegateBase(MetadataReader reader, TypeDefinition type)
@@ -127,77 +151,103 @@ public sealed class TrustedDelegateProvider
 
     private static bool HasStandardAsyncSignatures(MethodShape invoke, MethodShape begin, MethodShape end)
     {
-        var byReferences = invoke.Parameters.Where(node => node.Kind == NodeKind.ByRef).ToArray();
+        var byReferences = invoke.Parameters.Where(node => node.Unmodified.Kind == NodeKind.ByRef).ToArray();
         return begin.Parameters.Length == invoke.Parameters.Length + 2 &&
-            invoke.Parameters.Zip(begin.Parameters).All(pair => pair.First.Same(pair.Second)) &&
+            invoke.Parameters.Zip(begin.Parameters).All(pair => pair.First.Unmodified.Same(pair.Second.Unmodified)) &&
             IsFrameworkClass(begin.Return, "System.IAsyncResult") &&
             IsFrameworkClass(begin.Parameters[^2], "System.AsyncCallback") &&
             begin.Parameters[^1] is { Kind: NodeKind.Primitive, Name: "System.Object" } &&
             end.Parameters.Length == byReferences.Length + 1 &&
-            byReferences.Zip(end.Parameters).All(pair => pair.First.Same(pair.Second)) &&
+            byReferences.Zip(end.Parameters).All(pair => pair.First.Unmodified.Same(pair.Second.Unmodified)) &&
             IsFrameworkClass(end.Parameters[^1], "System.IAsyncResult") &&
-            end.Return.Same(invoke.Return);
+            end.Return.Unmodified.Same(invoke.Return.Unmodified);
     }
 
     private static bool IsFrameworkClass(Node node, string name) =>
         node.Kind == NodeKind.Named && node.Name == name && node.SignatureKind == (byte)SignatureTypeKind.Class
         && HasFrameworkIdentity(node.Assembly);
 
-    private static ImmutableDictionary<string, ImmutableArray<string>> ReadReferenceParents(MetadataReader reader, Decoder decoder)
+    internal sealed record ReferenceType(ImmutableArray<GenericParameterAttributes> Parameters, ImmutableArray<Node> Parents, bool IsInterface, bool IsValueType);
+
+    internal static ImmutableDictionary<string, ReferenceType> ReadReferenceTypes(MetadataReader reader, Decoder decoder)
     {
-        var result = ImmutableDictionary.CreateBuilder<string, ImmutableArray<string>>(StringComparer.Ordinal);
+        var result = ImmutableDictionary.CreateBuilder<string, ReferenceType>(StringComparer.Ordinal);
         foreach (var handle in reader.TypeDefinitions)
         {
             var type = reader.GetTypeDefinition(handle);
-            if (type.GetGenericParameters().Count != 0) continue;
             var baseType = type.BaseType;
+            var valueType = false;
             if (baseType.Kind == HandleKind.TypeReference)
             {
                 var parent = decoder.Type(baseType);
-                if (parent.Name is "System.ValueType" or "System.Enum") continue;
+                valueType = parent.Name is "System.ValueType" or "System.Enum" && HasFrameworkIdentity(parent.Assembly);
             }
-            var parents = ImmutableArray.CreateBuilder<string>();
-            if (!baseType.IsNil && baseType.Kind == HandleKind.TypeDefinition)
-                parents.Add(decoder.Type(baseType).Name);
+            var parents = ImmutableArray.CreateBuilder<Node>();
+            if (!baseType.IsNil) parents.Add(decoder.Type(baseType));
             foreach (var implemented in type.GetInterfaceImplementations())
             {
                 var iface = reader.GetInterfaceImplementation(implemented).Interface;
-                if (iface.Kind == HandleKind.TypeDefinition)
-                    parents.Add(decoder.Type(iface).Name);
+                parents.Add(decoder.Type(iface));
             }
-            if (parents.Count != 0) result.Add(decoder.Type(handle).Name, parents.ToImmutable());
+            var parameters = type.GetGenericParameters().Select(reader.GetGenericParameter).OrderBy(p => p.Index)
+                .Select(p => p.Attributes).ToImmutableArray();
+            result.Add(decoder.Type(handle).Name, new(parameters, parents.ToImmutable(),
+                (type.Attributes & TypeAttributes.Interface) != 0, valueType));
         }
         return result.ToImmutable();
     }
 
-    internal bool HasReferenceConversion(string source, string target)
+    internal sealed record Definition(int Arity, ImmutableDictionary<string, MethodShape> Methods);
+
+    internal static MethodShape RuntimeInvoke(Type type)
     {
-        var pending = new Queue<string>();
-        var visited = new HashSet<string>(StringComparer.Ordinal) { source };
-        pending.Enqueue(source);
-        while (pending.TryDequeue(out var type) && visited.Count <= 256)
+        if (!type.IsSealed || type.BaseType != typeof(MulticastDelegate)) throw Error("Expected a runtime delegate definition.");
+        var invoke = type.GetMethod("Invoke", BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)!;
+        Node Parameter(ParameterInfo parameter)
         {
-            if (!referenceParents.TryGetValue(type, out var parents)) continue;
-            foreach (var parent in parents)
+            var node = RuntimeType(parameter.ParameterType);
+            foreach (var modifier in parameter.GetRequiredCustomModifiers())
             {
-                if (parent == target) return true;
-                if (visited.Add(parent)) pending.Enqueue(parent);
+                if (modifier != typeof(System.Runtime.InteropServices.InAttribute) || node.Kind != NodeKind.ByRef)
+                    throw Error("Unsupported runtime delegate signature modifier.");
+                node = new(NodeKind.Modified, "modreq", "", [RuntimeType(modifier), node]);
             }
+            if (parameter.GetOptionalCustomModifiers().Length != 0) throw Error("Unsupported runtime delegate optional modifier.");
+            return node;
         }
-        return false;
+        return new(0x20, 0, Parameter(invoke.ReturnParameter), invoke.GetParameters().Select(Parameter).ToImmutableArray());
     }
 
-    internal sealed record Definition(int Arity, ImmutableDictionary<string, MethodShape> Methods);
-    internal enum NodeKind { Primitive, Named, TypeParameter, MethodParameter, Generic, SzArray, Array, ByRef }
+    internal static Node RuntimeType(Type type)
+    {
+        if (type.IsByRef) return new(NodeKind.ByRef, "", "", [RuntimeType(type.GetElementType()!)]);
+        if (type.IsPointer || type.IsFunctionPointer) throw Error("Native runtime delegate signatures are unsupported.");
+        if (type.IsArray)
+        {
+            var element = RuntimeType(type.GetElementType()!);
+            return type.IsSZArray ? new(NodeKind.SzArray, "", "", [element])
+                : new(NodeKind.Array, "[" + new string(',', type.GetArrayRank() - 1) + "]", "", [element]);
+        }
+        if (type.IsGenericParameter) return new(NodeKind.TypeParameter,
+            type.GenericParameterPosition.ToString(System.Globalization.CultureInfo.InvariantCulture), "", []);
+        if (type.IsConstructedGenericType) return new(NodeKind.Generic, "", "",
+            type.GetGenericArguments().Select(RuntimeType).ToImmutableArray().Insert(0, RuntimeType(type.GetGenericTypeDefinition())));
+        if (type.IsPrimitive || type == typeof(void) || type == typeof(object) || type == typeof(string) || type == typeof(TypedReference))
+            return new(NodeKind.Primitive, type.FullName!, "", []);
+        return new(NodeKind.Named, type.FullName!, type.Assembly.FullName!, [],
+            (byte)(type.IsValueType ? SignatureTypeKind.ValueType : SignatureTypeKind.Class));
+    }
+    internal enum NodeKind { Primitive, Named, TypeParameter, MethodParameter, Generic, SzArray, Array, ByRef, Modified }
     internal sealed record Node(NodeKind Kind, string Name, string Assembly, ImmutableArray<Node> Children, byte SignatureKind = 0)
     {
         internal TypeDefinitionHandle DefinitionHandle { get; init; }
+        internal Node Unmodified => Kind == NodeKind.Modified ? Children[1] : this;
         internal string Display => Kind switch
         {
             NodeKind.TypeParameter => "!" + Name, NodeKind.MethodParameter => "!!" + Name,
             NodeKind.Generic => Children[0].Display + "<" + string.Join(",", Children.Skip(1).Select(n => n.Display)) + ">",
             NodeKind.SzArray => Children[0].Display + "[]", NodeKind.Array => Children[0].Display + Name,
-            NodeKind.ByRef => Children[0].Display + "&", _ => Name
+            NodeKind.ByRef => Children[0].Display + "&", NodeKind.Modified => Children[1].Display, _ => Name
         };
         internal bool Same(Node other, Func<Node, Node, bool>? equivalent = null) => Kind == other.Kind && Name == other.Name &&
             SignatureKind == other.SignatureKind &&
@@ -368,7 +418,13 @@ public sealed class TrustedDelegateProvider
         public Node GetArrayType(Node t, ArrayShape s) => s.Rank is >= 1 and <= 32 && s.LowerBounds.IsEmpty && s.Sizes.IsEmpty
             ? new(NodeKind.Array, "[" + new string(',', s.Rank - 1) + "]", "", [t]) : throw Error("Unsupported array bounds.");
         public Node GetByReferenceType(Node t) => new(NodeKind.ByRef, "", "", [t]);
-        public Node GetModifiedType(Node m, Node t, bool required) => throw Error("Modified delegate signature types are unsupported.");
+        public Node GetModifiedType(Node m, Node t, bool required)
+        {
+            if (required && m.Kind == NodeKind.Named && m.Name == "System.Runtime.InteropServices.InAttribute" &&
+                HasFrameworkIdentity(m.Assembly) && t.Kind == NodeKind.ByRef)
+                return new(NodeKind.Modified, "modreq", "", [m, t]);
+            throw Error("Unsupported delegate signature modifier; only the framework readonly managed-reference modifier is supported.");
+        }
         public Node GetPinnedType(Node t) => throw Error("Pinned delegate signatures are unsupported.");
         public Node GetPointerType(Node t) => throw Error("Pointer delegate signatures are unsupported.");
         public Node GetFunctionPointerType(MethodSignature<Node> s) => throw Error("Function-pointer delegate signatures are unsupported.");
