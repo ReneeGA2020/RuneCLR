@@ -137,6 +137,23 @@ internal static class InlineArrayCases
             Check.Assert(policy.Proven > 0, "Expected verified string storage.");
             Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(true)));
         });
+        yield return ("A direct read and its optimized copy use the same by-value reader proof", () =>
+        {
+            const string reader = " static int Read(ReadOnlySpan<int> s) => s[0];";
+            var copied = Compile("public class Receiver { public static int Run(int n) { ReadOnlySpan<int> s = [n, 3]; " +
+                "var copy = s; return Read(copy); }" + reader + " }");
+            var direct = Compile("public class Receiver { public static int Run(int n) { return Read([n, 3]); }" + reader + " }");
+            // Optimizing compilers may eliminate the local copy altogether.
+            // Both forms must be judged by the reader and its actual use.
+            foreach (var image in new[] { copied, direct })
+            {
+                var policy = new Policy();
+                Inspect(image, policy);
+                Check.Assert(policy.Proven > 0, "Expected a verified by-value read.");
+                Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(true)));
+                Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(), false));
+            }
+        });
         yield return ("An unrelated consumer or a returned element reference cannot inherit inline proof", () =>
         {
             foreach (var code in new[]
@@ -145,8 +162,14 @@ internal static class InlineArrayCases
                 "public static string Run(string s) => Join(s, [s, s, s]);",
                 "static ref readonly int Other(ReadOnlySpan<int> s) => ref s[0]; " +
                 "public static int Run(int n) => Other([n, 2, n + 3]);",
+                "public static int Run(int n) => Read([n, 3]); " +
+                "static int Read(ReadOnlySpan<int> s) => Forward(s); static int Forward(ReadOnlySpan<int> s) => s[0];",
+                "public static int Run(int n) => Read([n, 3]); " +
+                "static int calls; static int Read(ReadOnlySpan<int> s) { calls++; return s[0]; }",
+                "public static int Run(int n) => Read([n, 3])[0]; " +
+                "static ReadOnlySpan<int> Read(ReadOnlySpan<int> s) => s;",
                 "public static int Run(int n) { ReadOnlySpan<int> s = [n, 3]; " +
-                "var copy = s; return Read(copy); } static int Read(ReadOnlySpan<int> s) => s[0];"
+                "var copy = s; return Read(copy); } static ref readonly int Read(ReadOnlySpan<int> s) => ref s[0];"
             })
             {
                 var image = Compile("public class Receiver { " + code + " }");

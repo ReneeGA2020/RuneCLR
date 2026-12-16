@@ -295,6 +295,12 @@ public static partial class GameplayCapabilityPolicy
                     if (!final && !ConsumeInlineStore(ops, ref i, element, locals, arguments, targets)) return false;
                 }
                 // Allow a direct by-value consumer or a distinct local whose every use is checked below.
+                if (IsInlineLeaf(ops[i], element))
+                {
+                    if (!Protect(start, i)) return false;
+                    pos = i;
+                    continue;
+                }
                 if (IsInlineStringConsumer(ops[i], element, out var separator))
                 {
                     if (!ProtectConsumer(start, i, separator)) return false;
@@ -320,7 +326,7 @@ public static partial class GameplayCapabilityPolicy
                 if (i + 1 >= ops.Count) return false;
                 if (ops[i].Name.StartsWith("ldloc", StringComparison.Ordinal) && !Address(ops[i], slot))
                 {
-                    if (StoreSpan(i + 1, element))
+                    if (StoreSpan(i + 1, element) || IsInlineLeaf(ops[i + 1], element))
                     {
                         if (!Protect(i, i + 1)) return false;
                     }
@@ -426,6 +432,60 @@ public static partial class GameplayCapabilityPolicy
             method.Return is { Kind: NodeKind.Modified, Children: [var modifier,
                 { Kind: NodeKind.ByRef, Children: [{ Kind: NodeKind.TypeParameter, Name: "0" }] }] } &&
             ResolvesRuntimeType(modifier.Assembly, typeof(InAttribute));
+
+        // Inspect the complete body of a direct, same-image static reader. No
+        // dispatch, forwarding, stores to shared state, byref returns or recursion.
+        private bool IsInlineLeaf(LookupInstruction call, Node element)
+        {
+            if (call.Name != "call" || MetadataTokens.EntityHandle(call.Value) is not
+                { Kind: HandleKind.MethodDefinition } handle) return false;
+            var method = metadata.GetMethodDefinition((MethodDefinitionHandle)handle);
+            if ((method.Attributes & (MethodAttributes.Static | MethodAttributes.Virtual | MethodAttributes.PinvokeImpl |
+                MethodAttributes.Abstract)) != MethodAttributes.Static || method.ImplAttributes != MethodImplAttributes.IL ||
+                method.RelativeVirtualAddress == 0 || method.GetGenericParameters().Count != 0 ||
+                metadata.GetTypeDefinition(method.GetDeclaringType()).GetGenericParameters().Count != 0) return false;
+            var signature = EvidenceDecoder.Method(method.Signature);
+            if (signature.Header != 0 || signature.Arity != 0 || signature.Parameters is not [var parameter] ||
+                !SpanOf(parameter, element)) return false;
+
+            var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+            if (!body.ExceptionRegions.IsEmpty || body.Size > 128) return false;
+            var ops = DecodeLookupInstructions(body.GetILBytes()!);
+            int i = ops.Count > 0 && ops[0].Name == "nop" ? 1 : 0;
+            if (i >= ops.Count || ops[i].Name is not ("ldarga" or "ldarga.s") || ops[i++].Value != 0) return false;
+            bool indexed = i < ops.Count && TryGetInteger(ops[i], out _);
+            if (indexed) i++;
+            if (i >= ops.Count || ops[i].Name != "call" || MetadataTokens.EntityHandle(ops[i++].Value) is not
+                { Kind: HandleKind.MemberReference } token) return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)token);
+            if (!SpanOf(EvidenceDecoder.Type(member.Parent), element)) return false;
+            var read = EvidenceDecoder.Method(member.Signature);
+            if (indexed)
+            {
+                if (!IsReadOnlyItem(member, read) || !signature.Return.Same(element) ||
+                    InlineAccess(element) is not { } access || i >= ops.Count || ops[i++].Name != access.Load)
+                    return false;
+            }
+            else if (!metadata.StringComparer.Equals(member.Name, "get_Length") ||
+                read.Header != 0x20 || read.Arity != 0 || !read.Parameters.IsEmpty ||
+                !IsInt(read.Return) || !IsInt(signature.Return)) return false;
+
+            // Debug builds can spill the result and branch to the very next load.
+            if (i + 4 == ops.Count)
+            {
+                int slot = Slot(ops[i]);
+                if (!ops[i].Name.StartsWith("stloc", StringComparison.Ordinal) || ops[i + 1].Name is not ("br" or "br.s") ||
+                    ops[i + 1].Value != 0 || Slot(ops[i + 2]) != slot ||
+                    ops[i + 2].Name is not ("ldloc" or "ldloc.s" or "ldloc.0" or "ldloc.1" or "ldloc.2" or "ldloc.3") ||
+                    body.LocalSignature.IsNil) return false;
+                var locals = metadata.GetStandaloneSignature(body.LocalSignature);
+                BoundedSignature.Check(metadata, locals.Signature, SignatureKind.LocalVariables);
+                var types = locals.DecodeLocalSignature(EvidenceDecoder, null);
+                if ((uint)slot >= types.Length || !types[slot].Same(signature.Return)) return false;
+                i += 3;
+            }
+            return i + 1 == ops.Count && ops[i].Name == "ret";
+        }
 
         private bool IsInlineElement(Node element) => InlineAccess(element) is not null ||
             element.SignatureKind == (byte)SignatureTypeKind.ValueType &&
