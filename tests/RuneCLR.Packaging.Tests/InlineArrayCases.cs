@@ -48,6 +48,41 @@ internal static class InlineArrayCases
 
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Inline values allow one conditional with two independent value arms", () =>
+        {
+            var image = Compile("""
+                public static class Decisions
+                {
+                    static int Count;
+                    static int Value(int n) { Count++; return n; }
+                    public static int Choose(bool flag, int n)
+                    {
+                        ReadOnlySpan<int> values = [flag ? Value(1) : Value(2), n > 0 ? 3 : 4];
+                        ref readonly int first = ref values[0];
+                        return first + values[1];
+                    }
+                }
+                """);
+            var policy = new Policy();
+            Inspect(image, policy);
+            Check.Assert(policy.Proven > 0, "Expected verified initialization.");
+            Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(true)));
+        });
+        yield return ("An unproved nested conditional cannot inherit the single-join proof", () =>
+        {
+            var image = Compile("""
+                public static class Nested
+                {
+                    public static int Select(int a, int b)
+                    {
+                        ReadOnlySpan<int> items = [a, a > 1 ? b > 0 ? 11 : 2 : 3];
+                        return items[1];
+                    }
+                }
+                """);
+            var error = Check.Throws<InvalidDataException>(() => Inspect(image, new Policy()));
+            Check.Assert(error.Message.Contains("restricted intrinsic"), error.Message);
+        });
         yield return ("Inline initializers track local values, arithmetic and by-value calls", () =>
         {
             var image = Compile("""

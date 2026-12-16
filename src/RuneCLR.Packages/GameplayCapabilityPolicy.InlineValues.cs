@@ -65,18 +65,44 @@ public static partial class GameplayCapabilityPolicy
         // Model only the values above the destination. There is no instruction that
         // can take that reference as input except the final, type-matched store.
         private bool ConsumeInlineStore(List<LookupInstruction> ops, ref int i, Node element,
-            ImmutableArray<Node> locals, ImmutableArray<Node> arguments)
+            ImmutableArray<Node> locals, ImmutableArray<Node> arguments, Dictionary<int, int> targets)
         {
             var values = new Stack<Node>();
             var begin = i;
+            int alternative = -1, join = -1;
             while (i < ops.Count && i - begin < 128)
             {
                 var op = ops[i++];
                 if (op.Name == "stobj" || op.Name.StartsWith("stind.", StringComparison.Ordinal))
                 {
+                    if (alternative >= 0 && op.Offset != join) return false;
                     if (values.Count != 1 || !InlineAssignable(values.Pop(), element)) return false;
                     return InlineAccess(element) is { } access ? op.Name == access.Store :
                         op.Name == "stobj" && SameElement(MetadataTokens.EntityHandle(op.Value), element);
+                }
+                // One forward diamond, with an empty value stack on entry to each
+                // arm and a single compatible value on both paths to the same store.
+                // Only discharge edges with exactly one known source. Protect still
+                // rejects any other jump into the initializer (including switches).
+                if (op.Operand is System.Reflection.Emit.OperandType.InlineBrTarget or
+                    System.Reflection.Emit.OperandType.ShortInlineBrTarget)
+                {
+                    int destination = op.End + op.Value;
+                    if (destination <= op.End || !targets.TryGetValue(destination, out int source) ||
+                        source != op.Offset) return false;
+                    if (op.Name is "br" or "br.s")
+                    {
+                        if (join >= 0 || alternative != op.End || values.Count != 1 ||
+                            !InlineAssignable(values.Pop(), element)) return false;
+                        join = destination;
+                    }
+                    else
+                    {
+                        if (alternative >= 0 || !ConsumeInlineCondition(op.Name, values)) return false;
+                        alternative = destination;
+                    }
+                    targets.Remove(destination);
+                    continue;
                 }
                 if (InlineLoad(op, locals, arguments) is { } value)
                 {
@@ -176,6 +202,17 @@ public static partial class GameplayCapabilityPolicy
 
             bool Receiver(TypeDefinitionHandle owner) =>
                 values.TryPop(out var obj) && !owner.IsNil && obj.DefinitionHandle == owner;
+        }
+
+        private static bool ConsumeInlineCondition(string name, Stack<Node> values)
+        {
+            if (name is "brtrue" or "brtrue.s" or "brfalse" or "brfalse.s")
+                return values.Count == 1 && InlineNumber(values.Pop()) is "i4" or "i8";
+            if (name.EndsWith(".s", StringComparison.Ordinal)) name = name[..^2];
+            if (name is not ("beq" or "bne.un" or "blt" or "ble" or "bgt" or "bge" or
+                "blt.un" or "ble.un" or "bgt.un" or "bge.un") || values.Count != 2) return false;
+            var right = InlineNumber(values.Pop());
+            return right is "i4" or "i8" && right == InlineNumber(values.Pop());
         }
 
         // Immediate non-escaping framework consumers. The normal policy still checks

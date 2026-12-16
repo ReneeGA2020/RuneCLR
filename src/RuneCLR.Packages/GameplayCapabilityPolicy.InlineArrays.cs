@@ -237,17 +237,27 @@ public static partial class GameplayCapabilityPolicy
             var arguments = EvidenceDecoder.Method(caller.Signature).Parameters;
             if ((caller.Attributes & MethodAttributes.Static) == 0)
                 arguments = arguments.Insert(0, EvidenceDecoder.Type(caller.GetDeclaringType()));
-            var targets = new HashSet<int>();
+            var targets = new Dictionary<int, int>();
             var firstUse = new Dictionary<int, int>();
+            var lastUse = new Dictionary<int, int>();
             var data = body.GetILBytes()!;
             foreach (var op in ops)
             {
-                if (Slot(op) is var local && local >= 0) firstUse.TryAdd(local, op.Offset);
+                int local = Slot(op);
+                if (local >= 0)
+                {
+                    firstUse.TryAdd(local, op.Offset);
+                    lastUse[local] = op.Offset;
+                }
+                void Edge(int destination)
+                {
+                    if (!targets.TryAdd(destination, op.Offset)) targets[destination] = -1;
+                }
                 if (op.Operand is OperandType.InlineBrTarget or OperandType.ShortInlineBrTarget)
-                    targets.Add(op.End + op.Value);
+                    Edge(op.End + op.Value);
                 if (op.Operand == OperandType.InlineSwitch)
                     for (int j = op.Offset + 5; j < op.End; j += 4)
-                        targets.Add(op.End + BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(j)));
+                        Edge(op.End + BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(j)));
             }
 
             var buffers = new HashSet<int>();
@@ -282,7 +292,7 @@ public static partial class GameplayCapabilityPolicy
                         !SameBuffer(b, buffer) || !e.Same(element)) return false;
                     used.Add(call.Value);
                     i += 3;
-                    if (!final && !ConsumeInlineStore(ops, ref i, element, locals, arguments)) return false;
+                    if (!final && !ConsumeInlineStore(ops, ref i, element, locals, arguments, targets)) return false;
                 }
                 // Allow a direct by-value consumer or a distinct local whose every use is checked below.
                 if (IsInlineStringConsumer(ops[i], element, out var separator))
@@ -352,16 +362,32 @@ public static partial class GameplayCapabilityPolicy
                 }
                 else
                 {
-                    if (j != i + 2 || !metadata.StringComparer.Equals(member.Name, "get_Item") || m.Parameters is not [var arg] || !IsInt(arg)
-                        || m.Return is not { Kind: NodeKind.Modified, Children: [var modifier,
-                            { Kind: NodeKind.ByRef, Children: [{ Kind: NodeKind.TypeParameter, Name: "0" }] }] }
-                        || !ResolvesRuntimeType(modifier.Assembly, typeof(InAttribute)) ||
-                        ++j >= ops.Count || !ConsumeInlineRead(ops[j], element)) return false;
+                    if (j != i + 2 || !IsReadOnlyItem(member, m) || ++j >= ops.Count) return false;
+                    if (!ConsumeInlineRead(ops[j], element) && !ReadSpilledItem(ref j, element)) return false;
                 }
                 if (!Protect(i, j)) return false;
                 i = j;
             }
             return buffers.Count > 0;
+
+            // The local signature alone does not establish readonly use. Require
+            // every use to be an immediate by-value read in this protected block.
+            bool ReadSpilledItem(ref int index, Node element)
+            {
+                var store = ops[index];
+                int slot = Slot(store);
+                if (!store.Name.StartsWith("stloc", StringComparison.Ordinal) || (uint)slot >= locals.Length ||
+                    firstUse[slot] != store.Offset || locals[slot] is not { Kind: NodeKind.ByRef, Children: [var item] } ||
+                    !item.Same(element) || item.DefinitionHandle != element.DefinitionHandle) return false;
+                do
+                {
+                    if (index + 2 >= ops.Count || Slot(ops[index + 1]) != slot ||
+                        ops[index + 1].Name is not ("ldloc" or "ldloc.s" or "ldloc.0" or "ldloc.1" or "ldloc.2" or "ldloc.3")
+                        || ops[index + 2].Name != InlineAccess(element)?.Load) return false;
+                    index += 2;
+                } while (ops[index - 1].Offset != lastUse[slot]);
+                return true;
+            }
 
             // An alias must start at a fresh, exactly typed local. No prior use can
             // have escaped checking when we add the alias during the second pass.
@@ -386,13 +412,20 @@ public static partial class GameplayCapabilityPolicy
             bool Protect(int first, int last)
             {
                 for (int i = first; i <= last; i++)
-                    if (!consumed.Add(i) || i != first && targets.Contains(ops[i].Offset)) return false;
+                    if (!consumed.Add(i) || i != first && targets.ContainsKey(ops[i].Offset)) return false;
                 return true;
             }
             static bool Address(LookupInstruction op, int index) => op.Name is "ldloca" or "ldloca.s" && op.Value == index;
             static bool SameBuffer(Node b, Node local) => b.Same(local) &&
                 b.Children[0].DefinitionHandle == local.Children[0].DefinitionHandle;
         }
+
+        private bool IsReadOnlyItem(MemberReference member, MethodShape method) =>
+            method.Header == 0x20 && method.Arity == 0 && metadata.StringComparer.Equals(member.Name, "get_Item") &&
+            method.Parameters is [var arg] && IsInt(arg) &&
+            method.Return is { Kind: NodeKind.Modified, Children: [var modifier,
+                { Kind: NodeKind.ByRef, Children: [{ Kind: NodeKind.TypeParameter, Name: "0" }] }] } &&
+            ResolvesRuntimeType(modifier.Assembly, typeof(InAttribute));
 
         private bool IsInlineElement(Node element) => InlineAccess(element) is not null ||
             element.SignatureKind == (byte)SignatureTypeKind.ValueType &&
