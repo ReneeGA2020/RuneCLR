@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../windows-entry-observation/WindowsEntryObservation.cs" />
+    <ProjectReference Include="../execution-selection-probe/Refusal/Refusal.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,5 +1,69 @@
 # Development handoff
 
+## Interpreter dispatch after a Required call (2026-12-16)
+
+On [runtime runeclr/dev](runtime-fork.md), use
+[`8810d99e137f9bac0e764ef7ba55f3f83e187b3d`](https://github.com/ReneeGA2020/runtime/commit/8810d99e137f9bac0e764ef7ba55f3f83e187b3d)
+or a descendant retaining the fix. The parent
+`4592789f6892d5399fe7dc95433193feeee4aff2` and earlier development snapshot
+`234c0b7a90f8ecc33829f1fa17384ea42ae3d3a8` both gate loading on policy but
+dispatch solely on loaded state. This can send unrelated cold methods to
+the interpreter after one Required call. The interpreter can still decline
+them. The actual execution outcome depends on its selection logic.
+
+The fix applies the same policy to dispatch in `UnsafeJitFunction`.
+Required bodies retain their refusal exception. Global method selection
+and nonzero `InterpMode` still go through interpreter selection, including
+ordinary JIT fallback. Without `FEATURE_DYNAMIC_CODE_COMPILED`, EEConfig
+enables interpretation unconditionally. This last case is source review only.
+The commit is the complete incremental change against its parent. The
+historical patch stacks and experiment branches retain their original pins.
+
+### Windows x64 reproduction
+
+Build a private runtime at either revision using
+`build.cmd -subset clr+libs -configuration Release -arch x64 -clrinterpreter`.
+From RuneCLR with PowerShell 7 and the repository SDK, run
+[the dispatch check](../eng/verify-interpreter-dispatch.ps1) against that
+build's private testhost.
+
+```powershell
+./eng/verify-interpreter-dispatch.ps1 -RuntimeLayout "$runtimeRepo/artifacts/bin/testhost/net12.0-windows-Release-x64"
+```
+
+Each process checks the loaded CoreCLR path. The probe warms an ordinary
+method, optionally invokes a second copy of its own IL by reflection in
+a live Required context, then calls an ordinary cold method and exercises
+default JSON serialization and deserialization. No unload or R2R owner is
+involved. Tiering is off. The check combines completed calls, the existing
+Windows x64 precode observer and JIT disassembly. SSE2 alone cannot
+distinguish execution modes.
+
+The **late-filter** diagnostic disables the configuration name cache and
+sets a process-local method filter after VM startup but before the Required
+call loads the interpreter. Only the interpreter sees the new filter. This
+makes an unwanted dispatch observable even when the default interpreter
+would decline the method. It is a test stimulus, not a supported way to
+change runtime policy. The separate explicit control selects the warm
+method at startup and exercises the interpreter's module selection.
+
+Windows x64 Release results with the same probe assembly:
+
+- The pre-fix build at `caf888ee0d42d8cc6f1fe12eecb796aac06137f8`
+  (only documentation changed through the parent) failed **late-filter**
+  alone. Warm was native and Cold had interpreter precode type 6.
+- All six processes passed at the fix. With no Required context, with
+  Required, and with the late filter, Warm and Cold had JIT listings and
+  native entries. The Required author had interpreter precode type 6.
+  Startup selection still interpreted both ordinary methods.
+- The scoped refusal fixture produced `CORJIT_SKIPPED` in both controls.
+  Required threw `NotSupportedException`. Ordinary mode 1 returned 73
+  through a native entry.
+- In the default selection case, both revisions reported SSE2 support and
+  passed the default JSON round trip. Neither an ISA change nor a JSON
+  failure was reproduced here. These results cover selected Windows
+  entries only. They establish no mobile or other platform behavior.
+
 ## Collectible serialization ownership (2026-11-28)
 
 The [serialization ownership guide](serialization-ownership.md) separates
