@@ -32,7 +32,7 @@ public sealed class RequiredAuthorReflection : IDisposable
             && method.CreateDelegate<Func<bool>>(current)();
     }
 
-    /// <summary>Creates an empty controlled author context on a matching desktop runtime.
+    /// <summary>Creates an empty controlled author context on a matching supported runtime.
     /// Null selects the host's existing interpreter-required path, never an ordinary context.
     /// Before loading any bytes the host must attach its policy and validate all author images.</summary>
     public static AssemblyLoadContext? TryCreateProtectedJit(string name,
@@ -40,8 +40,11 @@ public sealed class RequiredAuthorReflection : IDisposable
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(resolver);
-        if (!(OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) || OperatingSystem.IsAndroid()
-            || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64)
+        var architecture = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
+        bool desktop = (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) && !OperatingSystem.IsAndroid()
+            && architecture == System.Runtime.InteropServices.Architecture.X64;
+        bool android = OperatingSystem.IsAndroid() && architecture == System.Runtime.InteropServices.Architecture.Arm64;
+        if (!desktop && !android)
             return null;
 
         var factory = typeof(AssemblyLoadContext).GetMethod("RuneCLR_CreateProtectedJitV1",
