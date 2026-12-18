@@ -107,7 +107,8 @@ internal static class CompilerCases
     {
         var result = Compile(new SourceFile("unsafe.cs", "public unsafe class PointerScript { public int* Pointer; }"));
         Check.Assert(!result.Succeeded && result.Assembly is null, "Unsafe source was accepted.");
-        Check.Assert(result.Diagnostics.Any(item => item.Code == "CS0227"), "Unsafe rejection lacks an actionable C# diagnostic.");
+        Check.Assert(result.Diagnostics.Any(item => item.Severity == "Error" && item.File == "unsafe.cs"
+            && item.Code is ("CS0227" or "CS9401")), "Unsafe rejection lacks an actionable C# diagnostic.");
     }
 
     private static void UnapprovedReference()
