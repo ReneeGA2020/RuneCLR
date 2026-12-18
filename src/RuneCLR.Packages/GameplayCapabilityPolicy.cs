@@ -348,9 +348,8 @@ public static partial class GameplayCapabilityPolicy
                         declaring.Name, name, methodShape)
                     {
                         IsEnvironmentReadV1 = declaring.Name == "System.Environment" &&
-                            declaring.Assembly == "System.Runtime, Version=9.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a" &&
-                            member.Parent.Kind == HandleKind.TypeReference &&
                             IsEnvironmentReadV1(member, name),
+                        IsProvenStaticSpanInitializer = provenStaticSpanInitializers.Contains(handle),
                         IsProvenDefaultBinderLookup = provenBinderReferences.Contains(handle),
                         IsProvenInlineArrayAccess = provenInline
                     });
@@ -359,7 +358,7 @@ public static partial class GameplayCapabilityPolicy
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.MethodSpec); row++)
             {
                 var method = metadata.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle(row));
-                if (staticByteSpanConstructors.Contains(MetadataTokens.GetToken(method.Method)) ||
+                if (staticByteSpanConstructors.ContainsKey(MetadataTokens.GetToken(method.Method)) ||
                     stackSpanWidths.ContainsKey(MetadataTokens.GetToken(method.Method)))
                     throw Invalid("A static byte-span constructor cannot be a generic method instance.");
                 BoundedSignature.Check(metadata, method);
@@ -406,10 +405,10 @@ public static partial class GameplayCapabilityPolicy
         private bool IsEnvironmentReadV1(MemberReference member, string name)
         {
             // Decoded shapes erase custom modifiers. Match the complete original blob.
+            if (!IsFrameworkTypeReference(member.Parent, "System", "Environment")) return false;
             var type = metadata.GetTypeReference((TypeReferenceHandle)member.Parent);
-            if (type.ResolutionScope.Kind != HandleKind.AssemblyReference ||
-                !metadata.StringComparer.Equals(type.Namespace, "System") ||
-                !metadata.StringComparer.Equals(type.Name, "Environment")) return false;
+            var scope = metadata.GetAssemblyReference((AssemblyReferenceHandle)type.ResolutionScope);
+            if (!metadata.StringComparer.Equals(scope.Name, "System.Runtime")) return false;
             return (name, metadata.GetBlobBytes(member.Signature)) switch
             {
                 ("GetEnvironmentVariable", [0, 1, 0x0e, 0x0e]) => true,
@@ -845,9 +844,11 @@ public static partial class GameplayCapabilityPolicy
                 {
                     var memberToken = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
                     delegateCallerArity = ValidateMethodGenericStandardMember(memberToken, caller);
+                    if (allowReflectionTypeTokens)
+                        CheckStaticSpanInitializerUse(bytes, value, start, previousStart, memberToken, branchTargets, regions);
                     if (stackProof?.Contains(start) == true)
                         provenStaticByteSpanConstructors.Add(memberToken);
-                    else if (staticByteSpanConstructors.Contains(memberToken))
+                    else if (staticByteSpanConstructors.ContainsKey(memberToken))
                         CheckStaticByteSpanConstruction(bytes, value, start, offset + size, thirdPreviousStart,
                             beforePreviousStart, previousStart, memberToken, branchTargets, regions, locals);
                     else if (stackSpanWidths.ContainsKey(memberToken))
@@ -859,9 +860,11 @@ public static partial class GameplayCapabilityPolicy
                     var handle = MetadataTokens.EntityHandle(token);
                     if (handle.Kind is HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification)
                         _ = Type(handle);
-                    else if (handle.Kind != HandleKind.FieldDefinition || !IsStaticArrayInitializer(bytes, beforePreviousStart,
-                        previousStart, start, (FieldDefinitionHandle)handle, branchTargets, regions))
-                        throw Invalid($"Unsupported metadata token 0x{token:X8} at IL_{start:X4}: expected a type or a compiler array initializer field.");
+                    else if (handle.Kind != HandleKind.FieldDefinition ||
+                        (!IsStaticArrayInitializer(bytes, beforePreviousStart, previousStart, start,
+                            (FieldDefinitionHandle)handle, branchTargets, regions) &&
+                         !IsStaticSpanInitializer(bytes, start, (FieldDefinitionHandle)handle, branchTargets, regions)))
+                        throw Invalid($"Unsupported metadata token 0x{token:X8} at IL_{start:X4}: expected a type or a compiler data initializer field.");
                 }
                 // Any instruction carrying a method/token operand is checked against the admitted set.
                 if (delegateConstructors.Count != 0 && size == 4 &&

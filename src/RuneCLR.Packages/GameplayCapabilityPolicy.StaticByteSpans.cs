@@ -9,7 +9,7 @@ public static partial class GameplayCapabilityPolicy
 {
     private sealed partial class Inspection
     {
-        private readonly HashSet<int> staticByteSpanConstructors = [];
+        private readonly Dictionary<int, SignatureTypeCode> staticByteSpanConstructors = [];
         private readonly HashSet<int> provenStaticByteSpanConstructors = [];
         private bool decodingStaticByteSpanConstructor;
 
@@ -31,8 +31,8 @@ public static partial class GameplayCapabilityPolicy
                 if (parent.ReadCompressedInteger() != 1 || parent.RemainingBytes != 1) continue;
                 var element = (SignatureTypeCode)parent.ReadByte();
                 var token = MetadataTokens.GetToken(handle);
-                if (readOnly && element == SignatureTypeCode.Byte)
-                    staticByteSpanConstructors.Add(token);
+                if (readOnly && element is SignatureTypeCode.Byte or SignatureTypeCode.Boolean)
+                    staticByteSpanConstructors.Add(token, element);
                 // The writable constructor is never accepted for static RVA data.
                 if (trustedDelegateProviders is not null && ElementWidth(element) is > 0 and var width)
                     stackSpanWidths.Add(token, width);
@@ -72,6 +72,13 @@ public static partial class GameplayCapabilityPolicy
             var size = CompilerDataSize((FieldDefinitionHandle)handle);
             if (size <= 0 || length < 0 || length > size)
                 throw Invalid("Static byte-span length exceeds its initialized field extent.");
+            if (staticByteSpanConstructors[token] == SignatureTypeCode.Boolean)
+            {
+                var field = metadata.GetFieldDefinition((FieldDefinitionHandle)handle);
+                var data = pe.GetSectionData(field.GetRelativeVirtualAddress()).GetReader(0, length);
+                while (data.RemainingBytes > 0)
+                    if (data.ReadByte() > 1) throw Invalid("A static Boolean span requires canonical Boolean data.");
+            }
             if (branchTargets.Any(target => target > groupStart && target < end))
                 throw Invalid("A static byte-span initializer cannot have an interior branch/switch entry.");
             foreach (var region in regions)

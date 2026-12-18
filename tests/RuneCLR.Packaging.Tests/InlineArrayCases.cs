@@ -48,6 +48,57 @@ internal static class InlineArrayCases
 
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Writable collection expressions and explicit inline arrays preserve bounded local access", () =>
+        {
+            var image = Compile("""
+                public static class LocalStorage
+                {
+                    [System.Runtime.CompilerServices.InlineArray(3)]
+                    private struct Buffer { private int item; }
+
+                    public static int Read(int value)
+                    {
+                        Span<int> values = [1, 2, value];
+                        values[2] = value + 1;
+                        return values[2];
+                    }
+
+                    public static int ReadBuffer()
+                    {
+                        Buffer buffer = default;
+                        buffer[1] = 7;
+                        return buffer[1];
+                    }
+
+                    public static int ReadParams() => Last(1, 2, 7);
+                    private static int Last(params Span<int> values) => values[2];
+                }
+                """);
+            var policy = new Policy();
+            Inspect(image, policy);
+            Check.Assert(policy.Proven > 0, "Expected verified local buffers.");
+            Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(deny: true)));
+        });
+        yield return ("An inline-array proof does not admit writable spans that escape their checked uses", () =>
+        {
+            var image = Compile("""
+                public static class Escape
+                {
+                    public static int Read(int value)
+                    {
+                        Span<int> values = [1, 2, value];
+                        return Borrow(values);
+                    }
+
+                    private static int Borrow(Span<int> values)
+                    {
+                        values[1] = 7;
+                        return values[1];
+                    }
+                }
+                """);
+            Check.Throws<InvalidDataException>(() => Inspect(image, new Policy()));
+        });
         yield return ("Inline values allow one conditional with two independent value arms", () =>
         {
             var image = Compile("""
