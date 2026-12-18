@@ -800,6 +800,7 @@ public static partial class GameplayCapabilityPolicy
             }
             var offset = 0;
             var stackProof = hasStackAllocation && stackSpanWidths.Count > 0 ? ProveStackSpans(bytes, branchTargets, regions, locals, caller) : null;
+            List<LookupInstruction>? delegateInstructions = null;
             ushort previousValue = 0;
             var previousEnd = -1;
             var previousStart = -1;
@@ -883,7 +884,9 @@ public static partial class GameplayCapabilityPolicy
                             throw Invalid($"Delegate construction at IL offset {start} is a branch/switch target.");
                         if (trustedConstructors.TryGetValue(token, out var trustedConstructor))
                             ValidateTrustedHandler(MetadataTokens.EntityHandle(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(
-                                bytes.AsSpan(start - 4, 4))), trustedConstructor, caller, token, start, delegateCallerArity);
+                                bytes.AsSpan(start - 4, 4))), trustedConstructor, caller, token, start, delegateCallerArity,
+                                bytes, previousValue == 0xFE06 ? previousStart : -1,
+                                branchTargets, regions, ref delegateInstructions);
                         foreach (var region in regions)
                         {
                             if (region.TryOffset < 0 || region.TryLength < 0 || region.HandlerOffset < 0 || region.HandlerLength < 0 ||

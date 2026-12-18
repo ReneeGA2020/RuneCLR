@@ -46,6 +46,7 @@ internal static class TrustedDelegateCases
         yield return ("Trusted provider definitions admit generic Task<bool> delegates without loading provider or author", GenericTaskDelegate);
         yield return ("Trusted metadata supports closed generic methods and instance managed handlers", GenericAndInstanceHandlers);
         yield return ("Standard delegates bind method parameters at each constructing method", StandardDelegateMethodParameters);
+        yield return ("Closed static delegates check the bound receiver and remaining signature", ClosedStaticMethodGroups);
         yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
         yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
         yield return ("Compiler rectangular array initialization preserves the intrinsic policy", RectangularArrayInitializers);
@@ -116,6 +117,79 @@ internal static class TrustedDelegateCases
             allowReflectionTypeTokens: true, allowSessionAssemblyNames: false,
             resolveVerifiedRuntime: static name => name.Name == typeof(object).Assembly.GetName().Name
                 ? typeof(object).Assembly : null);
+    }
+
+    private static void ClosedStaticMethodGroups()
+    {
+        string[] refs = CompilerFixture.ApprovedReferences().ToArray();
+        var image = Compile("ClosedStaticAuthor", """
+            using System;
+            using System.Collections.Generic;
+            using System.Linq;
+
+            public sealed class Receiver
+            {
+                public int Add(int n) => n + 1;
+            }
+
+            public static class Extensions
+            {
+                public static int Apply(this Receiver value, int n) => value.Add(n);
+                public static int LengthPlus(this string value, int n) => value.Length + n;
+                public static T Echo<T>(this Receiver value, T item) => item;
+            }
+
+            public static class Entry
+            {
+                public static Func<int, bool> Linq() => ((IEnumerable<int>)new int[] {1, 7}).Contains;
+                public static Func<int, int> NewReceiver() => new Receiver().Apply;
+                public static Func<int, int> CheckedParameter(object receiver) => ((Receiver)receiver).Apply;
+                public static Func<int, int> Literal() => "t".LengthPlus;
+                public static Func<T, T> MethodGeneric<T>() => new Receiver().Echo<T>;
+                public static Func<int, int> Instance(Receiver receiver) => receiver.Add;
+                public static Func<Receiver, int, int> Open() => Extensions.Apply;
+                public static Func<int, int> Capture(int n) => x => x + n;
+            }
+            """, refs);
+
+        void Validate(byte[] bytes, IApiAccessPolicy policy) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(bytes, [], Contract, policy, [],
+                allowReflectionTypeTokens: false, allowSessionAssemblyNames: false,
+                resolveVerifiedRuntime: static name => AssemblyLoadContext.Default.LoadFromAssemblyName(name));
+
+        Validate(image, Allow);
+        Reject(() => Validate(image, new RuleBasedApiAccessPolicy(ApiPolicyDefault.Allow, [
+            new ApiRule("deny-closed-handler", ApiRuleEffect.Exclude, TypeName: "Extensions", MemberName: "Apply"),
+        ])), "deny-closed-handler");
+
+        // Both forms compile. Static admission rejects receivers that cannot be
+        // checked at the binding site without following values across methods.
+        var unprovenParameter = Compile("ClosedStaticUnprovenParameter", """
+            using System;
+            public sealed class Receiver {}
+            public static class Extensions
+            {
+                public static int Apply(this Receiver value, int n) => n;
+                public static Func<int, int> Make(Receiver value) => value.Apply;
+            }
+            """, refs);
+        Reject(() => Validate(unprovenParameter, Allow), "expected 1 parameters, found 2");
+
+        var unprovenLocal = Compile("ClosedStaticUnprovenLocal", """
+            using System;
+            public sealed class Receiver {}
+            public static class Extensions
+            {
+                public static int Apply(this Receiver value, int n) => n;
+                static Receiver Create() => new Receiver();
+                public static Func<int, int> Make()
+                {
+                    Receiver value = Create();
+                    return value.Apply;
+                }
+            }
+            """, refs);
+        Reject(() => Validate(unprovenLocal, Allow), "expected 1 parameters, found 2");
     }
 
     private static void ElapsedHandler()

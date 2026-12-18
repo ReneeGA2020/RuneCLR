@@ -266,7 +266,8 @@ public static partial class GameplayCapabilityPolicy
             foreach (var child in node.Children) DemandEvidenceType(child, methodArity);
         }
 
-        private MethodShape Handler(EntityHandle handle, int? callerArity, ImmutableArray<Node> methodArguments = default)
+        private MethodShape Handler(EntityHandle handle, int? callerArity, out bool isStatic,
+            ImmutableArray<Node> methodArguments = default)
         {
             var decoder = EvidenceDecoder;
             if (handle.Kind == HandleKind.MethodSpecification)
@@ -274,7 +275,7 @@ public static partial class GameplayCapabilityPolicy
                 var spec = metadata.GetMethodSpecification((MethodSpecificationHandle)handle);
                 var args = decoder.MethodArguments(spec);
                 foreach (var arg in args) DemandEvidenceType(arg, callerArity);
-                return Handler(spec.Method, callerArity, args);
+                return Handler(spec.Method, callerArity, out isStatic, args);
             }
             MethodShape shape;
             Node declaring;
@@ -305,6 +306,7 @@ public static partial class GameplayCapabilityPolicy
                 throw Invalid("Trusted delegate handler generic method arguments do not match.");
             if (callerArity.HasValue && !typeArguments.IsDefault)
                 foreach (var arg in typeArguments) DemandEvidenceType(arg, callerArity);
+            isStatic = (shape.Header & 0x20) == 0;
             var resolved = shape.Substitute(typeArguments, methodArguments);
             foreach (var part in resolved.Types) DemandEvidenceType(part, callerArity);
             return resolved with { Header = 0x20, Arity = 0 };
@@ -326,12 +328,21 @@ public static partial class GameplayCapabilityPolicy
         }
 
         private void ValidateTrustedHandler(EntityHandle handle, MethodShape invoke, MethodDefinitionHandle caller,
-            int constructor, int offset, int? callerArity)
+            int constructor, int offset, int? callerArity, byte[] bytes, int staticFunctionOffset,
+            HashSet<int> branchTargets, ImmutableArray<ExceptionRegion> regions,
+            ref List<LookupInstruction>? instructions)
         {
             // MethodSpec substitutions are expressed in the caller's scope. Only
             // compare after both signatures have been resolved in that scope.
-            var handler = Handler(handle, callerArity);
+            var handler = Handler(handle, callerArity, out bool isStatic);
             if (HandlerDifference(invoke, handler) is not { } difference) return;
+            if (isStatic && staticFunctionOffset >= 0 && handler.Parameters.Length == invoke.Parameters.Length + 1
+                && IsReference(handler.Parameters[0])
+                && HandlerDifference(invoke, handler with { Parameters = handler.Parameters.RemoveAt(0) }) is null
+                && ReadBoundDelegateReceiver(instructions ??= DecodeLookupInstructions(bytes),
+                    staticFunctionOffset, branchTargets, regions) is { } receiver && IsReference(receiver)
+                && IsBoundReceiverCompatible(receiver, handler.Parameters[0]))
+                return;
 
             var method = metadata.GetMethodDefinition(caller);
             var callerName = DefinitionTypeName(method.GetDeclaringType(), 0) + "::" + Identifier(method.Name);
