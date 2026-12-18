@@ -45,6 +45,7 @@ internal static class TrustedDelegateCases
     {
         yield return ("Trusted provider definitions admit generic Task<bool> delegates without loading provider or author", GenericTaskDelegate);
         yield return ("Trusted metadata supports closed generic methods and instance managed handlers", GenericAndInstanceHandlers);
+        yield return ("Standard delegates bind method parameters at each constructing method", StandardDelegateMethodParameters);
         yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
         yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
         yield return ("Generated locals have a separate bounded signature budget", GeneratedLocalSignatures);
@@ -96,6 +97,25 @@ internal static class TrustedDelegateCases
         var error = Check.Throws<InvalidDataException>(action);
         Check.Assert(error.Message.Contains(contains, StringComparison.OrdinalIgnoreCase), error.Message);
     }
+    private static void StandardDelegateMethodParameters()
+    {
+        var author = Compile("GenericStandardDelegateAuthor", """
+            using System;
+            public static class Entry
+            {
+                private static void Ignore<T>(T[] value) { }
+                public static Action<T[]> First<T>() => Ignore<T>;
+                public static Action<T[]> Second<T, U>() => Ignore<T>;
+                public static Func<T, T> Identity<T>() => static value => value;
+                public static T Run<T>(T value) => Identity<T>()(value);
+            }
+            """, [CoreLib]);
+        GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [], Contract, Allow, [],
+            allowReflectionTypeTokens: true, allowSessionAssemblyNames: false,
+            resolveVerifiedRuntime: static name => name.Name == typeof(object).Assembly.GetName().Name
+                ? typeof(object).Assembly : null);
+    }
+
     private static void ElapsedHandler()
     {
         var author = Compile("ElapsedAuthor", """

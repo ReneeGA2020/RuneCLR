@@ -309,7 +309,7 @@ public static partial class GameplayCapabilityPolicy
                     ? ResolveTypeReference(metadata, (TypeReferenceHandle)member.Parent, true)
                     : Type(member.Parent);
                 var name = Identifier(member.Name);
-                ValidateTrustedMember(member, name);
+                ValidateTrustedMember(handle, member, name);
                 ApiMethodSignature? methodShape = null;
                 if (member.GetKind() == MemberReferenceKind.Method)
                 {
@@ -685,7 +685,13 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
-                if (member.GetKind() != MemberReferenceKind.Method || Identifier(member.Name) != ".ctor") continue;
+                if (member.GetKind() != MemberReferenceKind.Method) continue;
+                bool constructor = Identifier(member.Name) == ".ctor";
+                if (!constructor)
+                {
+                    if (trustedDelegateProviders is not null) CollectMethodGenericStandardMember(handle, member);
+                    continue;
+                }
                 if (IsTrustedStandardDelegate(member.Parent))
                 {
                     if (trustedDelegateProviders is not null)
@@ -834,9 +840,11 @@ public static partial class GameplayCapabilityPolicy
                     if (type.Kind == HandleKind.TypeReference && readonlyByRefModifiers.ContainsKey((TypeReferenceHandle)type))
                         _ = Type(type);
                 }
+                int? delegateCallerArity = null;
                 if (size == 4 && opcode.Operand is OperandType.InlineMethod or OperandType.InlineTok)
                 {
                     var memberToken = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
+                    delegateCallerArity = ValidateMethodGenericStandardMember(memberToken, caller);
                     if (stackProof?.Contains(start) == true)
                         provenStaticByteSpanConstructors.Add(memberToken);
                     else if (staticByteSpanConstructors.Contains(memberToken))
@@ -872,7 +880,7 @@ public static partial class GameplayCapabilityPolicy
                             throw Invalid($"Delegate construction at IL offset {start} is a branch/switch target.");
                         if (trustedConstructors.TryGetValue(token, out var trustedConstructor))
                             ValidateTrustedHandler(MetadataTokens.EntityHandle(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(
-                                bytes.AsSpan(start - 4, 4))), trustedConstructor, caller, token, start);
+                                bytes.AsSpan(start - 4, 4))), trustedConstructor, caller, token, start, delegateCallerArity);
                         foreach (var region in regions)
                         {
                             if (region.TryOffset < 0 || region.TryLength < 0 || region.HandlerOffset < 0 || region.HandlerLength < 0 ||

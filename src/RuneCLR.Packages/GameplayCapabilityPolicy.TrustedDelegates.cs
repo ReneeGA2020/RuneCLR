@@ -79,6 +79,8 @@ public static partial class GameplayCapabilityPolicy
         private readonly ImmutableDictionary<string, TrustedDelegateProvider>? privateDelegateDefinitions;
         private ImmutableDictionary<string, ReferenceType> ownedReferenceTypes = ImmutableDictionary<string, ReferenceType>.Empty;
         private readonly Dictionary<int, MethodShape> trustedConstructors = new();
+        private readonly Dictionary<int, ImmutableArray<Node>> methodGenericStandardMembers = new();
+        private const int DeferredDelegateArity = int.MaxValue;
         private readonly Dictionary<TypeDefinitionHandle, Definition> ownedDelegates = new();
         private readonly HashSet<MethodDefinitionHandle> ownedDelegateConstructors = new();
         private readonly Func<AssemblyName, Assembly?>? resolveVerifiedRuntime;
@@ -106,7 +108,7 @@ public static partial class GameplayCapabilityPolicy
             }
         }
 
-        private bool TrustedDefinition(EntityHandle parent, out Definition definition, out ImmutableArray<Node> arguments)
+        private bool TrustedDefinition(EntityHandle parent, out Definition definition, out ImmutableArray<Node> arguments, int? methodArity = null)
         {
             definition = null!;
             arguments = [];
@@ -128,7 +130,7 @@ public static partial class GameplayCapabilityPolicy
             else if (!TryRuntimeDelegate(root, out definition)) return false;
             if (type.Kind == NodeKind.Generic) arguments = type.Children.RemoveAt(0);
             if (arguments.Length != definition.Arity) throw Invalid("Trusted delegate generic arity does not match its definition.");
-            foreach (var argument in arguments) DemandEvidenceType(argument);
+            foreach (var argument in arguments) DemandEvidenceType(argument, methodArity);
             return true;
         }
 
@@ -188,18 +190,39 @@ public static partial class GameplayCapabilityPolicy
             if (arguments.Length != runtimeType.GetGenericArguments().Length)
                 throw Invalid("Standard delegate generic arity does not match its framework definition.");
             var invoke = shape.Substitute(arguments);
-            foreach (var part in invoke.Types) DemandEvidenceType(part);
-            trustedConstructors.Add(MetadataTokens.GetToken(handle), invoke);
+            var token = MetadataTokens.GetToken(handle);
+            bool methodGeneric = invoke.Types.Any(ContainsMethodParameter);
+            // A MemberRef has no caller. Check concrete nodes here and bind its
+            // method parameters separately at every actual newobj.
+            foreach (var part in invoke.Types)
+                DemandEvidenceType(part, methodGeneric ? DeferredDelegateArity : null);
+            if (methodGeneric) methodGenericStandardMembers[token] = invoke.Types.ToImmutableArray();
+            trustedConstructors.Add(token, invoke);
         }
 
-        private void ValidateTrustedMember(MemberReference member, string name)
+        private static bool ContainsMethodParameter(Node node) =>
+            node.Kind == NodeKind.MethodParameter || node.Children.Any(ContainsMethodParameter);
+
+        private void CollectMethodGenericStandardMember(MemberReferenceHandle handle, MemberReference member)
         {
-            if (!TrustedDefinition(member.Parent, out var definition, out var arguments)) return;
+            if (member.Parent.Kind != HandleKind.TypeSpecification || !IsTrustedStandardDelegate(member.Parent)) return;
+            var parent = EvidenceDecoder.Type(member.Parent);
+            if (!ContainsMethodParameter(parent)) return;
+            var arguments = parent.Children.RemoveAt(0);
+            foreach (var argument in arguments) DemandEvidenceType(argument, DeferredDelegateArity);
+            methodGenericStandardMembers.Add(MetadataTokens.GetToken(handle), arguments);
+        }
+
+        private void ValidateTrustedMember(MemberReferenceHandle handle, MemberReference member, string name)
+        {
+            int? deferred = methodGenericStandardMembers.ContainsKey(MetadataTokens.GetToken(handle))
+                ? DeferredDelegateArity : null;
+            if (!TrustedDefinition(member.Parent, out var definition, out var arguments, deferred)) return;
             if (!definition.Methods.TryGetValue(name, out var method) || member.GetKind() != MemberReferenceKind.Method ||
                 !method.Same(EvidenceDecoder.Method(member.Signature), SameRuntimeType))
                 throw Invalid("Trusted delegate member signature does not match its provider definition.");
             if (name != ".ctor")
-                foreach (var part in method.Substitute(arguments).Types) DemandEvidenceType(part);
+                foreach (var part in method.Substitute(arguments).Types) DemandEvidenceType(part, deferred);
         }
 
         private void DemandOwnedDelegateMember(int token)
@@ -221,31 +244,37 @@ public static partial class GameplayCapabilityPolicy
             finally { decodingDelegateConstructor = false; }
         }
 
-        private void DemandEvidenceType(Node node)
+        private void DemandEvidenceType(Node node, int? methodArity = null)
         {
             if (node.Kind == NodeKind.Modified)
             {
-                DemandEvidenceType(node.Children[1]);
+                DemandEvidenceType(node.Children[1], methodArity);
                 return;
             }
-            node.CheckSafe(int.MaxValue);
+            if (node.Kind == NodeKind.MethodParameter && methodArity is int arity)
+            {
+                if (!int.TryParse(node.Name, out int index) || index < 0 || index >= arity)
+                    throw Invalid("Trusted delegate method parameter is outside its constructing method.");
+                return;
+            }
+            node.CheckSafe(int.MaxValue, includeChildren: !methodArity.HasValue);
             if (node.Kind == NodeKind.Named)
             {
                 ValidateAssembly(node.Assembly);
                 Demand(new(node.Assembly, ApiTargetKind.Type, node.Name));
             }
-            foreach (var child in node.Children) DemandEvidenceType(child);
+            foreach (var child in node.Children) DemandEvidenceType(child, methodArity);
         }
 
-        private MethodShape Handler(EntityHandle handle, ImmutableArray<Node> methodArguments = default)
+        private MethodShape Handler(EntityHandle handle, int? callerArity, ImmutableArray<Node> methodArguments = default)
         {
             var decoder = EvidenceDecoder;
             if (handle.Kind == HandleKind.MethodSpecification)
             {
                 var spec = metadata.GetMethodSpecification((MethodSpecificationHandle)handle);
                 var args = decoder.MethodArguments(spec);
-                foreach (var arg in args) DemandEvidenceType(arg);
-                return Handler(spec.Method, args);
+                foreach (var arg in args) DemandEvidenceType(arg, callerArity);
+                return Handler(spec.Method, callerArity, args);
             }
             MethodShape shape;
             Node declaring;
@@ -274,15 +303,34 @@ public static partial class GameplayCapabilityPolicy
                 new(shape.Return.Display, shape.Parameters.Select(n => n.Display).ToImmutableArray(), shape.Arity, (shape.Header & 0x20) != 0)));
             if (shape.Arity != (methodArguments.IsDefault ? 0 : methodArguments.Length))
                 throw Invalid("Trusted delegate handler generic method arguments do not match.");
+            if (callerArity.HasValue && !typeArguments.IsDefault)
+                foreach (var arg in typeArguments) DemandEvidenceType(arg, callerArity);
             var resolved = shape.Substitute(typeArguments, methodArguments);
-            foreach (var part in resolved.Types) DemandEvidenceType(part);
+            foreach (var part in resolved.Types) DemandEvidenceType(part, callerArity);
             return resolved with { Header = 0x20, Arity = 0 };
         }
 
-        private void ValidateTrustedHandler(EntityHandle handle, MethodShape invoke, MethodDefinitionHandle caller,
-            int constructor, int offset)
+        private int? ValidateMethodGenericStandardMember(int token, MethodDefinitionHandle caller)
         {
-            var handler = Handler(handle);
+            if (!methodGenericStandardMembers.TryGetValue(token, out var parts)) return null;
+            var parameters = metadata.GetMethodDefinition(caller).GetGenericParameters();
+            int index = 0;
+            foreach (var parameter in parameters)
+            {
+                var definition = metadata.GetGenericParameter(parameter);
+                if (definition.Parent != caller || definition.Index != index++)
+                    throw Invalid("Invalid generic parameter ownership in the method using a standard delegate.");
+            }
+            foreach (var part in parts) DemandEvidenceType(part, parameters.Count);
+            return parameters.Count;
+        }
+
+        private void ValidateTrustedHandler(EntityHandle handle, MethodShape invoke, MethodDefinitionHandle caller,
+            int constructor, int offset, int? callerArity)
+        {
+            // MethodSpec substitutions are expressed in the caller's scope. Only
+            // compare after both signatures have been resolved in that scope.
+            var handler = Handler(handle, callerArity);
             if (HandlerDifference(invoke, handler) is not { } difference) return;
 
             var method = metadata.GetMethodDefinition(caller);

@@ -276,13 +276,14 @@ public sealed class TrustedDelegateProvider
             }
             return this with { Children = Children.Select(n => n.Substitute(types, methods)).ToImmutableArray() };
         }
-        internal void CheckSafe(int typeArity)
+        internal void CheckSafe(int typeArity, bool includeChildren = true)
         {
             if (Name is "System.IntPtr" or "System.UIntPtr" or "System.TypedReference" ||
                 Kind == NodeKind.MethodParameter || Kind == NodeKind.TypeParameter &&
                 (!int.TryParse(Name, out var index) || index < 0 || index >= typeArity))
                 throw Error("Unsafe or out-of-range trusted delegate signature type.");
-            foreach (var child in Children) child.CheckSafe(typeArity);
+            if (includeChildren)
+                foreach (var child in Children) child.CheckSafe(typeArity);
         }
     }
     internal sealed record MethodShape(byte Header, int Arity, Node Return, ImmutableArray<Node> Parameters)
