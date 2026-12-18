@@ -126,6 +126,13 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
         var target = Describe(method);
         if (sessionOwns is not null && operation == ApiOperation.Invoke)
             Demand(target, ApiOperation.Reference);
+        if (operation == ApiOperation.Invoke && target.IsSessionCode
+            && target.RuntimeMember is { DeclaringTypeIsVisible: false, MemberIsPublic: true }
+            && method is MethodInfo { IsStatic: false } accessor && instance is not null
+            && accessor.DeclaringType!.IsInstanceOfType(instance)
+            && sessionOwns?.Invoke(instance.GetType().Assembly) == true
+            && IsDeclaredPropertyAccessor(accessor))
+            target = target with { IsSessionOwnedPropertyAccess = true };
         Demand(target, operation);
         if (method.ContainsGenericParameters || method.IsAbstract && !declaration || method.IsStatic && method is ConstructorInfo)
             throw Refuse("Open, abstract or static-constructor invocation is unsupported by this probe.");
@@ -139,6 +146,18 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
             if (!runtimeDispatch && method.IsVirtual && !method.IsFinal && instance.GetType() != method.DeclaringType)
                 throw Refuse("Polymorphic reflection dispatch is unsupported by this probe.");
         }
+    }
+
+    private static bool IsDeclaredPropertyAccessor(MethodInfo accessor)
+    {
+        const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Instance
+            | BindingFlags.Public | BindingFlags.NonPublic;
+        foreach (var property in accessor.DeclaringType!.GetProperties(flags))
+        {
+            if (property.GetMethod == accessor || property.SetMethod == accessor)
+                return true;
+        }
+        return false;
     }
 
     private void DemandSignature(MethodBase method)

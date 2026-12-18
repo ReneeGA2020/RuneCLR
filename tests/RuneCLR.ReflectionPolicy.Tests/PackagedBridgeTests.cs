@@ -20,7 +20,8 @@ internal static partial class ReflectionPolicyTests
             var path = Path.Combine(AppContext.BaseDirectory, "author", "ReflectionPolicy.Author.dll");
             var bytes = File.ReadAllBytes(path);
             var basePolicy = GameplayCapabilityPolicy.CreateApiPolicy([AssemblyName.GetAssemblyName(path).FullName!], Contract);
-            var policy = new DenyAccess(basePolicy, ApiOperation.Invoke, "ReflectionPolicy.Author.DispatchChild", "Read");
+            var policy = new PropertyOwnershipPolicy(
+                new DenyAccess(basePolicy, ApiOperation.Invoke, "ReflectionPolicy.Author.DispatchChild", "Read"));
             if (jit)
             {
                 using var stream = new MemoryStream(bytes, writable: false);
@@ -35,6 +36,7 @@ internal static partial class ReflectionPolicyTests
             Assert(attachment.IsProtectedJit == jit, "Unexpected attachment mode.");
             if (guard) Assert(attachment.TryEnableEnvironmentGuard(), "Required environment guard V1 unavailable.");
             var assembly = attachment.LoadOwnedImage(bytes);
+            ExercisePropertyOwnership(assembly, bytes, policy);
             if (guard)
             {
                 Assert(!attachment.TryEnableEnvironmentGuard(), "Late enablement must fail.");
@@ -106,5 +108,53 @@ internal static partial class ReflectionPolicyTests
             return new WeakReference(context);
         }
         finally { context.Unload(); }
+    }
+
+    private static void ExercisePropertyOwnership(Assembly assembly, byte[] bytes, PropertyOwnershipPolicy policy)
+    {
+        var entry = assembly.GetType("ReflectionPolicy.Author.PropertyOwnershipEntry", throwOnError: true)!;
+        T Bind<T>(string name) where T : Delegate => entry.GetMethod(name)!.CreateDelegate<T>();
+        var receiver = Bind<Func<object>>("Create")();
+        var read = Bind<Func<object, int>>("Read");
+        Bind<Action<object, int>>("Write")(receiver, 23);
+        Assert(read(receiver) == 23 && policy.OwnedAccesses == 2, "Expected two verified public property accesses.");
+        Expect<InvalidOperationException>(() => Bind<Action<object>>("WritePrivate")(receiver));
+        Expect<InvalidOperationException>(() => Bind<Func<object, int>>("CallOrdinary")(receiver));
+
+        var other = new AssemblyLoadContext("other-property-owner", isCollectible: true);
+        try
+        {
+            using var stream = new MemoryStream(bytes, writable: false);
+            var sameImage = other.LoadFromStream(stream);
+            var otherReceiver = sameImage.GetType(entry.FullName!, throwOnError: true)!
+                .GetMethod("Create")!.CreateDelegate<Func<object>>()();
+            Expect<InvalidOperationException>(() => read(otherReceiver));
+            Assert(policy.OwnedAccesses == 2 && policy.UnownedAccesses == 3,
+                "Private setters, ordinary methods and receivers from another ALC must not be verified.");
+        }
+        finally { other.Unload(); }
+        Pass("property ownership facts distinguish public accessors, private setters and same-image foreign receivers");
+    }
+
+    private sealed class PropertyOwnershipPolicy(IApiAccessPolicy inner) : IApiAccessPolicy
+    {
+        internal int OwnedAccesses { get; private set; }
+        internal int UnownedAccesses { get; private set; }
+
+        public ApiDecision Evaluate(ApiTarget target, ApiOperation operation)
+        {
+            if (target.TypeName == "ReflectionPolicy.Author.OwnedPropertyDto")
+            {
+                if (operation != ApiOperation.Invoke) return ApiDecision.Allow;
+                if (!target.IsSessionOwnedPropertyAccess)
+                {
+                    UnownedAccesses++;
+                    return ApiDecision.Deny("The test requires an owned public property accessor.");
+                }
+                OwnedAccesses++;
+                return ApiDecision.Allow;
+            }
+            return inner.Evaluate(target, operation);
+        }
     }
 }

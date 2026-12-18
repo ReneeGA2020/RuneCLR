@@ -20,6 +20,11 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
     // Supplied by the runtime bridge for resolved metadata. Static references have no loaded member.
     public ApiRuntimeMember? RuntimeMember { get; init; }
 
+    /// <summary>The runtime probe verified a public instance property accessor whose
+    /// declaring assembly and actual receiver assembly both belong to this author context.
+    /// This describes the operation and grants no access by itself.</summary>
+    public bool IsSessionOwnedPropertyAccess { get; internal init; }
+
     /// <summary>Exact trusted System.Runtime MemberRef, including unmodified ECMA signature.
     /// Identifies the reference only. Admission also requires a guarded Required context.</summary>
     public bool IsEnvironmentReadV1 { get; internal init; }
