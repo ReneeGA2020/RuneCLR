@@ -33,9 +33,11 @@ public static partial class GameplayCapabilityPolicy
             var body = pe.GetMethodBody(method.RelativeVirtualAddress);
             var signature = DecodeMethod(method.Signature);
             if (!body.LocalVariablesInitialized || authorStackTypes.Contains(signature.ReturnType.Name) ||
-                signature.ReturnType.IsByRef || signature.ReturnType.Name is "System.Span`1" or "System.ReadOnlySpan`1" ||
-                signature.ParameterTypes.Any(p => p.IsByRef))
+                signature.ReturnType.IsByRef || signature.ReturnType.Name is "System.Span`1" or "System.ReadOnlySpan`1")
                 throw Invalid("Unsupported localloc lifetime or uninitialized frame.");
+            bool hasByRefParameters = signature.ParameterTypes.Any(p => p.IsByRef);
+            var verifiedConstructors = new HashSet<int>();
+            Dictionary<int, TrustedDelegateProvider.Node>? spanLocals = null;
             var proof = new HashSet<int>();
             var instructions = DecodeLookupInstructions(bytes);
             var remaining = maxBytesPerInvocation;
@@ -65,6 +67,40 @@ public static partial class GameplayCapabilityPolicy
             {
                 var op = instructions[i];
                 if (op.Name != "localloc") continue;
+                if (verifiedValueSpanConstructors.Count != 0 && i >= 4 && instructions[i - 2].Name == "sizeof" &&
+                    instructions[i - 1].Name == "mul.ovf.un" && DescribeStackValue(instructions[i - 2].Value) is { } element)
+                {
+                    if (hasByRefParameters && !HasVerifiedValueOutputs(method))
+                        throw Invalid("Unsupported localloc lifetime or uninitialized frame.");
+                    if (!regions.IsEmpty || loops.Any(l => l.Start <= op.Offset && op.Offset <= l.End))
+                        throw Invalid("Repeated or handler localloc is unsupported.");
+                    if (instructions[i - 3].Name != "conv.u" ||
+                        !TryGetInteger(instructions[i - 4], out int size) || size < 0 || size > remaining / element.Layout.Size ||
+                        i + 3 >= instructions.Count ||
+                        !TryGetInteger(instructions[i + 1], out int verifiedLength) || verifiedLength != size ||
+                        instructions[i + 2].Name != "newobj" ||
+                        (!verifiedValueSpanConstructors.TryGetValue(instructions[i + 2].Value, out var destination) ||
+                         !SameStackValue(destination.Type, element.Type)) ||
+                        instructions[i + 3].Name is not ("stloc" or "stloc.s" or "stloc.0" or "stloc.1" or "stloc.2" or "stloc.3"))
+                        throw Invalid("Unproven verified value stack span construction.");
+                    int local = Slot(instructions[i + 3], "stloc");
+                    spanLocals ??= VerifiedSpanLocals(body);
+                    if (!spanLocals.TryGetValue(local, out var localType) || !SameStackValue(localType, element.Type))
+                        throw Invalid("A verified value stack span requires an exact local destination.");
+                    for (int k = i - 3; k <= i + 3; k++)
+                        if (blocks.Contains(instructions[k].Offset))
+                            throw Invalid("Control flow enters a verified stack span construction.");
+                    int charged = AlignValue(size * element.Layout.Size, StackAllocationAlignment);
+                    if (charged > remaining) throw Invalid("Stack allocation exceeds the method byte budget.");
+                    remaining -= charged;
+                    proof.Add(op.Offset);
+                    proof.Add(instructions[i + 2].Offset);
+                    verifiedConstructors.Add(instructions[i + 2].Offset);
+                    i += 2;
+                    continue;
+                }
+                if (hasByRefParameters)
+                    throw Invalid("Unsupported localloc lifetime or uninitialized frame.");
                 if (loops.Any(l => l.Start <= op.Offset && op.Offset <= l.End) ||
                     regions.Any(r => op.Offset >= (r.Kind == ExceptionRegionKind.Filter ? r.FilterOffset : r.HandlerOffset)
                         && op.Offset < r.HandlerOffset + r.HandlerLength))
@@ -122,6 +158,8 @@ public static partial class GameplayCapabilityPolicy
                 proof.Add(instructions[next + 1].Offset);
                 i = next + 1;
             }
+            if (verifiedConstructors.Count != 0)
+                ProveValueSpanLocalUses(instructions, locals, blocks, verifiedConstructors, spanLocals!, metadata.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(EvidenceDecoder, null));
             return proof;
         }
 

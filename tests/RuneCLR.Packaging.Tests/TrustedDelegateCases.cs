@@ -49,6 +49,7 @@ internal static class TrustedDelegateCases
         yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
         yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
         yield return ("Compiler rectangular array initialization preserves the intrinsic policy", RectangularArrayInitializers);
+        yield return ("Fixed value stack spans preserve layout, scope and total budget", FixedValueStackSpans);
         yield return ("Generated locals have a separate bounded signature budget", GeneratedLocalSignatures);
         yield return ("UTF-8 literals get readonly spans sourced from compiler data", StaticByteLiterals);
         yield return ("Managed in, out and ref declarations and calls preserve type and member policy", ManagedByRefSignatures);
@@ -489,6 +490,63 @@ internal static class TrustedDelegateCases
         var code = body + ((image[body] & 3) == 2 ? 1 : ((image[body + 1] >> 4) * 4));
         BinaryPrimitives.WriteInt32LittleEndian(image.AsSpan(code + tokenOffset + 1, 4), MetadataTokens.GetToken(ordinary));
         Reject(() => f.Validate(image, typeTokens: true), "Unsupported metadata token");
+    }
+
+    private static void FixedValueStackSpans()
+    {
+        var runtime = typeof(System.Numerics.Vector3).Assembly;
+        var references = new[] { CoreLib, runtime.Location }.Distinct().ToArray();
+        var allow = new RuleBasedApiAccessPolicy(ApiPolicyDefault.Allow, []);
+        Assembly? Resolve(AssemblyName name) =>
+            new[] { typeof(object).Assembly, runtime }.FirstOrDefault(
+                assembly => string.Equals(assembly.FullName, name.FullName, StringComparison.Ordinal));
+
+        void Validate(byte[] image, Func<AssemblyName, Assembly?>? resolver) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(image, [], Contract, allow, [],
+                true, false, resolver);
+
+        const string template = """
+            using System;
+            using System.Numerics;
+            public struct Sample { public Vector3 Point; public double Weight; }
+            public static class Entry
+            {
+                static double ReadValue(Sample value) => value.Weight;
+                public static double Read(int rounds)
+                {
+                    Sample value = new() { Weight = rounds };
+                    double result = 0;
+                    BEFORE_LOOP
+                    for (int i = 0; i < rounds; ++i)
+                    {
+                        IN_LOOP
+                        values[i] = value;
+                        result += ReadValue(values[i]);
+                    }
+                    return result;
+                }
+            }
+            """;
+
+        byte[] Make(string before, string inside = "") =>
+            Compile("FixedValueStackSpansCase",
+                template.Replace("BEFORE_LOOP", before).Replace("IN_LOOP", inside), references);
+
+        bool supported = OperatingSystem.IsAndroid()
+            ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
+              System.Runtime.InteropServices.Architecture.Arm64
+            : (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
+              System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
+              System.Runtime.InteropServices.Architecture.X64;
+        var valid = Make("Span<Sample> values = stackalloc Sample[2];");
+        if (supported)
+            Validate(valid, Resolve);
+        else
+            Reject(() => Validate(valid, Resolve), "localloc");
+
+        Reject(() => Validate(valid, null), "localloc");
+        Reject(() => Validate(Make("", "Span<Sample> values = stackalloc Sample[2];"), Resolve), "localloc");
+        Reject(() => Validate(Make("Span<Sample> values = stackalloc Sample[400];"), Resolve));
     }
 
     private static void GeneratedLocalSignatures()

@@ -17,14 +17,17 @@ public sealed class TrustedDelegateProvider
     public ImmutableArray<string> DelegateTypeNames { get; }
     internal ImmutableDictionary<string, Definition> Definitions { get; }
     internal ImmutableDictionary<string, ReferenceType> ReferenceTypes { get; }
+    internal ImmutableDictionary<string, StackValueDefinition> StackValues { get; }
 
     private TrustedDelegateProvider(string identity, string hash, ImmutableDictionary<string, Definition> definitions,
-        ImmutableDictionary<string, ReferenceType> referenceTypes)
+        ImmutableDictionary<string, ReferenceType> referenceTypes,
+        ImmutableDictionary<string, StackValueDefinition>? stackValues = null)
     {
         AssemblyIdentity = identity;
         ImageSha256 = hash;
         Definitions = definitions;
         ReferenceTypes = referenceTypes;
+        StackValues = stackValues ?? ImmutableDictionary<string, StackValueDefinition>.Empty;
         DelegateTypeNames = definitions.Keys.Order(StringComparer.Ordinal).ToImmutableArray();
     }
 
@@ -100,7 +103,62 @@ public sealed class TrustedDelegateProvider
             definitions.Add(name, ReadDefinition(reader, handle, decoder, name));
         }
         return new(identity, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), definitions.ToImmutable(),
-            ReadReferenceTypes(reader, decoder));
+            ReadReferenceTypes(reader, decoder), ReadStackValues(reader, decoder));
+    }
+
+    internal sealed record StackValueDefinition(Node BaseType, int Pack, ImmutableArray<Node> Fields);
+
+    internal static ImmutableDictionary<string, StackValueDefinition> ReadStackValues(MetadataReader reader, Decoder decoder)
+    {
+        var result = ImmutableDictionary.CreateBuilder<string, StackValueDefinition>(StringComparer.Ordinal);
+        foreach (var handle in reader.TypeDefinitions)
+        {
+            var type = reader.GetTypeDefinition(handle);
+            if ((type.Attributes & TypeAttributes.LayoutMask) != TypeAttributes.SequentialLayout ||
+                (type.Attributes & TypeAttributes.Sealed) == 0 || type.BaseType.Kind != HandleKind.TypeReference ||
+                type.GetGenericParameters().Count != 0) continue;
+            var parent = decoder.Type(type.BaseType);
+            if (parent.Name != "System.ValueType" || !HasFrameworkIdentity(parent.Assembly)) continue;
+            var layout = type.GetLayout();
+            if (layout.Size != 0 || type.GetCustomAttributes().Any(attribute =>
+                AttributeName(reader, reader.GetCustomAttribute(attribute).Constructor) is
+                    "InlineArrayAttribute" or "IsByRefLikeAttribute"))
+                continue;
+            var fields = ImmutableArray.CreateBuilder<Node>();
+            try
+            {
+                foreach (var fieldHandle in type.GetFields())
+                {
+                    var field = reader.GetFieldDefinition(fieldHandle);
+                    if ((field.Attributes & FieldAttributes.Static) != 0) continue;
+                    BoundedSignature.Check(reader, field.Signature, SignatureKind.Field);
+                    fields.Add(field.DecodeSignature(decoder, null));
+                }
+            }
+            catch (InvalidDataException)
+            {
+                continue;
+            }
+            if (fields.Count != 0)
+                result.Add(decoder.Type(handle).Name, new(parent, layout.PackingSize, fields.ToImmutable()));
+        }
+        return result.ToImmutable();
+
+        static string? AttributeName(MetadataReader reader, EntityHandle constructor)
+        {
+            EntityHandle owner = constructor.Kind switch
+            {
+                HandleKind.MemberReference => reader.GetMemberReference((MemberReferenceHandle)constructor).Parent,
+                HandleKind.MethodDefinition => reader.GetMethodDefinition((MethodDefinitionHandle)constructor).GetDeclaringType(),
+                _ => default
+            };
+            return owner.Kind switch
+            {
+                HandleKind.TypeReference => reader.GetString(reader.GetTypeReference((TypeReferenceHandle)owner).Name),
+                HandleKind.TypeDefinition => reader.GetString(reader.GetTypeDefinition((TypeDefinitionHandle)owner).Name),
+                _ => null
+            };
+        }
     }
 
     internal static bool HasStandardDelegateBase(MetadataReader reader, TypeDefinition type)

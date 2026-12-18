@@ -15,6 +15,7 @@ public static partial class GameplayCapabilityPolicy
 
         private void CollectStaticByteSpanConstructors()
         {
+            CollectVerifiedValueSpanMembers();
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
