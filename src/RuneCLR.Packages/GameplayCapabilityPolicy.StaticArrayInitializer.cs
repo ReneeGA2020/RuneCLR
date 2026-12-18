@@ -13,11 +13,14 @@ public static partial class GameplayCapabilityPolicy
         private bool IsStaticArrayInitializer(byte[] il, int array, int duplicate, int token,
             FieldDefinitionHandle field, HashSet<int> branchTargets, ImmutableArray<ExceptionRegion> regions)
         {
-            // Roslyn emits newarr, dup, ldtoken, call. Keeping the field handle
+            // Roslyn emits newarr or a rectangular array constructor before dup, ldtoken, call. Keeping the field handle
             // within this basic block ensures no other instruction can consume it.
             var call = token + 5;
             if (array < 0 || array + 5 != duplicate || duplicate + 1 != token ||
-                il[array] != 0x8D || il[duplicate] != 0x25 || call > il.Length - 5 || il[call] != 0x28)
+                il[duplicate] != 0x25 || call > il.Length - 5 || il[call] != 0x28)
+                return false;
+            if (il[array] != 0x8D && (il[array] != 0x73 || !IsRectangularArrayInitializerConstructor(
+                MetadataTokens.EntityHandle(BinaryPrimitives.ReadInt32LittleEndian(il.AsSpan(array + 1, 4))))))
                 return false;
             if (branchTargets.Contains(duplicate) || branchTargets.Contains(token) || branchTargets.Contains(call))
                 return false;
@@ -32,6 +35,39 @@ public static partial class GameplayCapabilityPolicy
             return IsArrayInitializerMethod(target) && CompilerDataSize(field) > 0;
 
             bool Interior(long boundary) => boundary > array && boundary < call + 5;
+        }
+
+        private bool IsRectangularArrayInitializerConstructor(EntityHandle target)
+        {
+            if (target.Kind != HandleKind.MemberReference) return false;
+            var method = metadata.GetMemberReference((MemberReferenceHandle)target);
+            if (method.GetKind() != MemberReferenceKind.Method || !metadata.StringComparer.Equals(method.Name, ".ctor") ||
+                method.Parent.Kind != HandleKind.TypeSpecification) return false;
+            var type = metadata.GetTypeSpecification((TypeSpecificationHandle)method.Parent);
+            BoundedSignature.Check(metadata, type.Signature, kind: null);
+            var array = metadata.GetBlobReader(type.Signature);
+            if (array.ReadSignatureTypeCode() != SignatureTypeCode.Array ||
+                array.ReadSignatureTypeCode() is not (SignatureTypeCode.Boolean or SignatureTypeCode.Char or
+                    SignatureTypeCode.SByte or SignatureTypeCode.Byte or
+                    SignatureTypeCode.Int16 or SignatureTypeCode.UInt16 or
+                    SignatureTypeCode.Int32 or SignatureTypeCode.UInt32 or
+                    SignatureTypeCode.Int64 or SignatureTypeCode.UInt64 or
+                    SignatureTypeCode.Single or SignatureTypeCode.Double)) return false;
+            int rank = array.ReadCompressedInteger();
+            if (rank is < 2 or > 32 || array.ReadCompressedInteger() != 0) return false;
+            int lowerBounds = array.ReadCompressedInteger();
+            if (lowerBounds > rank) return false;
+            for (int i = 0; i < lowerBounds; i++)
+                if (array.ReadCompressedSignedInteger() != 0) return false;
+            if (array.RemainingBytes != 0) return false;
+
+            BoundedSignature.Check(metadata, method.Signature, SignatureKind.Method);
+            var signature = metadata.GetBlobReader(method.Signature);
+            if (signature.ReadByte() != 0x20 || signature.ReadCompressedInteger() != rank ||
+                signature.ReadSignatureTypeCode() != SignatureTypeCode.Void) return false;
+            for (int i = 0; i < rank; i++)
+                if (signature.ReadSignatureTypeCode() != SignatureTypeCode.Int32) return false;
+            return signature.RemainingBytes == 0;
         }
 
         private bool IsArrayInitializerMethod(EntityHandle target)

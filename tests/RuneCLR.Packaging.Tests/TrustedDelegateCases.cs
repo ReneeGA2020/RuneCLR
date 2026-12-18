@@ -48,6 +48,7 @@ internal static class TrustedDelegateCases
         yield return ("Standard delegates bind method parameters at each constructing method", StandardDelegateMethodParameters);
         yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
         yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
+        yield return ("Compiler rectangular array initialization preserves the intrinsic policy", RectangularArrayInitializers);
         yield return ("Generated locals have a separate bounded signature budget", GeneratedLocalSignatures);
         yield return ("UTF-8 literals get readonly spans sourced from compiler data", StaticByteLiterals);
         yield return ("Managed in, out and ref declarations and calls preserve type and member policy", ManagedByRefSignatures);
@@ -451,6 +452,43 @@ internal static class TrustedDelegateCases
         var separated = image.ToArray();
         separated[code + tokenOffset - 1] = 0x00;
         Reject(() => f.Validate(separated, typeTokens: true), "Unsupported metadata token");
+    }
+
+    private static void RectangularArrayInitializers()
+    {
+        using var f = new Fixture();
+        var image = f.Author("""
+            public static class Entry
+            {
+                public static int OrdinaryField;
+                public static double Run(int row, int column)
+                {
+                    double[,] rates = { {0.1, 0.2, 0.3}, {0.4, 0.5, 0.6} };
+                    return rates[row, column] + OrdinaryField;
+                }
+            }
+            """);
+        Reject(() => f.Validate(image), "ldtoken");
+        f.Validate(image, typeTokens: true);
+        Reject(() => f.Validate(image, Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-initialize-array", ApiRuleEffect.Exclude,
+                TypeName: "System.Runtime.CompilerServices.RuntimeHelpers", MemberName: "InitializeArray")), typeTokens: true),
+            "deny-initialize-array");
+
+        using var pe = new PEReader(new MemoryStream(image));
+        var reader = pe.GetMetadataReader();
+        var run = reader.MethodDefinitions.Single(h => reader.GetString(reader.GetMethodDefinition(h).Name) == "Run");
+        var ordinary = reader.FieldDefinitions.Single(h => reader.GetString(reader.GetFieldDefinition(h).Name) == "OrdinaryField");
+        var rva = reader.GetMethodDefinition(run).RelativeVirtualAddress;
+        var il = pe.GetMethodBody(rva).GetILBytes()!;
+        var tokenOffset = Array.IndexOf(il, (byte)0xd0);
+        Check.Assert(tokenOffset >= 6 && il[tokenOffset - 6] == 0x73 && il[tokenOffset + 5] == 0x28,
+            "Expected Roslyn's rectangular array initializer");
+        var section = pe.PEHeaders.SectionHeaders.Single(s => rva >= s.VirtualAddress && rva < s.VirtualAddress + s.SizeOfRawData);
+        var body = section.PointerToRawData + rva - section.VirtualAddress;
+        var code = body + ((image[body] & 3) == 2 ? 1 : ((image[body + 1] >> 4) * 4));
+        BinaryPrimitives.WriteInt32LittleEndian(image.AsSpan(code + tokenOffset + 1, 4), MetadataTokens.GetToken(ordinary));
+        Reject(() => f.Validate(image, typeTokens: true), "Unsupported metadata token");
     }
 
     private static void GeneratedLocalSignatures()
