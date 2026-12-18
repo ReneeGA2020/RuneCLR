@@ -3,7 +3,7 @@ using System.Runtime.Loader;
 
 namespace RuneCLR.Packages;
 
-/// <summary>Attaches target checking to a host-owned Required author context.</summary>
+/// <summary>Attaches target checking to a host-owned interpreter-required or protected JIT author context.</summary>
 public sealed class RequiredAuthorReflection : IDisposable
 {
     [ThreadStatic]
@@ -19,6 +19,62 @@ public sealed class RequiredAuthorReflection : IDisposable
     private ReflectionPolicySession? session;
 
     private RequiredAuthorReflection(AssemblyLoadContext context) => this.context = context;
+
+    /// <summary>True only for an active attachment to a runtime-created protected JIT context.
+    /// This is not a per-method execution witness.</summary>
+    public bool IsProtectedJit => context is { } current && IsProtectedContext(current);
+
+    private static bool IsProtectedContext(AssemblyLoadContext current)
+    {
+        var method = typeof(AssemblyLoadContext).GetMethod("RuneCLR_IsProtectedJitV1",
+            BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null);
+        return method is { IsGenericMethod: false } && method.ReturnType == typeof(bool)
+            && method.CreateDelegate<Func<bool>>(current)();
+    }
+
+    /// <summary>Creates an empty controlled author context on a matching desktop runtime.
+    /// Null selects the host's existing interpreter-required path, never an ordinary context.
+    /// Before loading any bytes the host must attach its policy and validate all author images.</summary>
+    public static AssemblyLoadContext? TryCreateProtectedJit(string name,
+        Func<AssemblyLoadContext, AssemblyName, Assembly?> resolver)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(resolver);
+        if (!(OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) || OperatingSystem.IsAndroid()
+            || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64)
+            return null;
+
+        var factory = typeof(AssemblyLoadContext).GetMethod("RuneCLR_CreateProtectedJitV1",
+            BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly, null,
+            [typeof(string), typeof(Func<AssemblyLoadContext, AssemblyName, Assembly?>)], null);
+        if (factory is null) return null;
+        if (!factory.IsPrivate || factory.IsGenericMethod || factory.ReturnType != typeof(AssemblyLoadContext))
+            throw new PlatformNotSupportedException("Invalid protected author factory contract.");
+        try
+        {
+            PrototypeReflectionPolicy.Prepare();
+            PrototypeReflectionPolicy.PrepareOriginScan();
+        }
+        catch (PlatformNotSupportedException)
+        {
+            return null;
+        }
+
+        var create = factory.CreateDelegate<Func<string, Func<AssemblyLoadContext, AssemblyName, Assembly?>, AssemblyLoadContext?>>();
+        var candidate = create(name, resolver);
+        if (candidate is null) return null;
+        try
+        {
+            if (!candidate.IsCollectible || candidate.Assemblies.Any() || !IsProtectedContext(candidate))
+                throw new PlatformNotSupportedException("Invalid protected author context.");
+            return candidate;
+        }
+        catch
+        {
+            if (candidate.IsCollectible) candidate.Unload();
+            throw;
+        }
+    }
 
     /// <summary>Returns null when the host runtime has no active origin scan capability.</summary>
     public static RequiredAuthorReflection? TryAttach(AssemblyLoadContext context, IApiAccessPolicy policy)
@@ -43,6 +99,8 @@ public sealed class RequiredAuthorReflection : IDisposable
         {
             // CoreLib begins checking author origins after the first activation.
             using (owner.session.Activate()) { }
+            if (owner.IsProtectedJit && !owner.TryEnableEnvironmentGuard())
+                throw new PlatformNotSupportedException("The protected author context requires environment guard V1.");
             return owner;
         }
         catch
