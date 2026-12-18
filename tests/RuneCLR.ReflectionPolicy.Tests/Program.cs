@@ -25,6 +25,23 @@ internal static partial class ReflectionPolicyTests
                 Console.WriteLine("REFLECTION_POLICY_STOCK_TESTS PASS");
                 return 0;
             }
+            if (args is ["--protected-jit"])
+            {
+                AppContext.SetSwitch("RuneCLR.EnableReflectionPolicy", true);
+                foreach (bool jit in new[] { true, false, true })
+                {
+                    var weak = ExercisePackagedBridge(guard: true, jit: jit);
+                    for (int i = 0; i < 15 && weak.IsAlive; i++)
+                    {
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                        GC.Collect();
+                    }
+                    Assert(!weak.IsAlive, "The packaged bridge retained a retired context.");
+                    Pass($"Protected JIT={jit} collected");
+                }
+                return 0;
+            }
             if (args is ["--packaged-bridge" or "--environment-guard"])
             {
                 AppContext.SetSwitch("RuneCLR.EnableReflectionPolicy", true);

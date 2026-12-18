@@ -4,6 +4,8 @@ namespace ReflectionPolicy.CompiledLibrary;
 
 public static class ReflectionLibrary
 {
+    public static object? InvokeShared<T>(MethodInfo target, T receiver) where T : class => target.Invoke(receiver, null);
+
     public static object? Call(MethodInfo target, object? receiver, object?[] arguments) => target.Invoke(receiver, arguments);
     public static object Construct(ConstructorInfo target, object?[] arguments) => target.Invoke(arguments);
     public static object? ReadField(FieldInfo target, object? receiver) => target.GetValue(receiver);

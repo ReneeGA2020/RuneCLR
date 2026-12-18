@@ -6,6 +6,8 @@ public static class DispatchEntry
 {
     public static int Runs;
     public static int Virtual() => (int)typeof(DispatchBase).GetMethod(nameof(DispatchBase.Read))!.Invoke(new DispatchChild(), null)!;
+    public static int SharedVirtual() =>
+        (int)ReflectionLibrary.InvokeShared(typeof(DispatchBase).GetMethod(nameof(DispatchBase.Read))!, new DispatchChild())!;
     public static int LibraryVirtual() => (int)ReflectionLibrary.Call(typeof(DispatchBase).GetMethod(nameof(DispatchBase.Read))!, new DispatchChild(), [])!;
     public static int Inherited() => (int)typeof(DispatchBase).GetMethod(nameof(DispatchBase.Read))!.Invoke(new DispatchInherited(), null)!;
     public static int Hidden() => (int)typeof(DispatchBase).GetMethod(nameof(DispatchBase.Read))!.Invoke(new DispatchHidden(), null)!;
