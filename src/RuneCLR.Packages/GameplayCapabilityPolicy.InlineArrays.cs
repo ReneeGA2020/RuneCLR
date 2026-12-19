@@ -246,7 +246,16 @@ public static partial class GameplayCapabilityPolicy
         private bool CheckInlineCaller(MethodDefinition caller, MethodBodyBlock body, List<LookupInstruction> ops,
             Dictionary<int, InlineHelper> helpers, Dictionary<int, int> specs, HashSet<int> used)
         {
-            if (!body.LocalVariablesInitialized || body.LocalSignature.IsNil || !body.ExceptionRegions.IsEmpty) return false;
+            if (!body.LocalVariablesInitialized || body.LocalSignature.IsNil) return false;
+            var exceptionBoundaries = new SortedSet<int>();
+            foreach (var region in body.ExceptionRegions)
+            {
+                if (region.Kind is not (ExceptionRegionKind.Catch or ExceptionRegionKind.Finally)) return false;
+                exceptionBoundaries.Add(region.TryOffset);
+                exceptionBoundaries.Add(checked(region.TryOffset + region.TryLength));
+                exceptionBoundaries.Add(region.HandlerOffset);
+                exceptionBoundaries.Add(checked(region.HandlerOffset + region.HandlerLength));
+            }
             var signature = metadata.GetStandaloneSignature(body.LocalSignature);
             BoundedSignature.Check(metadata, signature.Signature, SignatureKind.LocalVariables);
             var locals = signature.DecodeLocalSignature(EvidenceDecoder, null);
@@ -331,7 +340,7 @@ public static partial class GameplayCapabilityPolicy
                     pos = i;
                     continue;
                 }
-                if (!writable && IsInlineStringConsumer(ops[i], element, out var separator))
+                if (!writable && IsInlineFrameworkConsumer(ops[i], element, out var separator))
                 {
                     if (!ProtectConsumer(start, i, separator)) return false;
                     pos = i;
@@ -361,7 +370,7 @@ public static partial class GameplayCapabilityPolicy
                     {
                         if (!Protect(i, i + 1)) return false;
                     }
-                    else if (writable || !IsInlineStringConsumer(ops[i + 1], element, out var separator) ||
+                    else if (writable || !IsInlineFrameworkConsumer(ops[i + 1], element, out var separator) ||
                         !ProtectConsumer(i, i + 1, separator)) return false;
                     i++;
                     continue;
@@ -495,10 +504,16 @@ public static partial class GameplayCapabilityPolicy
 
             bool Protect(int first, int last)
             {
+                // A handler entry or region exit must never split a sequence that
+                // carries an inline-buffer address or span on the evaluation stack.
+                if (CrossesExceptionBoundary(ops[first].Offset, ops[last].Offset)) return false;
                 for (int i = first; i <= last; i++)
                     if (!consumed.Add(i) || i != first && targets.ContainsKey(ops[i].Offset)) return false;
                 return true;
             }
+
+            bool CrossesExceptionBoundary(int first, int last) => first < last && exceptionBoundaries.Count != 0 &&
+                exceptionBoundaries.GetViewBetween(first + 1, last).Count != 0;
             static bool Address(LookupInstruction op, int index) => op.Name is "ldloca" or "ldloca.s" && op.Value == index;
             static bool SameBuffer(Node b, Node local) => b.Same(local) &&
                 b.DefinitionHandle == local.DefinitionHandle &&
@@ -570,7 +585,7 @@ public static partial class GameplayCapabilityPolicy
             return i + 1 == ops.Count && ops[i].Name == "ret";
         }
 
-        private bool IsInlineElement(Node element) => InlineAccess(element) is not null ||
+        private bool IsInlineElement(Node element) => InlineAccess(element) is not null || IsInlineReference(element) ||
             element.SignatureKind == (byte)SignatureTypeKind.ValueType &&
             element.DefinitionHandle.IsNil && VerifiedRuntimeType(element) is
                 { IsValueType: true, IsByRefLike: false, IsGenericType: false, IsPrimitive: false, IsEnum: false };
@@ -585,6 +600,7 @@ public static partial class GameplayCapabilityPolicy
         private bool ConsumeInlineRead(LookupInstruction op, Node element)
         {
             if (InlineAccess(element) is { } access) return op.Name == access.Load;
+            if (IsInlineReference(element)) return op.Name == "ldind.ref";
             if (op.Name == "ldobj") return SameElement(MetadataTokens.EntityHandle(op.Value), element);
             if (op.Name is not ("call" or "ldfld") || MetadataTokens.EntityHandle(op.Value) is not
                 { Kind: HandleKind.MemberReference } h) return false;

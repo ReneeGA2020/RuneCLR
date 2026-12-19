@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
+using System.Text;
+using System.Text.Json.Nodes;
 using static RuneCLR.Packages.TrustedDelegateProvider;
 
 namespace RuneCLR.Packages;
@@ -40,9 +42,24 @@ public static partial class GameplayCapabilityPolicy
             _ => null
         };
 
-        private static bool InlineAssignable(Node value, Node target) =>
+        private bool InlineAssignable(Node value, Node target) =>
             value.Same(target) && value.DefinitionHandle == target.DefinitionHandle ||
-            InlineNumber(value) is { } kind && kind == InlineNumber(target);
+            InlineNumber(value) is { } kind && kind == InlineNumber(target) ||
+            IsInlineReference(value) && IsInlineReference(target) && Convertible(value, target);
+
+        private bool IsInlineReference(Node type) => type is { Kind: NodeKind.Primitive, Name: "System.Object" or "System.String" } ||
+            type.Kind is NodeKind.SzArray or NodeKind.Array ||
+            type is { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.Class } &&
+            ReferenceDefinition(type) is { IsValueType: false };
+
+        // A typed class reference is used only as a value. Its managed reference
+        // store has the same width and write-barrier requirements as string.
+        private string? InlineStore(Node type) => InlineAccess(type)?.Store ?? (IsInlineReference(type) ? "stind.ref" : null);
+
+        private bool IsInlineTuple(Node type) => type is { Kind: NodeKind.Generic, Children.Length: > 1 } &&
+            VerifiedRuntimeType(type.Children[0]) is { IsValueType: true, Namespace: "System" } definition &&
+            definition.Assembly == typeof(ValueTuple).Assembly &&
+            definition.Name.StartsWith("ValueTuple`", StringComparison.Ordinal);
 
         private static Node? InlineLoad(LookupInstruction op, ImmutableArray<Node> locals, ImmutableArray<Node> arguments)
         {
@@ -77,7 +94,7 @@ public static partial class GameplayCapabilityPolicy
                 {
                     if (alternative >= 0 && op.Offset != join) return false;
                     if (values.Count != 1 || !InlineAssignable(values.Pop(), element)) return false;
-                    return InlineAccess(element) is { } access ? op.Name == access.Store :
+                    return InlineStore(element) is { } store ? op.Name == store :
                         op.Name == "stobj" && SameElement(MetadataTokens.EntityHandle(op.Value), element);
                 }
                 // One forward diamond, with an empty value stack on entry to each
@@ -106,7 +123,7 @@ public static partial class GameplayCapabilityPolicy
                 }
                 if (InlineLoad(op, locals, arguments) is { } value)
                 {
-                    if (InlineAccess(value) is null && !value.Same(element) &&
+                    if (InlineAccess(value) is null && !value.Same(element) && !IsInlineReference(value) && !IsInlineTuple(value) &&
                         !(value.Kind == NodeKind.Named && !value.DefinitionHandle.IsNil &&
                           IsRuntimeType(metadata.GetTypeDefinition(value.DefinitionHandle).BaseType, typeof(object))))
                         return false;
@@ -143,30 +160,75 @@ public static partial class GameplayCapabilityPolicy
                         !values.TryPop(out var temp) || !InlineAssignable(temp, locals[slot])) return false;
                     continue;
                 }
-                // Primitive formatting may spill a value, then address that local.
-                // Keep the address out of the abstract value stack entirely.
-                if (op.Name is "ldloca.s" or "ldloca")
+                // Consume addresses only as immediate formatting receivers. The
+                // inline-buffer destination is never on the modeled value stack.
+                if (op.Name is "ldloca.s" or "ldloca" or "ldflda")
                 {
-                    if ((uint)op.Value >= locals.Length || InlineAccess(locals[op.Value]) is not { } scalar ||
-                        scalar.Type == typeof(string) || i >= ops.Count || ops[i].Name != "call" ||
-                        MetadataTokens.EntityHandle(ops[i++].Value) is not { Kind: HandleKind.MemberReference } token)
-                        return false;
-                    var member = metadata.GetMemberReference((MemberReferenceHandle)token);
-                    if (!IsRuntimeType(member.Parent, scalar.Type) || !metadata.StringComparer.Equals(member.Name, nameof(ToString)) ||
-                        EvidenceDecoder.Method(member.Signature) is not { Header: 0x20, Arity: 0, Parameters: [],
-                            Return: { Kind: NodeKind.Primitive, Name: "System.String" } }) return false;
-                    values.Push(RuntimeType(typeof(string)));
+                    Node receiver;
+                    if (op.Name == "ldflda")
+                    {
+                        if (MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.FieldDefinition } fieldToken) return false;
+                        var field = metadata.GetFieldDefinition((FieldDefinitionHandle)fieldToken);
+                        if ((field.Attributes & FieldAttributes.Static) != 0 || !Receiver(field.GetDeclaringType())) return false;
+                        BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
+                        receiver = field.DecodeSignature(EvidenceDecoder, null);
+                    }
+                    else
+                    {
+                        if ((uint)op.Value >= locals.Length) return false;
+                        receiver = locals[op.Value];
+                    }
+                    if (i < ops.Count && ops[i].Name == "call" && MetadataTokens.EntityHandle(ops[i].Value) is
+                        { Kind: HandleKind.MethodDefinition } getterHandle &&
+                        receiver is { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType,
+                            DefinitionHandle.IsNil: false })
+                    {
+                        var getter = metadata.GetMethodDefinition((MethodDefinitionHandle)getterHandle);
+                        var shape = EvidenceDecoder.Method(getter.Signature);
+                        if (getter.GetDeclaringType() != receiver.DefinitionHandle ||
+                            shape is not { Header: 0x20, Arity: 0, Parameters: [] } ||
+                            !metadata.GetString(getter.Name).StartsWith("get_", StringComparison.Ordinal) ||
+                            !IsInlineElement(shape.Return)) return false;
+                        values.Push(shape.Return);
+                        i++;
+                    }
+                    else
+                    {
+                        if (!ConsumeInlineFormatting(ops, ref i, receiver)) return false;
+                        values.Push(RuntimeType(typeof(string)));
+                    }
                     continue;
                 }
                 if (op.Name == "ldfld")
                 {
-                    if (MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.FieldDefinition } token) return false;
+                    var fieldHandle = MetadataTokens.EntityHandle(op.Value);
+                    if (fieldHandle.Kind == HandleKind.MemberReference)
+                    {
+                        var member = metadata.GetMemberReference((MemberReferenceHandle)fieldHandle);
+                        if (member.GetKind() != MemberReferenceKind.Field || !values.TryPop(out var receiver)) return false;
+                        var owner = EvidenceDecoder.Type(member.Parent);
+                        if (!IsInlineTuple(owner) || !owner.Same(receiver, SameRuntimeType)) return false;
+                        var fieldValue = EvidenceDecoder.Field(member).Substitute(owner.Children.RemoveAt(0));
+                        if (!IsInlineElement(fieldValue)) return false;
+                        values.Push(fieldValue);
+                        continue;
+                    }
+                    if (fieldHandle is not { Kind: HandleKind.FieldDefinition } token) return false;
                     var field = metadata.GetFieldDefinition((FieldDefinitionHandle)token);
                     if ((field.Attributes & FieldAttributes.Static) != 0 || !Receiver(field.GetDeclaringType())) return false;
                     BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
                     var fieldType = field.DecodeSignature(EvidenceDecoder, null);
                     if (InlineAccess(fieldType) is null) return false;
                     values.Push(fieldType);
+                    continue;
+                }
+                if (op.Name == "box")
+                {
+                    var boxed = EvidenceDecoder.Type(MetadataTokens.EntityHandle(op.Value));
+                    if (boxed.Kind != NodeKind.Named || !values.TryPop(out var scalar) || InlineAccess(scalar) is not { } scalarAccess ||
+                        scalarAccess.Type == typeof(string) || !ResolvesRuntimeType(boxed.Assembly, scalarAccess.Type) ||
+                        boxed.Name != scalarAccess.Type.FullName) return false;
+                    values.Push(RuntimeType(typeof(object)));
                     continue;
                 }
                 if (op.Name is not ("call" or "callvirt")) return false;
@@ -183,17 +245,25 @@ public static partial class GameplayCapabilityPolicy
                     }
                     else if (method.Header != 0 || op.Name != "call") return false;
                 }
-                else if (handle.Kind == HandleKind.MemberReference && op.Name == "call")
+                else if (handle.Kind == HandleKind.MemberReference)
                 {
-                    method = EvidenceDecoder.Method(metadata.GetMemberReference((MemberReferenceHandle)handle).Signature);
-                    if (method.Header != 0) return false;
+                    var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+                    method = EvidenceDecoder.Method(member.Signature);
+                    if (method.Header == 0x20)
+                    {
+                        var owner = EvidenceDecoder.Type(member.Parent) with { SignatureKind = (byte)SignatureTypeKind.Class };
+                        if (!method.Parameters.IsEmpty || !values.TryPop(out var receiver) ||
+                            !IsInlineReference(owner) || !InlineAssignable(receiver, owner)) return false;
+                    }
+                    else if (method.Header != 0 || op.Name != "call") return false;
                 }
                 else return false;
-                if (method.Arity != 0 || InlineAccess(method.Return) is null && !method.Return.Same(element)) return false;
+                if (method.Arity != 0 || InlineAccess(method.Return) is null && !method.Return.Same(element) &&
+                    !IsInlineReference(method.Return)) return false;
                 for (int p = method.Parameters.Length - 1; p >= 0; p--)
                 {
                     var parameter = method.Parameters[p];
-                    if (InlineAccess(parameter) is null || !values.TryPop(out var arg) ||
+                    if (InlineAccess(parameter) is null && !IsInlineReference(parameter) || !values.TryPop(out var arg) ||
                         !InlineAssignable(arg, parameter)) return false;
                 }
                 values.Push(method.Return);
@@ -202,6 +272,39 @@ public static partial class GameplayCapabilityPolicy
 
             bool Receiver(TypeDefinitionHandle owner) =>
                 values.TryPop(out var obj) && !owner.IsNil && obj.DefinitionHandle == owner;
+        }
+
+        private bool ConsumeInlineFormatting(List<LookupInstruction> ops, ref int i, Node receiver)
+        {
+            if (i >= ops.Count) return false;
+            Type target;
+            int parameters = 0;
+            string call;
+            if (ops[i].Name == "constrained.")
+            {
+                var type = EvidenceDecoder.Type(MetadataTokens.EntityHandle(ops[i++].Value));
+                if (receiver is not { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType } ||
+                    receiver.Name != type.Name || receiver.Assembly != type.Assembly ||
+                    receiver.DefinitionHandle != type.DefinitionHandle || receiver.DefinitionHandle.IsNil ||
+                    !IsRuntimeType(metadata.GetTypeDefinition(receiver.DefinitionHandle).BaseType, typeof(Enum))) return false;
+                target = typeof(object);
+                call = "callvirt";
+            }
+            else
+            {
+                if (InlineAccess(receiver) is not { } scalar || scalar.Type == typeof(string)) return false;
+                target = scalar.Type;
+                call = "call";
+                if (ops[i].Name == "ldstr") { i++; parameters = 1; }
+            }
+            if (i >= ops.Count || ops[i].Name != call ||
+                MetadataTokens.EntityHandle(ops[i++].Value) is not { Kind: HandleKind.MemberReference } token) return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)token);
+            if (!IsRuntimeType(member.Parent, target) || !metadata.StringComparer.Equals(member.Name, nameof(ToString))) return false;
+            var signature = EvidenceDecoder.Method(member.Signature);
+            return signature is { Header: 0x20, Arity: 0, Return: { Kind: NodeKind.Primitive, Name: "System.String" } } &&
+                signature.Parameters.Length == parameters &&
+                (parameters == 0 || signature.Parameters[0] is { Kind: NodeKind.Primitive, Name: "System.String" });
         }
 
         private static bool ConsumeInlineCondition(string name, Stack<Node> values)
@@ -217,15 +320,38 @@ public static partial class GameplayCapabilityPolicy
 
         // Immediate non-escaping framework consumers. The normal policy still checks
         // every member; neither arbitrary methods taking a span nor ref returns qualify.
-        private bool IsInlineStringConsumer(LookupInstruction op, Node element, out Node? separator)
+        private bool IsInlineFrameworkConsumer(LookupInstruction op, Node element, out Node? separator)
         {
             separator = null;
-            if (op.Name is not ("call" or "newobj") ||
+            if (op.Name is not ("call" or "callvirt" or "newobj") ||
                 MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.MemberReference } h) return false;
             var member = metadata.GetMemberReference((MemberReferenceHandle)h);
-            if (!IsRuntimeType(member.Parent, typeof(string))) return false;
             var m = EvidenceDecoder.Method(member.Signature);
             if (m.Arity != 0 || m.Parameters.IsEmpty || !SpanOf(m.Parameters[^1], element)) return false;
+            if (op.Name == "newobj" && VerifiedRuntimeType(EvidenceDecoder.Type(member.Parent)) == typeof(JsonArray))
+                return m.Header == 0x20 && m.Return is { Kind: NodeKind.Primitive, Name: "System.Void" } &&
+                    m.Parameters.Length == 1 && metadata.StringComparer.Equals(member.Name, ".ctor") &&
+                    element.Name == typeof(JsonNode).FullName && VerifiedRuntimeType(element) == typeof(JsonNode);
+            if (op.Name == "callvirt" && IsRuntimeType(member.Parent, typeof(StringBuilder)))
+            {
+                if (element is not { Kind: NodeKind.Primitive, Name: "System.Object" } || m.Header != 0x20 ||
+                    !IsRuntimeType(m.Return, typeof(StringBuilder)) ||
+                    m.Parameters is not [{ Kind: NodeKind.Primitive, Name: "System.String" } format, _] ||
+                    !metadata.StringComparer.Equals(member.Name, nameof(StringBuilder.AppendFormat))) return false;
+                separator = format;
+                return true;
+            }
+            if (op.Name == "callvirt") return false;
+            if (!IsRuntimeType(member.Parent, typeof(string))) return false;
+            if (op.Name == "call" && m.Header == 0 &&
+                element is { Kind: NodeKind.Primitive, Name: "System.Object" } &&
+                m.Return is { Kind: NodeKind.Primitive, Name: "System.String" } &&
+                m.Parameters is [{ Kind: NodeKind.Primitive, Name: "System.String" } formatString, _] &&
+                metadata.StringComparer.Equals(member.Name, nameof(string.Format)))
+            {
+                separator = formatString;
+                return true;
+            }
             if (op.Name == "newobj")
                 return element is { Kind: NodeKind.Primitive, Name: "System.Char" } &&
                     m.Header == 0x20 && m.Return is { Kind: NodeKind.Primitive, Name: "System.Void" } &&

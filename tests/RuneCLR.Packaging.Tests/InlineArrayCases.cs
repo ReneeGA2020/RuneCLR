@@ -36,18 +36,93 @@ internal static class InlineArrayCases
 
     private static byte[] Compile(string extra = "")
     {
-        var result = SourceCompiler.Compile("InlineStorage", [new("Example.cs", Source + extra)], [typeof(object).Assembly.Location]);
+        var result = SourceCompiler.Compile("InlineStorage", [new("Example.cs", Source + extra)],
+            [typeof(object).Assembly.Location, typeof(System.Text.Json.Nodes.JsonNode).Assembly.Location]);
         Check.Assert(result.Succeeded, string.Join(", ", result.Diagnostics.Select(d => d.Message)));
         return result.Assembly!;
     }
 
     private static void Inspect(byte[] bytes, Policy policy, bool verified = true) =>
         GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(bytes, [], typeof(RuneCLR.IMapScript).Assembly.FullName!,
-            policy, [], true, true, requested => verified && requested.Name == typeof(object).Assembly.GetName().Name
-                ? typeof(object).Assembly : null);
+            policy, [], true, true, requested => verified
+                ? new[] { typeof(object).Assembly, typeof(System.Text.Json.Nodes.JsonNode).Assembly }
+                    .FirstOrDefault(assembly => requested.Name == assembly.GetName().Name)
+                : null);
 
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Inline buffers support JSON construction, boxed arguments and formatting in exception regions", () =>
+        {
+            var image = Compile("""
+                public sealed class Diagnostics
+                {
+                    public enum Phase { Ready }
+                    public float Scale;
+                    public Phase Current;
+
+                    public string Build(string label, (int Count, int Total) stats)
+                    {
+                        try
+                        {
+                            var nodes = new System.Text.Json.Nodes.JsonArray(label, "alpha", "beta", "gamma", "delta");
+                            var text = new System.Text.StringBuilder();
+                            text.AppendFormat("{0} {1} {2} {3} {4}", stats.Count, stats.Total, nodes.Count, 7, label);
+                            return string.Concat(label, ":", Current.ToString(), ":", Scale.ToString("F2"));
+                        }
+                        finally { GC.KeepAlive(label); }
+                    }
+
+                    public static string Format(int n) => string.Format("{0} {1} {2} {3} {4}", n, 2, 3, 4, 5);
+                }
+                """);
+            var policy = new Policy();
+            Inspect(image, policy);
+            Check.Assert(policy.Proven > 0, "Expected proven buffers for managed arguments.");
+            Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(deny: true)));
+        });
+        yield return ("Bounded inline arrays work inside try, catch, and finally", () =>
+        {
+            var image = Compile("""
+                public static class ExceptionRegions
+                {
+                    public static int TryRead(int n)
+                    {
+                        try
+                        {
+                            ReadOnlySpan<int> values = [n, 2];
+                            return values[0];
+                        }
+                        catch (Exception) { return 0; }
+                    }
+
+                    public static int CatchRead(int n)
+                    {
+                        try { throw new Exception(); }
+                        catch (Exception)
+                        {
+                            ReadOnlySpan<int> values = [n, 3];
+                            return values[0];
+                        }
+                    }
+
+                    public static int FinallyRead(int n)
+                    {
+                        int result = 0;
+                        try { result = n; }
+                        finally
+                        {
+                            ReadOnlySpan<int> values = [n, 4];
+                            result += values[0];
+                        }
+                        return result;
+                    }
+                }
+                """);
+            var policy = new Policy();
+            Inspect(image, policy);
+            Check.Assert(policy.Proven > 0, "Expected verified initialization within exception regions.");
+            Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(deny: true)));
+        });
         yield return ("Writable collection expressions and explicit inline arrays preserve bounded local access", () =>
         {
             var image = Compile("""
