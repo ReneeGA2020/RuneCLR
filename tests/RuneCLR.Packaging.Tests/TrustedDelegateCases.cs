@@ -45,6 +45,7 @@ internal static class TrustedDelegateCases
     {
         yield return ("Trusted provider definitions admit generic Task<bool> delegates without loading provider or author", GenericTaskDelegate);
         yield return ("Trusted metadata supports closed generic methods and instance managed handlers", GenericAndInstanceHandlers);
+        yield return ("Compiler zero-based rectangular array signatures are admitted", RectangularArrayDelegateMetadata);
         yield return ("Standard delegates bind method parameters at each constructing method", StandardDelegateMethodParameters);
         yield return ("Closed static delegates check the bound receiver and remaining signature", ClosedStaticMethodGroups);
         yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
@@ -483,6 +484,21 @@ internal static class TrustedDelegateCases
             Reject(() => f.Validate(author, Policy(ApiPolicyDefault.Allow,
                 new ApiRule("deny-array-member", ApiRuleEffect.Exclude, TypeName: "System.Array", MemberName: member))),
                 "deny-array-member");
+    }
+
+    private static void RectangularArrayDelegateMetadata()
+    {
+        var provider = Compile("RectangularArrayProvider", """
+            public delegate int RectangularCallback(int[,] values);
+            public delegate int VectorCallback(int[] values);
+            """, [CoreLib]);
+
+        var rectangular = TrustedDelegateProvider.Create(provider, "RectangularCallback");
+        var vector = TrustedDelegateProvider.Create(provider, "VectorCallback");
+        Check.Assert(rectangular.AssemblyIdentity.StartsWith("RectangularArrayProvider,", StringComparison.Ordinal),
+            "Rectangular array signatures retain their provider identity.");
+        Check.Assert(vector.AssemblyIdentity.StartsWith("RectangularArrayProvider,", StringComparison.Ordinal),
+            "Single-dimensional array signatures remain supported.");
     }
 
     private static void StaticArrayInitializers()

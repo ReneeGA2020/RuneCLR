@@ -485,7 +485,9 @@ public sealed class TrustedDelegateProvider
         public Node GetGenericTypeParameter(object? c, int index) => Leaf(NodeKind.TypeParameter, index.ToString(System.Globalization.CultureInfo.InvariantCulture));
         public Node GetGenericMethodParameter(object? c, int index) => Leaf(NodeKind.MethodParameter, index.ToString(System.Globalization.CultureInfo.InvariantCulture));
         public Node GetSZArrayType(Node t) => new(NodeKind.SzArray, "", "", [t]);
-        public Node GetArrayType(Node t, ArrayShape s) => s.Rank is >= 1 and <= 32 && s.LowerBounds.IsEmpty && s.Sizes.IsEmpty
+        // C# emits explicit zero lower bounds for rectangular arrays such as int[,].
+        public Node GetArrayType(Node t, ArrayShape s) => s.Rank is >= 1 and <= 32 && s.Sizes.IsEmpty
+            && (s.LowerBounds.IsEmpty || (s.Rank > 1 && s.LowerBounds.Length == s.Rank && s.LowerBounds.All(bound => bound == 0)))
             ? new(NodeKind.Array, "[" + new string(',', s.Rank - 1) + "]", "", [t]) : throw Error("Unsupported array bounds.");
         public Node GetByReferenceType(Node t) => new(NodeKind.ByRef, "", "", [t]);
         public Node GetModifiedType(Node m, Node t, bool required)
