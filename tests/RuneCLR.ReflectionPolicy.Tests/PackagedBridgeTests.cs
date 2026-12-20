@@ -37,6 +37,7 @@ internal static partial class ReflectionPolicyTests
             if (guard) Assert(attachment.TryEnableEnvironmentGuard(), "Required environment guard V1 unavailable.");
             var assembly = attachment.LoadOwnedImage(bytes);
             ExercisePropertyOwnership(assembly, bytes, policy, create, Resolve);
+            ExerciseCollectionConstruction(assembly, bytes, policy, create, Resolve);
             if (guard)
             {
                 Assert(!attachment.TryEnableEnvironmentGuard(), "Late enablement must fail.");
@@ -158,15 +159,63 @@ internal static partial class ReflectionPolicyTests
         Pass("owned members reuse successful checks and exclude other author and framework contexts");
     }
 
+    private static void ExerciseCollectionConstruction(Assembly assembly, byte[] bytes, PropertyOwnershipPolicy policy,
+        Func<string, Func<AssemblyLoadContext, AssemblyName, Assembly?>, AssemblyLoadContext> create,
+        Func<AssemblyLoadContext, AssemblyName, Assembly?> resolve)
+    {
+        var entry = assembly.GetType("ReflectionPolicy.Author.CollectionEntry", true)!;
+        var ownType = entry.GetMethod("ItemType")!.CreateDelegate<Func<Type>>()();
+        var list = entry.GetMethod("NewList")!.CreateDelegate<Func<Type, object>>();
+        var dictionary = entry.GetMethod("NewDictionary")!.CreateDelegate<Func<Type, object>>();
+        Assert(list(ownType).GetType().GetGenericArguments()[0] == ownType, "List lost its author type.");
+        Assert(dictionary(ownType).GetType().GetGenericArguments()[1] == ownType, "Dictionary lost its author type.");
+        var nested = typeof(List<>).MakeGenericType(ownType);
+        Assert(list(nested).GetType().GetGenericArguments()[0] == nested, "Nested List lost its type.");
+        var mixed = typeof(Dictionary<,>).MakeGenericType(typeof(string), ownType);
+        _ = list(mixed);
+        Assert(policy.CollectionConstructions == 4, "Expected four verified collection constructions.");
+        Expect<InvalidOperationException>(() => entry.GetMethod("NewCapacity")!.CreateDelegate<Func<object>>()());
+        var frameworkPrivate = typeof(object).Assembly.GetType("System.RuntimeType", throwOnError: true)!;
+        Expect<InvalidOperationException>(() => list(frameworkPrivate));
+        var ordinary = new AssemblyLoadContext("collection-framework-control", isCollectible: true);
+        try
+        {
+            using var stream = new MemoryStream(bytes, false);
+            var foreign = ordinary.LoadFromStream(stream).GetType(ownType.FullName!, true)!;
+            Expect<InvalidOperationException>(() => list(foreign));
+        }
+        finally { ordinary.Unload(); }
+        var other = create("collection-other-author", resolve);
+        try
+        {
+            using var attached = RequiredAuthorReflection.TryAttach(other, policy)
+                ?? throw new InvalidOperationException("Missing collection peer guard.");
+            var foreign = attached.LoadOwnedImage(bytes).GetType(ownType.FullName!, true)!;
+            Expect<InvalidOperationException>(() => dictionary(foreign));
+        }
+        finally { other.Unload(); }
+        Assert(policy.CollectionConstructions == 4, "A foreign or unproved construction acquired evidence.");
+        Pass("closed collections accept local data and reject foreign and unproved constructors");
+    }
     private sealed class PropertyOwnershipPolicy(IApiAccessPolicy inner) : IStableAuthorReflectionPolicy
     {
         public bool EnableAuthorReflectionCache => true;
+        internal int CollectionConstructions { get; private set; }
         internal int OwnedAccesses { get; private set; }
         internal int PublicProperties { get; private set; }
         internal int UnownedAccesses { get; private set; }
 
         public ApiDecision Evaluate(ApiTarget target, ApiOperation operation)
         {
+            if (operation == ApiOperation.Construct && target.TypeName is
+                ("System.Collections.Generic.List`1" or "System.Collections.Generic.Dictionary`2") &&
+                target.RuntimeMember is { DeclaringTypeIsVisible: false })
+            {
+                if (!target.IsAuthorDataCollectionConstruction)
+                    return ApiDecision.Deny("Collection construction requires verified local arguments.");
+                CollectionConstructions++;
+                return ApiDecision.Allow;
+            }
             if (target.TypeName == "ReflectionPolicy.Author.OwnedPropertyDto")
             {
                 if (operation != ApiOperation.Invoke) return ApiDecision.Allow;

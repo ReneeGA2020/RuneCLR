@@ -29,6 +29,10 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
     /// with a compatible author receiver when required. Never set by static admission.</summary>
     public bool IsAuthorOwnedAccess { get; internal init; }
 
+    /// <summary>A public parameterless List or Dictionary constructor with closed data arguments
+    /// verified against this author context. The policy still decides construction.</summary>
+    public bool IsAuthorDataCollectionConstruction { get; internal init; }
+
     /// <summary>Exact trusted System.Runtime MemberRef, including unmodified ECMA signature.
     /// Identifies the reference only. Admission also requires a guarded Required context.</summary>
     public bool IsEnvironmentReadV1 { get; internal init; }

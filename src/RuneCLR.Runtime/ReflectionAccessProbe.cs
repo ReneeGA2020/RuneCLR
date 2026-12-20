@@ -131,6 +131,9 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
         if (!owned || !IsApproved(method, operation))
         {
             var target = Describe(method);
+            if (operation == ApiOperation.Construct && method is ConstructorInfo constructor && instance is null
+                && IsAuthorDataCollectionConstructor(constructor))
+                target = target with { IsAuthorDataCollectionConstruction = true };
             if (sessionOwns is not null && operation == ApiOperation.Invoke)
                 Demand(target, ApiOperation.Reference);
             if (owned && target.RuntimeMember is { DeclaringTypeIsVisible: false, MemberIsPublic: true }
@@ -240,6 +243,33 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
     {
         if (CanReuse)
             Interlocked.Or(ref approvals.GetValue(member, static _ => new Approvals()).Mask, 1 << (int)operation);
+    }
+
+    private bool IsAuthorDataCollectionConstructor(ConstructorInfo constructor)
+    {
+        var type = constructor.DeclaringType!;
+        if (sessionOwns is null || !constructor.IsPublic || constructor.IsStatic ||
+            constructor.GetParameters().Length != 0 || !type.IsConstructedGenericType ||
+            (type.GetGenericTypeDefinition() != typeof(List<>) &&
+                type.GetGenericTypeDefinition() != typeof(Dictionary<,>))) return false;
+        bool authorType = false;
+        return type.GetGenericArguments().All(argument => Check(argument, 0)) && authorType;
+
+        bool Check(Type value, int depth)
+        {
+            if (depth > 32 || value.IsByRefLike || value.IsPointer || value.IsByRef ||
+                value.IsFunctionPointer || value.ContainsGenericParameters || value.Assembly.IsDynamic ||
+                typeof(Delegate).IsAssignableFrom(value)) return false;
+            if (value == typeof(string) || value.IsPrimitive && value != typeof(IntPtr) && value != typeof(UIntPtr))
+                return true;
+            if (value.IsArray) return Check(value.GetElementType()!, depth + 1);
+            if (sessionOwns(value.Assembly)) authorType = true;
+            else if (!value.IsConstructedGenericType ||
+                value.GetGenericTypeDefinition() != typeof(List<>) &&
+                value.GetGenericTypeDefinition() != typeof(Dictionary<,>) &&
+                value.GetGenericTypeDefinition() != typeof(Nullable<>)) return false;
+            return !value.IsGenericType || value.GetGenericArguments().All(argument => Check(argument, depth + 1));
+        }
     }
 
     private bool IsOwnedAccess(MemberInfo member, bool isStatic, object? receiver)
