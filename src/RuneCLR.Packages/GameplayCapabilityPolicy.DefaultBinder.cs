@@ -16,7 +16,7 @@ public static partial class GameplayCapabilityPolicy
 
         private enum LookupValue : byte
         {
-            Unknown, Null, RuntimeType, TypeToken, DefaultBinder, EmptyTypes, IndexTypes, Integer, Zero, String
+            Unknown, Null, RuntimeType, TypeToken, DefaultBinder, EmptyTypes, IndexTypes, Integer, Zero, String, InstanceFlags
         }
 
         private readonly record struct LookupInstruction(int Offset, int End, string Name, OperandType Operand, int Value);
@@ -33,9 +33,13 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
-                if (member.GetKind() == MemberReferenceKind.Method && metadata.StringComparer.Equals(member.Name, "GetProperty")
+                if (member.GetKind() != MemberReferenceKind.Method) continue;
+                bool property = metadata.StringComparer.Equals(member.Name, "GetProperty");
+                if ((property || metadata.StringComparer.Equals(member.Name, "GetConstructor"))
                     && IsRuntimeType(member.Parent, typeof(Type))
-                    && IsLookupSignature(EvidenceDecoder.Method(member.Signature)))
+                    && (property
+                        ? IsLookupSignature(EvidenceDecoder.Method(member.Signature))
+                        : IsConstructorLookupSignature(EvidenceDecoder.Method(member.Signature))))
                     candidates.Add(handle);
             }
             if (candidates.Count == 0) return;
@@ -67,18 +71,23 @@ public static partial class GameplayCapabilityPolicy
                 if (accepted.Contains(token) && !rejected.Contains(token)) provenBinderReferences.Add(handle);
             }
             if (provenBinderReferences.Count == 0) return;
+            // Only property lookups accept Type.DefaultBinder. Constructors require a literal null.
+            bool hasProperty = provenBinderReferences.Any(h =>
+                metadata.StringComparer.Equals(metadata.GetMemberReference(h).Name, "GetProperty"));
+            bool hasConstructor = provenBinderReferences.Any(h =>
+                metadata.StringComparer.Equals(metadata.GetMemberReference(h).Name, "GetConstructor"));
             foreach (var handle in metadata.MemberReferences)
             {
                 var member = metadata.GetMemberReference(handle);
-                if (member.GetKind() == MemberReferenceKind.Method && metadata.StringComparer.Equals(member.Name, "get_DefaultBinder")
+                if (hasProperty && member.GetKind() == MemberReferenceKind.Method && metadata.StringComparer.Equals(member.Name, "get_DefaultBinder")
                     && IsRuntimeType(member.Parent, typeof(Type)) && IsDefaultBinderSignature(EvidenceDecoder.Method(member.Signature)))
                     provenBinderReferences.Add(handle);
             }
 
-            // Permit the two signature-only framework types in images with a proven call.
-            // Their constructors and members still require the ordinary role decision.
+            // Only signature types are marked. Members still require the ordinary role decision.
             foreach (var handle in metadata.TypeReferences)
-                if (IsRuntimeType(handle, typeof(Binder)) || IsRuntimeType(handle, typeof(ParameterModifier)))
+                if (IsRuntimeType(handle, typeof(Binder)) || IsRuntimeType(handle, typeof(ParameterModifier))
+                    || hasConstructor && IsRuntimeType(handle, typeof(ConstructorInfo)))
                     provenBinderSignatureTypes.Add(handle);
         }
 
@@ -104,6 +113,13 @@ public static partial class GameplayCapabilityPolicy
             IsRuntimeType(method.Return, typeof(PropertyInfo)) && IsRuntimeType(flags, typeof(BindingFlags)) &&
             IsRuntimeType(binder, typeof(Binder)) && IsRuntimeType(result, typeof(Type)) &&
             IsRuntimeArray(indexes, typeof(Type)) && IsRuntimeArray(modifiers, typeof(ParameterModifier));
+
+        private bool IsConstructorLookupSignature(MethodShape method) =>
+            method.Header == 0x20 && method.Arity == 0 && method.Parameters is
+                [var flags, var binder, var parameters, var modifiers] &&
+            IsRuntimeType(method.Return, typeof(ConstructorInfo)) && IsRuntimeType(flags, typeof(BindingFlags)) &&
+            IsRuntimeType(binder, typeof(Binder)) && IsRuntimeArray(parameters, typeof(Type)) &&
+            IsRuntimeArray(modifiers, typeof(ParameterModifier));
 
         private bool IsDefaultBinderSignature(MethodShape signature) =>
             signature.Header == 0 && signature.Arity == 0 && signature.Parameters.IsEmpty && IsRuntimeType(signature.Return, typeof(Binder));
@@ -262,7 +278,7 @@ public static partial class GameplayCapabilityPolicy
                 var region = LookupRegion(cleanup, offset);
                 if (arrays.TryGetValue(offset, out var initialized))
                 {
-                    if (state.Stack.Count == 0 || state.Stack[^1] != LookupValue.Integer ||
+                    if (state.Stack.Count == 0 || state.Stack[^1] is not (LookupValue.Integer or LookupValue.InstanceFlags) ||
                         state.Stack.Count + 3 > body.MaxStack) return false;
                     state.Stack[^1] = LookupValue.IndexTypes;
                     if (!Follow(initialized, state, fallthrough: true)) return false;
@@ -335,7 +351,8 @@ public static partial class GameplayCapabilityPolicy
             left == right ? left : (left, right) switch
             {
                 (LookupValue.Null, LookupValue.DefaultBinder) or (LookupValue.DefaultBinder, LookupValue.Null) => LookupValue.DefaultBinder,
-                (LookupValue.Zero, LookupValue.Integer) or (LookupValue.Integer, LookupValue.Zero) => LookupValue.Integer,
+                (LookupValue.Zero or LookupValue.Integer or LookupValue.InstanceFlags,
+                    LookupValue.Zero or LookupValue.Integer or LookupValue.InstanceFlags) => LookupValue.Integer,
                 (LookupValue.EmptyTypes, LookupValue.IndexTypes) or (LookupValue.IndexTypes, LookupValue.EmptyTypes) => LookupValue.IndexTypes,
                 _ => LookupValue.Unknown,
             };
@@ -354,7 +371,13 @@ public static partial class GameplayCapabilityPolicy
                 case "ldarg": case "ldarg.s": stack.Add(LookupValue.Unknown); return true;
                 case "ldc.i4.0": stack.Add(LookupValue.Zero); return true;
                 case "ldc.i4": case "ldc.i4.s":
-                    stack.Add(value == 0 ? LookupValue.Zero : LookupValue.Integer); return true;
+                    stack.Add(value switch
+                    {
+                        0 => LookupValue.Zero,
+                        (int)(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance) => LookupValue.InstanceFlags,
+                        _ => LookupValue.Integer
+                    });
+                    return true;
                 case "ldc.i4.m1": case "ldc.i4.1": case "ldc.i4.2": case "ldc.i4.3":
                 case "ldc.i4.4": case "ldc.i4.5": case "ldc.i4.6": case "ldc.i4.7": case "ldc.i4.8":
                     stack.Add(LookupValue.Integer); return true;
@@ -385,15 +408,6 @@ public static partial class GameplayCapabilityPolicy
                 case "newobj":
                     return ApplyLookupCall(MetadataTokens.EntityHandle(value), state, false, construct: true);
                 case "call": case "callvirt":
-                    if (guarded)
-                    {
-                        if (stack.Count < 7 || stack[^7] != LookupValue.RuntimeType ||
-                            stack[^6] is not (LookupValue.String or LookupValue.Null) ||
-                            stack[^5] is not (LookupValue.Integer or LookupValue.Zero) ||
-                            stack[^4] is not (LookupValue.Null or LookupValue.DefaultBinder) ||
-                            stack[^3] is not (LookupValue.RuntimeType or LookupValue.Null) ||
-                            stack[^2] is not (LookupValue.EmptyTypes or LookupValue.IndexTypes) || stack[^1] != LookupValue.Null) return false;
-                    }
                     return ApplyLookupCall(MetadataTokens.EntityHandle(value), state, guarded);
             }
             if (name is "ldloc" or "ldloc.s" or "stloc" or "stloc.s")
@@ -468,7 +482,22 @@ public static partial class GameplayCapabilityPolicy
                 signature = EvidenceDecoder.Method(metadata.GetMethodDefinition((MethodDefinitionHandle)target).Signature);
             else return false;
             var consumed = signature.Parameters.Length + (!construct && (signature.Header & 0x20) != 0 ? 1 : 0);
-            if (stack.Count < consumed || guarded && consumed != 7 || (signature.Header & 0x0f) != 0) return false;
+            if (stack.Count < consumed || (signature.Header & 0x0f) != 0) return false;
+            if (guarded)
+            {
+                // Candidate selection already verified the exact runtime method and signature.
+                if (consumed is not (5 or 7) || stack[^consumed] != LookupValue.RuntimeType ||
+                    stack[^2] is not (LookupValue.EmptyTypes or LookupValue.IndexTypes) || stack[^1] != LookupValue.Null)
+                    return false;
+                if (consumed == 5)
+                {
+                    if (stack[^4] != LookupValue.InstanceFlags || stack[^3] != LookupValue.Null) return false;
+                }
+                else if (stack[^6] is not (LookupValue.String or LookupValue.Null) ||
+                    stack[^5] is not (LookupValue.Integer or LookupValue.Zero or LookupValue.InstanceFlags) ||
+                    stack[^4] is not (LookupValue.Null or LookupValue.DefaultBinder) ||
+                    stack[^3] is not (LookupValue.RuntimeType or LookupValue.Null)) return false;
+            }
             if (!guarded && (construct || result == LookupValue.Unknown)) ForgetIndexTypes(state);
             stack.RemoveRange(stack.Count - consumed, consumed);
             if (construct || signature.Return is not { Kind: NodeKind.Primitive, Name: "System.Void" })
