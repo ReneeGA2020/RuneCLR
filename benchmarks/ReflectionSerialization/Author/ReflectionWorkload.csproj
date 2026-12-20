@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>ReflectionWorkload</AssemblyName>
+  </PropertyGroup>
+</Project>

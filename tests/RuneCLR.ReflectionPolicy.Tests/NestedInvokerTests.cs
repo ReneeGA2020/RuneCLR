@@ -21,12 +21,23 @@ internal static partial class ReflectionPolicyTests
     {
         internal string? Block;
         internal bool Throw;
+        internal bool CompactOnInvoke;
         internal int Invocations;
 
         public ApiDecision Evaluate(ApiTarget target, ApiOperation operation)
         {
             if (Throw) throw new InvalidOperationException("invoker callback failed");
-            if (operation == ApiOperation.Invoke) Invocations++;
+            if (operation == ApiOperation.Invoke)
+            {
+                Invocations++;
+                if (CompactOnInvoke)
+                {
+                    // The remaining actual owners must survive relocation before
+                    // the outer callback, independently of the ambient scope.
+                    CompactOnInvoke = false;
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+                }
+            }
             if (Block is not null && target.TypeName == Block &&
                 (Block != typeof(InvokerOverride).FullName || operation == ApiOperation.Invoke))
                 return ApiDecision.Deny("blocked " + Block);
@@ -64,7 +75,7 @@ internal static partial class ReflectionPolicyTests
         }
 
         var outer = new InvokerPolicy();
-        var inner = new InvokerPolicy();
+        var inner = new InvokerPolicy { CompactOnInvoke = true };
         var ambient = new InvokerPolicy();
         var (first, firstOwner, enterFirst) = Attach(outerJit, outer);
         try

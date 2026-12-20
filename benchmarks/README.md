@@ -1,5 +1,8 @@
 # Local interpreter performance comparison
 
+The [restricted reflection fixture](ReflectionSerialization/README.md) exercises
+non-Emit JSON reads and round trips in a collectible author context.
+
 These standalone projects are intentionally outside `RuneCLR.slnx`. The kernel
 host compares warmed gameplay workloads; the session host exercises the actual
 collectible MapRunner path. See [the Lua/V8 experiment](../docs/performance-experiment.md)
