@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using RuneCLR.Packages;
 
 #if RUNECLR_PACKAGES_REFLECTION
@@ -46,7 +47,7 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
     internal void DemandConstruction(ConstructorInfo constructor, object? instance, object?[]? arguments)
     {
         ArgumentNullException.ThrowIfNull(constructor);
-        DemandMethod(constructor, ApiOperation.Construct, null);
+        DemandMethod(constructor, ApiOperation.Construct, instance);
         if (instance is not null)
         {
             if (!constructor.DeclaringType!.IsInstanceOfType(instance))
@@ -123,25 +124,27 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
     private void DemandMethod(MethodBase method, ApiOperation operation, object? instance,
         bool runtimeDispatch = false, bool declaration = false)
     {
-        var target = Describe(method);
-        if (sessionOwns is not null && operation == ApiOperation.Invoke)
-            Demand(target, ApiOperation.Reference);
-        if (operation == ApiOperation.Invoke && target.IsSessionCode
-            && target.RuntimeMember is { DeclaringTypeIsVisible: false, MemberIsPublic: true }
-            && method is MethodInfo { IsStatic: false } accessor && instance is not null
-            && accessor.DeclaringType!.IsInstanceOfType(instance)
-            && sessionOwns?.Invoke(instance.GetType().Assembly) == true
-            && IsDeclaredPropertyAccessor(accessor))
-            target = target with { IsSessionOwnedPropertyAccess = true };
-        Demand(target, operation);
+        RequireRuntimeMetadata(method);
         if (method.ContainsGenericParameters || method.IsAbstract && !declaration || method.IsStatic && method is ConstructorInfo)
             throw Refuse("Open, abstract or static-constructor invocation is unsupported by this probe.");
-        DemandSignature(method);
+        var owned = IsOwnedAccess(method, method.IsStatic, instance);
+        if (!owned || !IsApproved(method, operation))
+        {
+            var target = Describe(method);
+            if (sessionOwns is not null && operation == ApiOperation.Invoke)
+                Demand(target, ApiOperation.Reference);
+            if (owned && target.RuntimeMember is { DeclaringTypeIsVisible: false, MemberIsPublic: true }
+                && method is MethodInfo { IsStatic: false } accessor && IsDeclaredPropertyAccessor(accessor))
+                target = target with { IsSessionOwnedPropertyAccess = true };
+            Demand(owned ? target with { IsAuthorOwnedAccess = true } : target, operation);
+            DemandSignature(method);
+            if (owned && CanReuseSignature(method)) Remember(method, operation);
+        }
         if (!method.IsStatic && method is not ConstructorInfo)
         {
             if (instance is null || !method.DeclaringType!.IsInstanceOfType(instance))
                 throw Refuse("The invocation requires a compatible receiver.");
-            DemandType(instance.GetType());
+            if (!owned || !CanReuse || instance.GetType() != method.DeclaringType) DemandType(instance.GetType());
             // A runtime bridge must resolve actual dispatch. Do not check a base method then execute an unchecked override.
             if (!runtimeDispatch && method.IsVirtual && !method.IsFinal && instance.GetType() != method.DeclaringType)
                 throw Refuse("Polymorphic reflection dispatch is unsupported by this probe.");
@@ -177,14 +180,22 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
     private void DemandField(FieldInfo field, ApiOperation operation, object? instance)
     {
         ArgumentNullException.ThrowIfNull(field);
-        Demand(Describe(field), operation);
-        DemandType(field.DeclaringType!);
-        DemandType(field.FieldType);
+        RequireRuntimeMetadata(field);
+        var owned = IsOwnedAccess(field, field.IsStatic, instance);
+        if (!owned || !IsApproved(field, operation))
+        {
+            var target = Describe(field);
+            Demand(owned ? target with { IsAuthorOwnedAccess = true } : target, operation);
+            DemandType(field.DeclaringType!);
+            DemandType(field.FieldType);
+            if (owned && CanReuse && IsDataType(field.DeclaringType!) && IsDataType(field.FieldType))
+                Remember(field, operation);
+        }
         if (!field.IsStatic)
         {
             if (instance is null || !field.DeclaringType!.IsInstanceOfType(instance))
                 throw Refuse("The field requires a compatible receiver.");
-            DemandType(instance.GetType());
+            if (!owned || !CanReuse || instance.GetType() != field.DeclaringType) DemandType(instance.GetType());
         }
     }
 
@@ -207,13 +218,62 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
             DemandType(type.GetElementType()!);
             return;
         }
+        if (IsApproved(type, ApiOperation.Reference)) return;
         Demand(Describe(type), ApiOperation.Reference);
         if (type.IsGenericType)
             foreach (var argument in type.GetGenericArguments()) DemandType(argument);
+        if (CanReuse && IsDataType(type)) Remember(type, ApiOperation.Reference);
     }
 
-    // Per probe, weak keys. No receiver, ownership decision or authorization is cached.
-    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<MemberInfo, ApiTarget> descriptions = new();
+    // Weak keys are the exact closed runtime members, never names or tokens. The table
+    // lives only in this attachment. The bridge still checks origin and dispatch on every call.
+    private sealed class Approvals { internal int Mask; }
+    private readonly ConditionalWeakTable<MemberInfo, Approvals> approvals = new();
+    private bool CanReuse => sessionOwns is not null
+        && policy is IStableAuthorReflectionPolicy { EnableAuthorReflectionCache: true };
+
+    private bool IsApproved(MemberInfo member, ApiOperation operation) =>
+        CanReuse && approvals.TryGetValue(member, out var entry)
+        && (Volatile.Read(ref entry.Mask) & (1 << (int)operation)) != 0;
+
+    private void Remember(MemberInfo member, ApiOperation operation)
+    {
+        if (CanReuse)
+            Interlocked.Or(ref approvals.GetValue(member, static _ => new Approvals()).Mask, 1 << (int)operation);
+    }
+
+    private bool IsOwnedAccess(MemberInfo member, bool isStatic, object? receiver)
+    {
+        if (sessionOwns is null || member.DeclaringType is not { } type ||
+            type.Assembly.IsDynamic || !sessionOwns(type.Assembly))
+            return false;
+        if (isStatic || member is ConstructorInfo && receiver is null) return true;
+        return receiver is not null && type.IsInstanceOfType(receiver) && sessionOwns(receiver.GetType().Assembly);
+    }
+
+    private bool IsDataType(Type type)
+    {
+        if (type == typeof(void) || type == typeof(string) || type.IsPrimitive) return true;
+        if (type.IsArray) return IsDataType(type.GetElementType()!);
+        if (type.Assembly.IsDynamic || typeof(Delegate).IsAssignableFrom(type)) return false;
+        if (sessionOwns?.Invoke(type.Assembly) != true)
+        {
+            if (!type.IsConstructedGenericType) return false;
+            var definition = type.GetGenericTypeDefinition();
+            if (definition != typeof(List<>) && definition != typeof(Dictionary<,>) &&
+                definition != typeof(Nullable<>)) return false;
+        }
+        return !type.IsGenericType || type.GetGenericArguments().All(IsDataType);
+    }
+
+    private bool CanReuseSignature(MethodBase method) =>
+        CanReuse && IsDataType(method.DeclaringType!)
+        && (method is not MethodInfo info || IsDataType(info.ReturnType))
+        && (!method.IsGenericMethod || method.GetGenericArguments().All(IsDataType))
+        && method.GetParameters().All(parameter => IsDataType(parameter.ParameterType));
+
+    // The description table contains only immutable facts. Ownership is resolved on each use.
+    private readonly ConditionalWeakTable<MemberInfo, ApiTarget> descriptions = new();
 
     private ApiTarget Describe(MemberInfo member)
     {
@@ -229,10 +289,15 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
             result with { IsSessionCode = sessionOwns((member as Type ?? member.DeclaringType!).Assembly) };
     }
 
-    private static ApiTarget DescribeMetadata(MemberInfo member)
+    private static void RequireRuntimeMetadata(MemberInfo member)
     {
         if (member.GetType().Assembly != typeof(object).Assembly || member is TypeDelegator)
             throw Refuse("Only runtime reflection metadata is supported by this probe.");
+    }
+
+    private static ApiTarget DescribeMetadata(MemberInfo member)
+    {
+        RequireRuntimeMetadata(member);
         var type = member as Type ?? member.DeclaringType ?? throw Refuse("Global members are unsupported by this probe.");
         if (type.IsConstructedGenericType) type = type.GetGenericTypeDefinition();
         var identity = type.Assembly.GetName().FullName!;

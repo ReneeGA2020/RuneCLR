@@ -25,6 +25,10 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
     /// This describes the operation and grants no access by itself.</summary>
     public bool IsSessionOwnedPropertyAccess { get; internal init; }
 
+    /// <summary>Resolved invocation, construction or field access on an author declaration
+    /// with a compatible author receiver when required. Never set by static admission.</summary>
+    public bool IsAuthorOwnedAccess { get; internal init; }
+
     /// <summary>Exact trusted System.Runtime MemberRef, including unmodified ECMA signature.
     /// Identifies the reference only. Admission also requires a guarded Required context.</summary>
     public bool IsEnvironmentReadV1 { get; internal init; }
@@ -56,4 +60,12 @@ public readonly record struct ApiDecision(bool Allowed, string? Reason)
 public interface IApiAccessPolicy
 {
     ApiDecision Evaluate(ApiTarget target, ApiOperation operation);
+}
+
+/// <summary>Opt-in for policies fixed for the lifetime of a RequiredAuthorReflection attachment.
+/// Allows reuse of successful decisions on exact author members and their data types.
+/// A policy that can change its decisions must not implement this contract.</summary>
+public interface IStableAuthorReflectionPolicy : IApiAccessPolicy
+{
+    bool EnableAuthorReflectionCache { get; }
 }

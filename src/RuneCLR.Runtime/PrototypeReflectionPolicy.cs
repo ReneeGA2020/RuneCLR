@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using RuneCLR.Packages;
 
@@ -17,7 +18,8 @@ public
 #endif
 static class PrototypeReflectionPolicy
 {
-    // Only the fixed CoreLib entry is cached, never a policy, session or author metadata.
+    // Keep the author classification through retirement without retaining a collectible context.
+    private static readonly ConditionalWeakTable<AssemblyLoadContext, object> AuthorContexts = new();
     private static readonly Lazy<Func<Action<MemberInfo, object?, object?[]?, int>, IDisposable>> Entry = new(Bind);
     private delegate IDisposable CreateSession(Action<MemberInfo, object?, object?[]?, int> check,
         AssemblyLoadContext context, Action<byte[], string?> admit, out Func<IDisposable> activate);
@@ -78,13 +80,22 @@ static class PrototypeReflectionPolicy
     {
         ArgumentNullException.ThrowIfNull(policy);
         var session = SessionEntry.Value(Checker(policy, context), context, admit, out var activate);
+        AuthorContexts.GetValue(context, static _ => new object());
         return new ReflectionPolicySession(session, activate);
     }
 
     private static Action<MemberInfo, object?, object?[]?, int> Checker(IApiAccessPolicy policy, AssemblyLoadContext? context = null)
     {
-        var probe = context is null ? new ReflectionAccessProbe(policy) :
-            new ReflectionAccessProbe(policy, assembly => AssemblyLoadContext.GetLoadContext(assembly) == context);
+        bool Owns(Assembly assembly)
+        {
+            var owner = AssemblyLoadContext.GetLoadContext(assembly);
+            if (ReferenceEquals(owner, context)) return true;
+            if (owner is { IsCollectible: true } && AuthorContexts.TryGetValue(owner, out _))
+                throw new InvalidOperationException("Reflection access: target belongs to another author context.");
+            return false;
+        }
+
+        var probe = context is null ? new ReflectionAccessProbe(policy) : new ReflectionAccessProbe(policy, Owns);
         return (member, receiver, arguments, operation) =>
         {
             // Wire IDs are independent of the public ApiOperation enum's ordinal values.
