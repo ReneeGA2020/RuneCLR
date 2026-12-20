@@ -26,6 +26,7 @@ internal static class ApiRuleCases
     public static IEnumerable<(string Name, Action Run)> Cases()
     {
         yield return ("Default allow and default deny apply when no rule matches", Defaults);
+        yield return ("Parsed assembly names do not cache shape, operation or ownership", ReusedIdentity);
         yield return ("Assembly selectors match a simple name or one complete identity", AssemblySelectors);
         yield return ("Namespace selectors honor exact boundaries and optional subtrees", NamespaceSelectors);
         yield return ("Nested type names are compared to the declaring type, not the namespace", NestedTypes);
@@ -133,6 +134,20 @@ internal static class ApiRuleCases
 
     private static bool Allowed(IApiAccessPolicy policy, ApiTarget target, ApiOperation operation = ApiOperation.Reference) =>
         policy.Evaluate(target, operation).Allowed;
+
+    private static void ReusedIdentity()
+    {
+        var strict = Policy();
+        var loose = Policy(ApiPolicyDefault.Allow);
+        var target = TypeTarget(GameApi, "Game.Api.Info");
+        Check.Assert(!Allowed(strict, target), "Unexpected default allow.");
+        Check.Assert(Allowed(strict, target with { IsSessionCode = true }), "Session ownership was lost.");
+        Check.Assert(!Allowed(strict, target), "Session ownership escaped its target.");
+        Check.Assert(Allowed(loose, target), "Unexpected default deny.");
+        Check.Assert(!Allowed(loose, target, ApiOperation.Invoke), "Invocation on a type was accepted.");
+        Check.Assert(!Allowed(loose, target with { MemberName = "bad" }), "Malformed shape was accepted.");
+        Check.Assert(!Allowed(loose, target with { AssemblyIdentity = "GameApi" }), "Partial identity was accepted.");
+    }
 
     private static void Rejects(Action action)
     {

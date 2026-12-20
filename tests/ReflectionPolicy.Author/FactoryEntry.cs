@@ -5,6 +5,9 @@ namespace ReflectionPolicy.Author;
 
 public static class FactoryEntry
 {
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    public static void CallThrough(Action next) => next();
+
     public static int Runs;
     public static int StaticRuns;
     private static MethodInvoker[] methods = [];

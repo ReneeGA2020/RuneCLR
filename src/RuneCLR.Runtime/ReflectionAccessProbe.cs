@@ -212,7 +212,24 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
             foreach (var argument in type.GetGenericArguments()) DemandType(argument);
     }
 
+    // Per probe, weak keys. No receiver, ownership decision or authorization is cached.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<MemberInfo, ApiTarget> descriptions = new();
+
     private ApiTarget Describe(MemberInfo member)
+    {
+        // Cache only immutable, non-dynamic runtime metadata used by the session bridge.
+        if (sessionOwns is not null && member.GetType().Assembly == typeof(object).Assembly &&
+            member is not TypeDelegator && member is Type or MethodBase && !member.Module.Assembly.IsDynamic)
+        {
+            var description = descriptions.GetValue(member, static key => DescribeMetadata(key));
+            return description with { IsSessionCode = sessionOwns((member as Type ?? member.DeclaringType!).Assembly) };
+        }
+        var result = DescribeMetadata(member);
+        return sessionOwns is null ? result :
+            result with { IsSessionCode = sessionOwns((member as Type ?? member.DeclaringType!).Assembly) };
+    }
+
+    private static ApiTarget DescribeMetadata(MemberInfo member)
     {
         if (member.GetType().Assembly != typeof(object).Assembly || member is TypeDelegator)
             throw Refuse("Only runtime reflection metadata is supported by this probe.");
@@ -236,7 +253,6 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
         };
         return target with
         {
-            IsSessionCode = sessionOwns?.Invoke(type.Assembly) == true,
             RuntimeMember = new(member.Module.ModuleVersionId, member.MetadataToken,
                 (member as Type ?? member.DeclaringType!).IsVisible, memberIsPublic)
         };

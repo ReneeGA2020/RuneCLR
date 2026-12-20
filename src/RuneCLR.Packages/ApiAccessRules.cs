@@ -74,6 +74,12 @@ public sealed class RuleBasedApiAccessPolicy : IApiAccessPolicy
         var shape = ValidateTarget(target, operation);
         if (shape is not null) return ApiDecision.Deny(shape);
 
+        // Keep all shape/operation checks above. An empty rule set has no
+        // winner or reachable strict descendant, so no scratch list is needed.
+        if (_rules.IsEmpty)
+            return target.IsSessionCode || _defaultDecision == ApiPolicyDefault.Allow
+                ? ApiDecision.Allow : ApiDecision.Deny("The configured default denies this target.");
+
         Snapshot? winner = null;
         var winnerKey = default(Specificity);
         var topExcludes = new List<Snapshot>();
@@ -396,10 +402,21 @@ public sealed class RuleBasedApiAccessPolicy : IApiAccessPolicy
         return false;
     }
 
-    private static string? ValidateTarget(ApiTarget target, ApiOperation operation)
+    // Only successful assembly-name syntax parses on immutable string objects.
+    // No rule result, target shape, ownership, member or operation is remembered.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<string, object> parsedNames = new();
+    private bool IsCompleteIdentity(string identity)
+    {
+        if (parsedNames.TryGetValue(identity, out _)) return true;
+        if (ParseFullIdentity(identity) is null) return false;
+        parsedNames.GetValue(identity, static _ => new object());
+        return true;
+    }
+
+    private string? ValidateTarget(ApiTarget target, ApiOperation operation)
     {
         if (string.IsNullOrWhiteSpace(target.AssemblyIdentity)) return "A target assembly identity is required.";
-        if (ParseFullIdentity(target.AssemblyIdentity) is null)
+        if (!IsCompleteIdentity(target.AssemblyIdentity))
             return "A target requires a complete assembly identity (name, version, culture and public key token).";
 
         switch (target.Kind)

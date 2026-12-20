@@ -40,6 +40,18 @@ internal static partial class ReflectionPolicyTests
                     Assert(!weak.IsAlive, "The packaged bridge retained a retired context.");
                     Pass($"Protected JIT={jit} collected");
                 }
+                foreach (bool outerJit in new[] { true, false })
+                {
+                    var owners = ExerciseNestedInvokers(outerJit);
+                    for (int i = 0; i < 15 && owners.Any(owner => owner.IsAlive); i++)
+                    {
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                        GC.Collect();
+                    }
+                    Assert(owners.All(owner => !owner.IsAlive), "Nested invokers retained an author context.");
+                    Pass($"Nested invokers enforce both owners and collect (outer JIT={outerJit})");
+                }
                 return 0;
             }
             if (args is ["--packaged-bridge" or "--environment-guard"])
