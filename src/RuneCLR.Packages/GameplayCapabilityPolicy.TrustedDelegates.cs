@@ -85,7 +85,13 @@ public static partial class GameplayCapabilityPolicy
         private readonly HashSet<MethodDefinitionHandle> ownedDelegateConstructors = new();
         private readonly Func<AssemblyName, Assembly?>? resolveVerifiedRuntime;
         private readonly Dictionary<string, Definition> runtimeDelegates = new(StringComparer.Ordinal);
-        private Decoder EvidenceDecoder => new(metadata, ownIdentity);
+        private Decoder EvidenceDecoder => new(metadata, ownIdentity, signatureWork);
+
+        private ImmutableArray<Node> DecodeEvidenceLocals(StandaloneSignature signature)
+        {
+            CheckEncodedSignature(signature.Signature, SignatureKind.LocalVariables);
+            return signature.DecodeLocalSignature(EvidenceDecoder, null);
+        }
 
         private void CollectOwnedDelegateDefinitions(HashSet<int> constructors)
         {

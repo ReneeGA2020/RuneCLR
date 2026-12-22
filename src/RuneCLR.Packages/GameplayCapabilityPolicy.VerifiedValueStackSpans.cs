@@ -44,7 +44,7 @@ public static partial class GameplayCapabilityPolicy
         {
             if (body.LocalSignature.IsNil) return [];
             var sig = metadata.GetStandaloneSignature(body.LocalSignature);
-            var nodes = sig.DecodeLocalSignature(EvidenceDecoder, null);
+            var nodes = DecodeEvidenceLocals(sig);
             return nodes.Select((node, i) => (node, i))
                 .Where(x => x.node.Kind == NodeKind.Generic && x.node.Children.Length == 2 &&
                     VerifiedRuntimeType(x.node.Children[0]) == typeof(Span<>) &&

@@ -44,7 +44,7 @@ public static partial class GameplayCapabilityPolicy
             if (method.GetKind() != MemberReferenceKind.Method || !metadata.StringComparer.Equals(method.Name, ".ctor") ||
                 method.Parent.Kind != HandleKind.TypeSpecification) return false;
             var type = metadata.GetTypeSpecification((TypeSpecificationHandle)method.Parent);
-            BoundedSignature.Check(metadata, type.Signature, kind: null);
+            CheckEncodedSignature(type.Signature, kind: null);
             var array = metadata.GetBlobReader(type.Signature);
             if (array.ReadSignatureTypeCode() != SignatureTypeCode.Array ||
                 array.ReadSignatureTypeCode() is not (SignatureTypeCode.Boolean or SignatureTypeCode.Char or
@@ -61,7 +61,7 @@ public static partial class GameplayCapabilityPolicy
                 if (array.ReadCompressedSignedInteger() != 0) return false;
             if (array.RemainingBytes != 0) return false;
 
-            BoundedSignature.Check(metadata, method.Signature, SignatureKind.Method);
+            CheckEncodedSignature(method.Signature, SignatureKind.Method);
             var signature = metadata.GetBlobReader(method.Signature);
             if (signature.ReadByte() != 0x20 || signature.ReadCompressedInteger() != rank ||
                 signature.ReadSignatureTypeCode() != SignatureTypeCode.Void) return false;

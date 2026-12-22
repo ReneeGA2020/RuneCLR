@@ -159,7 +159,7 @@ public static partial class GameplayCapabilityPolicy
                 i = next + 1;
             }
             if (verifiedConstructors.Count != 0)
-                ProveValueSpanLocalUses(instructions, locals, blocks, verifiedConstructors, spanLocals!, metadata.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(EvidenceDecoder, null));
+                ProveValueSpanLocalUses(instructions, locals, blocks, verifiedConstructors, spanLocals!, DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature)));
             return proof;
         }
 
@@ -266,7 +266,7 @@ public static partial class GameplayCapabilityPolicy
                 !IsInlineItem(member, EvidenceDecoder.Method(member.Signature), writable: false) ||
                 body.LocalSignature.IsNil)
                 return false;
-            var locals = metadata.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(EvidenceDecoder, null);
+            var locals = DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature));
             int local = ops[start + 3].Value;
             if (local >= locals.Length || !SpanOf(locals[local], element))
                 return false;

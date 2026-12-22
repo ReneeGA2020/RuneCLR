@@ -196,7 +196,7 @@ public static partial class GameplayCapabilityPolicy
                         if (MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.FieldDefinition } fieldToken) return false;
                         var field = metadata.GetFieldDefinition((FieldDefinitionHandle)fieldToken);
                         if ((field.Attributes & FieldAttributes.Static) != 0 || !Receiver(field.GetDeclaringType())) return false;
-                        BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
+                        CheckEncodedSignature(field.Signature, SignatureKind.Field);
                         receiver = field.DecodeSignature(EvidenceDecoder, null);
                     }
                     else
@@ -239,7 +239,7 @@ public static partial class GameplayCapabilityPolicy
                     var field = metadata.GetFieldDefinition((FieldDefinitionHandle)staticField);
                     if ((field.Attributes & FieldAttributes.Static) == 0 || field.GetRelativeVirtualAddress() != 0)
                         return false;
-                    BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
+                    CheckEncodedSignature(field.Signature, SignatureKind.Field);
                     var fieldType = field.DecodeSignature(EvidenceDecoder, null);
                     if (!IsInlineElement(fieldType)) return false;
                     values.Push(fieldType);
@@ -262,7 +262,7 @@ public static partial class GameplayCapabilityPolicy
                     if (fieldHandle is not { Kind: HandleKind.FieldDefinition } token) return false;
                     var field = metadata.GetFieldDefinition((FieldDefinitionHandle)token);
                     if ((field.Attributes & FieldAttributes.Static) != 0 || !Receiver(field.GetDeclaringType())) return false;
-                    BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
+                    CheckEncodedSignature(field.Signature, SignatureKind.Field);
                     var fieldType = field.DecodeSignature(EvidenceDecoder, null);
                     if (InlineAccess(fieldType) is null && !fieldType.Same(element)) return false;
                     values.Push(fieldType);

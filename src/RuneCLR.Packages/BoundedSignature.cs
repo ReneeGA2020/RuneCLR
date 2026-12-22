@@ -16,7 +16,22 @@ internal static class BoundedSignature
     private const SignatureTypeCode ValueType = (SignatureTypeCode)0x11;
     private const SignatureTypeCode Class = (SignatureTypeCode)0x12;
 
-    internal static void Check(MetadataReader metadata, MethodSpecification method)
+    // Encoded bytes bound the grammar's work: every node and every coded
+    // operand consumes bytes. Charge repeated scans and nested blobs as well
+    // as unique entries. Multiple passes over a maximum-sized image fit.
+    internal sealed class WorkBudget(int maximum = 4 * ManagedAssemblyInspector.MaximumImageBytes)
+    {
+        private int remaining = maximum;
+
+        internal void Charge(int bytes)
+        {
+            if (bytes >= remaining)
+                throw Invalid("Assembly exceeds the cumulative signature inspection budget.");
+            remaining -= bytes + 1;
+        }
+    }
+
+    internal static void Check(MetadataReader metadata, MethodSpecification method, WorkBudget? budget = null)
     {
         var signature = method.Method.Kind switch
         {
@@ -29,10 +44,11 @@ internal static class BoundedSignature
         if ((header.RawValue & ~0x20) != 0x10)
             throw Invalid("A method specification requires a managed generic method target.");
         var arity = ReadCount(ref target, MaxMethodItems, minimum: 1, fit: false);
-        Check(metadata, method.Signature, SignatureKind.MethodSpecification, arity);
+        Check(metadata, method.Signature, SignatureKind.MethodSpecification, arity, budget);
     }
 
-    internal static void Check(MetadataReader metadata, BlobHandle handle, SignatureKind? kind, int methodArity = 0)
+    internal static void Check(MetadataReader metadata, BlobHandle handle, SignatureKind? kind, int methodArity = 0,
+        WorkBudget? budget = null)
     {
         var blob = metadata.GetBlobReader(handle);
         var limit = kind switch
@@ -42,6 +58,7 @@ internal static class BoundedSignature
         };
         if (blob.Length > limit)
             throw Invalid($"Signature exceeds the {limit}-byte profile limit.");
+        budget?.Charge(blob.Length);
 
         if (kind is null)
             ReadType(metadata, ref blob, 0);

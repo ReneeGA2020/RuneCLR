@@ -44,7 +44,7 @@ public static partial class GameplayCapabilityPolicy
                 !IsFrameworkTypeReference(candidate.Parent, "System.Runtime.CompilerServices", "RuntimeHelpers"))
                 return false;
 
-            BoundedSignature.Check(metadata, candidate.Signature, SignatureKind.Method);
+            CheckEncodedSignature(candidate.Signature, SignatureKind.Method);
             var signature = metadata.GetBlobReader(candidate.Signature);
             // static ReadOnlySpan<!!0> CreateSpan<!!0>(RuntimeFieldHandle)
             if (signature.ReadByte() != 0x10 || signature.ReadCompressedInteger() != 1 ||
@@ -60,7 +60,7 @@ public static partial class GameplayCapabilityPolicy
             if (operand.Kind == HandleKind.MethodSpecification)
             {
                 var spec = metadata.GetMethodSpecification((MethodSpecificationHandle)operand);
-                BoundedSignature.Check(metadata, spec);
+                CheckEncodedSignature(spec);
                 var arguments = metadata.GetBlobReader(spec.Signature);
                 if (arguments.ReadByte() == 0x0a && arguments.ReadCompressedInteger() == 1)
                 {

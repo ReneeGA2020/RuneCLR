@@ -393,7 +393,8 @@ public sealed class TrustedDelegateProvider
         return name.FullName!;
     }
 
-    internal sealed class Decoder(MetadataReader reader, string identity) : ISignatureTypeProvider<Node, object?>
+    internal sealed class Decoder(MetadataReader reader, string identity, BoundedSignature.WorkBudget? signatureWork = null)
+        : ISignatureTypeProvider<Node, object?>
     {
         private int depth;
         private int activeSpecificationBytes;
@@ -417,7 +418,7 @@ public sealed class TrustedDelegateProvider
         }
         internal MethodShape Method(BlobHandle blob)
         {
-            BoundedSignature.Check(reader, blob, SignatureKind.Method);
+            BoundedSignature.Check(reader, blob, SignatureKind.Method, budget: signatureWork);
             var signature = new SignatureDecoder<Node, object?>(this, reader, null);
             var bytes = reader.GetBlobReader(blob);
             var method = signature.DecodeMethodSignature(ref bytes);
@@ -428,13 +429,13 @@ public sealed class TrustedDelegateProvider
         }
         internal ImmutableArray<Node> MethodArguments(MethodSpecification method)
         {
-            BoundedSignature.Check(reader, method);
+            BoundedSignature.Check(reader, method, signatureWork);
             return method.DecodeSignature(this, null);
         }
 
         internal Node Field(MemberReference member)
         {
-            BoundedSignature.Check(reader, member.Signature, SignatureKind.Field);
+            BoundedSignature.Check(reader, member.Signature, SignatureKind.Field, budget: signatureWork);
             return member.DecodeFieldSignature(this, null);
         }
 
@@ -468,7 +469,7 @@ public sealed class TrustedDelegateProvider
             try
             {
                 var blob = r.GetTypeSpecification(h).Signature;
-                BoundedSignature.Check(r, blob, kind: null);
+                BoundedSignature.Check(r, blob, kind: null, budget: signatureWork);
                 var bytes = r.GetBlobReader(blob);
                 activeSpecificationBytes += bytes.Length;
                 if (activeSpecificationBytes > BoundedSignature.MaxNestedTypeSpecificationBytes)

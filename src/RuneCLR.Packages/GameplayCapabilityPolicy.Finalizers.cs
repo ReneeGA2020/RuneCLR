@@ -234,13 +234,13 @@ public static partial class GameplayCapabilityPolicy
                 var parent = SlotTypeDefinition(member.Parent);
                 if (parent.Kind == HandleKind.TypeDefinition && member.GetKind() == MemberReferenceKind.Method)
                 {
-                    BoundedSignature.Check(metadata, member.Signature, SignatureKind.Method);
+                    CheckEncodedSignature(member.Signature, SignatureKind.Method);
                     var matches = metadata.GetTypeDefinition((TypeDefinitionHandle)parent).GetMethods()
                         .Where(candidate =>
                         {
                             var method = metadata.GetMethodDefinition(candidate);
                             if (!metadata.StringComparer.Equals(method.Name, metadata.GetString(member.Name))) return false;
-                            BoundedSignature.Check(metadata, method.Signature, SignatureKind.Method);
+                            CheckEncodedSignature(method.Signature, SignatureKind.Method);
                             return metadata.GetBlobBytes(method.Signature).AsSpan().SequenceEqual(metadata.GetBlobBytes(member.Signature));
                         }).Take(2).ToArray();
                     if (matches.Length == 1) return matches[0];

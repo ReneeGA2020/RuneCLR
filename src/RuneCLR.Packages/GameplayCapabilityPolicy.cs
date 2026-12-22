@@ -169,6 +169,13 @@ public static partial class GameplayCapabilityPolicy
         private bool decodingDelegateConstructor;
         private int depth;
         private int activeSpecificationBytes;
+        private readonly BoundedSignature.WorkBudget signatureWork = new();
+
+        private void CheckEncodedSignature(BlobHandle handle, SignatureKind? kind) =>
+            BoundedSignature.Check(metadata, handle, kind, budget: signatureWork);
+
+        private void CheckEncodedSignature(MethodSpecification method) =>
+            BoundedSignature.Check(metadata, method, signatureWork);
 
         internal Inspection(MetadataReader metadata, PEReader pe, IReadOnlyCollection<string> identities, string contract,
             string? hostInterface = null, IReadOnlyCollection<string>? allowedMethods = null, IApiAccessPolicy? apiPolicy = null,
@@ -262,7 +269,7 @@ public static partial class GameplayCapabilityPolicy
                     foreach (var fieldHandle in type.GetFields())
                     {
                         var field = metadata.GetFieldDefinition(fieldHandle);
-                        BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
+                        CheckEncodedSignature(field.Signature, SignatureKind.Field);
                         if (field.DecodeSignature(this, null).IsByRef)
                             throw Invalid("Author byref-like types cannot store raw references.");
                     }
@@ -277,7 +284,7 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.FieldDefinitions)
             {
                 var field = metadata.GetFieldDefinition(handle);
-                BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
+                CheckEncodedSignature(field.Signature, SignatureKind.Field);
                 _ = field.DecodeSignature(this, null);
             }
             foreach (var handle in metadata.MethodDefinitions)
@@ -329,7 +336,7 @@ public static partial class GameplayCapabilityPolicy
                 }
                 else
                 {
-                    BoundedSignature.Check(metadata, member.Signature, SignatureKind.Field);
+                    CheckEncodedSignature(member.Signature, SignatureKind.Field);
                     _ = member.DecodeFieldSignature(this, null);
                 }
                 if (iteratorThreadIds.Contains(MetadataTokens.GetToken(handle)))
@@ -365,7 +372,7 @@ public static partial class GameplayCapabilityPolicy
                 if (staticByteSpanConstructors.ContainsKey(MetadataTokens.GetToken(method.Method)) ||
                     stackSpanWidths.ContainsKey(MetadataTokens.GetToken(method.Method)))
                     throw Invalid("A static byte-span constructor cannot be a generic method instance.");
-                BoundedSignature.Check(metadata, method);
+                CheckEncodedSignature(method);
                 _ = method.DecodeSignature(this, null);
             }
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.StandAloneSig); row++)
@@ -381,7 +388,7 @@ public static partial class GameplayCapabilityPolicy
             foreach (var handle in metadata.PropertyDefinitions)
             {
                 var property = metadata.GetPropertyDefinition(handle);
-                BoundedSignature.Check(metadata, property.Signature, SignatureKind.Property);
+                CheckEncodedSignature(property.Signature, SignatureKind.Property);
                 CheckSignature(property.DecodeSignature(this, null), property: true);
             }
             foreach (var handle in metadata.EventDefinitions) _ = Type(metadata.GetEventDefinition(handle).Type);
@@ -568,7 +575,7 @@ public static partial class GameplayCapabilityPolicy
             try
             {
                 var type = reader.GetTypeSpecification(handle);
-                BoundedSignature.Check(reader, type.Signature, kind: null);
+                CheckEncodedSignature(type.Signature, kind: null);
                 activeSpecificationBytes += reader.GetBlobReader(type.Signature).Length;
                 if (activeSpecificationBytes > BoundedSignature.MaxNestedTypeSpecificationBytes)
                     throw Invalid("Nested type specifications exceed the profile limit.");
@@ -583,7 +590,7 @@ public static partial class GameplayCapabilityPolicy
 
         private MethodSignature<Shape> DecodeMethod(BlobHandle handle)
         {
-            BoundedSignature.Check(metadata, handle, SignatureKind.Method);
+            CheckEncodedSignature(handle, SignatureKind.Method);
             var blob = metadata.GetBlobReader(handle);
             return new SignatureDecoder<Shape, object?>(this, metadata, null).DecodeMethodSignature(ref blob);
         }
@@ -592,7 +599,7 @@ public static partial class GameplayCapabilityPolicy
         {
             // Generated initialization can contain many typed temporaries. Bound
             // its local signature independently of member and TypeSpec signatures.
-            BoundedSignature.Check(metadata, signature.Signature, SignatureKind.LocalVariables);
+            CheckEncodedSignature(signature.Signature, SignatureKind.LocalVariables);
             return signature.DecodeLocalSignature(this, null);
         }
 

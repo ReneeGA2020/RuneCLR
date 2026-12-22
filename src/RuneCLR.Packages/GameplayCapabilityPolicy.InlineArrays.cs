@@ -269,8 +269,7 @@ public static partial class GameplayCapabilityPolicy
                 exceptionBoundaries.Add(checked(region.HandlerOffset + region.HandlerLength));
             }
             var signature = metadata.GetStandaloneSignature(body.LocalSignature);
-            BoundedSignature.Check(metadata, signature.Signature, SignatureKind.LocalVariables);
-            var locals = signature.DecodeLocalSignature(EvidenceDecoder, null);
+            var locals = DecodeEvidenceLocals(signature);
             var arguments = EvidenceDecoder.Method(caller.Signature).Parameters;
             if ((caller.Attributes & MethodAttributes.Static) == 0)
                 arguments = arguments.Insert(0, EvidenceDecoder.Type(caller.GetDeclaringType()));
@@ -448,7 +447,7 @@ public static partial class GameplayCapabilityPolicy
                     type.GetInterfaceImplementations().Count != 0 || type.GetFields().Count != 1) return false;
                 var field = metadata.GetFieldDefinition(type.GetFields().Single());
                 if (field.Attributes != FieldAttributes.Private || field.GetOffset() != -1) return false;
-                BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
+                CheckEncodedSignature(field.Signature, SignatureKind.Field);
                 var element = field.DecodeSignature(EvidenceDecoder, null);
                 if (InlineAccess(element) is null || InlineArrayAttributeLength(type) is not (> 0 and var length)) return false;
                 int i = start + 2;
@@ -589,8 +588,7 @@ public static partial class GameplayCapabilityPolicy
                     ops[i + 2].Name is not ("ldloc" or "ldloc.s" or "ldloc.0" or "ldloc.1" or "ldloc.2" or "ldloc.3") ||
                     body.LocalSignature.IsNil) return false;
                 var locals = metadata.GetStandaloneSignature(body.LocalSignature);
-                BoundedSignature.Check(metadata, locals.Signature, SignatureKind.LocalVariables);
-                var types = locals.DecodeLocalSignature(EvidenceDecoder, null);
+                var types = DecodeEvidenceLocals(locals);
                 if ((uint)slot >= types.Length || !types[slot].Same(signature.Return)) return false;
                 i += 3;
             }

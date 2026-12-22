@@ -113,7 +113,7 @@ public static partial class GameplayCapabilityPolicy
             if (!body.LocalVariablesInitialized || !body.ExceptionRegions.IsEmpty || ops.Count > 2048)
                 return false;
             var locals = body.LocalSignature.IsNil ? [] :
-                metadata.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(EvidenceDecoder, null);
+                DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature));
             var offsets = Enumerable.Range(0, ops.Count).ToDictionary(i => ops[i].Offset);
             var predecessors = new List<int>?[ops.Count];
             var addressTaken = new HashSet<int>();
