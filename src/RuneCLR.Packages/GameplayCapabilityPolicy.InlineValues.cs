@@ -85,6 +85,12 @@ public static partial class GameplayCapabilityPolicy
             ImmutableArray<Node> locals, ImmutableArray<Node> arguments, Dictionary<int, int> targets)
         {
             var values = new Stack<Node>();
+            if (i < ops.Count && ops[i].Name == "initobj" && ResolveValueLayout(element) is not null &&
+                SameElement(MetadataTokens.EntityHandle(ops[i].Value), element))
+            {
+                i++;
+                return true;
+            }
             var begin = i;
             int alternative = -1, join = -1;
             while (i < ops.Count && i - begin < 128)
@@ -124,7 +130,7 @@ public static partial class GameplayCapabilityPolicy
                 if (InlineLoad(op, locals, arguments) is { } value)
                 {
                     if (InlineAccess(value) is null && !value.Same(element) && !IsInlineReference(value) && !IsInlineTuple(value) &&
-                        !(value.Kind == NodeKind.Named && !value.DefinitionHandle.IsNil &&
+                        ResolveValueLayout(value) is null && !(value.Kind == NodeKind.Named && !value.DefinitionHandle.IsNil &&
                           IsRuntimeType(metadata.GetTypeDefinition(value.DefinitionHandle).BaseType, typeof(object))))
                         return false;
                     values.Push(value);
@@ -156,7 +162,8 @@ public static partial class GameplayCapabilityPolicy
                 if (op.Name.StartsWith("stloc", StringComparison.Ordinal))
                 {
                     int slot = Slot(op);
-                    if ((uint)slot >= locals.Length || InlineNumber(locals[slot]) is null ||
+                    if ((uint)slot >= locals.Length ||
+                        (InlineNumber(locals[slot]) is null && ResolveValueLayout(locals[slot]) is null) ||
                         !values.TryPop(out var temp) || !InlineAssignable(temp, locals[slot])) return false;
                     continue;
                 }
@@ -177,6 +184,13 @@ public static partial class GameplayCapabilityPolicy
                     {
                         if ((uint)op.Value >= locals.Length) return false;
                         receiver = locals[op.Value];
+                        if (i < ops.Count && ops[i].Name == "initobj" &&
+                            receiver.Same(element) && ResolveValueLayout(receiver) is not null &&
+                            SameElement(MetadataTokens.EntityHandle(ops[i].Value), receiver))
+                        {
+                            i++;
+                            continue;
+                        }
                     }
                     if (i < ops.Count && ops[i].Name == "call" && MetadataTokens.EntityHandle(ops[i].Value) is
                         { Kind: HandleKind.MethodDefinition } getterHandle &&
@@ -218,7 +232,7 @@ public static partial class GameplayCapabilityPolicy
                     if ((field.Attributes & FieldAttributes.Static) != 0 || !Receiver(field.GetDeclaringType())) return false;
                     BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
                     var fieldType = field.DecodeSignature(EvidenceDecoder, null);
-                    if (InlineAccess(fieldType) is null) return false;
+                    if (InlineAccess(fieldType) is null && !fieldType.Same(element)) return false;
                     values.Push(fieldType);
                     continue;
                 }
@@ -246,7 +260,7 @@ public static partial class GameplayCapabilityPolicy
                     method = EvidenceDecoder.Method(definition.Signature);
                     if (method.Header == 0x20)
                     {
-                        if (op.Name != "callvirt" || !method.Parameters.IsEmpty || !Receiver(definition.GetDeclaringType()))
+                        if (!method.Parameters.IsEmpty || !Receiver(definition.GetDeclaringType()))
                             return false;
                     }
                     else if (method.Header != 0 || op.Name != "call") return false;
@@ -269,7 +283,8 @@ public static partial class GameplayCapabilityPolicy
                 for (int p = method.Parameters.Length - 1; p >= 0; p--)
                 {
                     var parameter = method.Parameters[p];
-                    if (InlineAccess(parameter) is null && !IsInlineReference(parameter) || !values.TryPop(out var arg) ||
+                    if (InlineAccess(parameter) is null && !IsInlineReference(parameter) && ResolveValueLayout(parameter) is null ||
+                        !values.TryPop(out var arg) ||
                         !InlineAssignable(arg, parameter)) return false;
                 }
                 values.Push(method.Return);
@@ -284,25 +299,42 @@ public static partial class GameplayCapabilityPolicy
         // exact verified element. The destination never reaches the constructor.
         private bool ConsumeInlineValueConstructor(LookupInstruction op, Node element, Stack<Node> values)
         {
-            if (MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.MemberReference } handle ||
-                ResolveValueLayout(element) is null || VerifiedRuntimeType(element) is not { } type) return false;
+            if (ResolveValueLayout(element) is null) return false;
+            var handle = MetadataTokens.EntityHandle(op.Value);
+            if (handle.Kind == HandleKind.MethodDefinition)
+            {
+                var definition = metadata.GetMethodDefinition((MethodDefinitionHandle)handle);
+                if ((definition.Attributes & MethodAttributes.Static) != 0 || definition.RelativeVirtualAddress == 0 ||
+                    !metadata.StringComparer.Equals(definition.Name, ".ctor") ||
+                    !SameElement(definition.GetDeclaringType(), element)) return false;
+                return ConsumeArguments(EvidenceDecoder.Method(definition.Signature), false, out _);
+            }
+            if (handle.Kind != HandleKind.MemberReference || VerifiedRuntimeType(element) is not { } type) return false;
             var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
             if (member.GetKind() != MemberReferenceKind.Method ||
                 !metadata.StringComparer.Equals(member.Name, ".ctor") ||
-                !SameElement(member.Parent, element)) return false;
-            var signature = EvidenceDecoder.Method(member.Signature);
-            if (signature is not { Header: 0x20, Arity: 0,
-                Return: { Kind: NodeKind.Primitive, Name: "System.Void" } }) return false;
-            var parameterTypes = new Type[signature.Parameters.Length];
-            for (int i = parameterTypes.Length - 1; i >= 0; i--)
-            {
-                var parameter = signature.Parameters[i];
-                if (InlineNumber(parameter) is null || InlineAccess(parameter) is not { } access ||
-                    !values.TryPop(out var argument) || !InlineAssignable(argument, parameter)) return false;
-                parameterTypes[i] = access.Type;
-            }
+                !SameElement(member.Parent, element) ||
+                !ConsumeArguments(EvidenceDecoder.Method(member.Signature), true, out var parameterTypes)) return false;
             return type.GetConstructor(BindingFlags.Public | BindingFlags.Instance | BindingFlags.ExactBinding,
                 binder: null, parameterTypes, modifiers: null) is { };
+
+            bool ConsumeArguments(MethodShape signature, bool runtime, out Type[] parameterTypes)
+            {
+                parameterTypes = runtime ? new Type[signature.Parameters.Length] : [];
+                if (signature is not { Header: 0x20, Arity: 0,
+                    Return: { Kind: NodeKind.Primitive, Name: "System.Void" } }) return false;
+                for (int i = signature.Parameters.Length - 1; i >= 0; i--)
+                {
+                    var parameter = signature.Parameters[i];
+                    if (!values.TryPop(out var argument) || !InlineAssignable(argument, parameter)) return false;
+                    if (InlineNumber(parameter) is not null && InlineAccess(parameter) is { } access)
+                    {
+                        if (runtime) parameterTypes[i] = access.Type;
+                    }
+                    else if (runtime || ResolveValueLayout(parameter) is null) return false;
+                }
+                return true;
+            }
         }
 
         private bool ConsumeInlineFormatting(List<LookupInstruction> ops, ref int i, Node receiver)

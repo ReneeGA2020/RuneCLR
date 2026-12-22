@@ -48,6 +48,7 @@ internal static class TrustedDelegateCases
         yield return ("Compiler zero-based rectangular array signatures are admitted", RectangularArrayDelegateMetadata);
         yield return ("Standard delegates bind method parameters at each constructing method", StandardDelegateMethodParameters);
         yield return ("Closed static delegates check the bound receiver and remaining signature", ClosedStaticMethodGroups);
+        yield return ("Closed static delegates prove a vector local through its nullable join", ClosedStaticVectorLocal);
         yield return ("Multidimensional array members keep normal API policy on the trusted delegate route", MultidimensionalArrays);
         yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
         yield return ("Compiler rectangular array initialization preserves the intrinsic policy", RectangularArrayInitializers);
@@ -191,6 +192,44 @@ internal static class TrustedDelegateCases
             }
             """, refs);
         Reject(() => Validate(unprovenLocal, Allow), "expected 1 parameters, found 2");
+    }
+
+    private static void ClosedStaticVectorLocal()
+    {
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            using System.Linq;
+            public static class Entry
+            {
+                static (string, int)[] Make(IEnumerable<(string, int)> input) => input.ToArray();
+                static void Assign(ref (string, int)[] values) => values = null;
+                public static bool Read(IEnumerable<(string, int)> source, (string, int) item)
+                {
+                    var values = source?.ToArray();
+                    if (values == null || values.Length == 0) return false;
+                    Func<(string, int), bool> contains = values.Contains;
+                    return contains(item);
+                }
+            }
+            """;
+        var refs = CompilerFixture.ApprovedReferences().ToArray();
+        void Validate(string code) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+                Compile("ClosedStaticVectorLocal", code, refs), [], Contract, Allow, [],
+                allowReflectionTypeTokens: false, allowSessionAssemblyNames: false,
+                resolveVerifiedRuntime: static name => AssemblyLoadContext.Default.LoadFromAssemblyName(name));
+
+        Validate(source);
+        Reject(() => Validate(source.Replace("source?.ToArray()", "source == null ? null : Make(source)")),
+            "expected 1 parameters, found 2");
+        Reject(() => Validate(source.Replace("if (values == null", "Assign(ref values); if (values == null")),
+            "expected 1 parameters, found 2");
+        Validate(source.Replace("if (values == null", "if (item.Item2 < 0) values = Array.Empty<(string, int)>(); if (values == null")
+            .Replace("= values.Contains;", "= ((IEnumerable<(string, int)>)values).Contains;"));
+        Validate(source.Replace("= values.Contains;", "= source.ToArray().Contains;"));
+        Reject(() => Validate(source.Replace("if (values == null", "if (item.Item2 < 0) values = Make(source); if (values == null")),
+            "expected 1 parameters, found 2");
     }
 
     private static void ElapsedHandler()

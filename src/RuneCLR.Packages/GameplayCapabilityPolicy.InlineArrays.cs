@@ -587,11 +587,14 @@ public static partial class GameplayCapabilityPolicy
 
         private bool IsInlineElement(Node element) => InlineAccess(element) is not null || IsInlineReference(element) ||
             element.SignatureKind == (byte)SignatureTypeKind.ValueType &&
-            element.DefinitionHandle.IsNil && VerifiedRuntimeType(element) is
-                { IsValueType: true, IsByRefLike: false, IsGenericType: false, IsPrimitive: false, IsEnum: false };
+            (ResolveValueLayout(element) is not null ||
+             element.DefinitionHandle.IsNil && VerifiedRuntimeType(element) is
+                { IsValueType: true, IsByRefLike: false, IsGenericType: false, IsPrimitive: false, IsEnum: false });
 
         private bool SameElement(EntityHandle handle, Node element)
         {
+            if (handle.Kind == HandleKind.TypeDefinition)
+                return handle == element.DefinitionHandle && !element.DefinitionHandle.IsNil;
             if (handle.Kind != HandleKind.TypeReference) return false;
             var type = EvidenceDecoder.Type(handle);
             return type.Name == element.Name && type.Assembly == element.Assembly;
@@ -602,8 +605,15 @@ public static partial class GameplayCapabilityPolicy
             if (InlineAccess(element) is { } access) return op.Name == access.Load;
             if (IsInlineReference(element)) return op.Name == "ldind.ref";
             if (op.Name == "ldobj") return SameElement(MetadataTokens.EntityHandle(op.Value), element);
-            if (op.Name is not ("call" or "ldfld") || MetadataTokens.EntityHandle(op.Value) is not
-                { Kind: HandleKind.MemberReference } h) return false;
+            if (op.Name is not ("call" or "ldfld")) return false;
+            var token = MetadataTokens.EntityHandle(op.Value);
+            if (op.Name == "ldfld" && token.Kind == HandleKind.FieldDefinition)
+            {
+                var field = metadata.GetFieldDefinition((FieldDefinitionHandle)token);
+                return (field.Attributes & FieldAttributes.Static) == 0 && SameElement(field.GetDeclaringType(), element) &&
+                    ResolveValueLayout(element) is not null && ResolveValueLayout(field.DecodeSignature(EvidenceDecoder, null)) is not null;
+            }
+            if (token is not { Kind: HandleKind.MemberReference } h) return false;
             var member = metadata.GetMemberReference((MemberReferenceHandle)h);
             if (!SameElement(member.Parent, element)) return false;
             if (op.Name == "ldfld") return Scalar(EvidenceDecoder.Field(member));

@@ -339,9 +339,10 @@ public static partial class GameplayCapabilityPolicy
             if (isStatic && staticFunctionOffset >= 0 && handler.Parameters.Length == invoke.Parameters.Length + 1
                 && IsReference(handler.Parameters[0])
                 && HandlerDifference(invoke, handler with { Parameters = handler.Parameters.RemoveAt(0) }) is null
-                && ReadBoundDelegateReceiver(instructions ??= DecodeLookupInstructions(bytes),
-                    staticFunctionOffset, branchTargets, regions) is { } receiver && IsReference(receiver)
-                && IsBoundReceiverCompatible(receiver, handler.Parameters[0]))
+                && ProvesBoundDelegateReceiver(instructions ??= DecodeLookupInstructions(bytes),
+                    staticFunctionOffset, handler.Parameters[0],
+                    pe.GetMethodBody(metadata.GetMethodDefinition(caller).RelativeVirtualAddress),
+                    branchTargets, regions))
                 return;
 
             var method = metadata.GetMethodDefinition(caller);

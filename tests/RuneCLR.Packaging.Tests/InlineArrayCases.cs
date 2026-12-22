@@ -51,6 +51,40 @@ internal static class InlineArrayCases
 
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Inline buffers preserve typed layout for nested local values", () =>
+        {
+            var image = Compile("""
+                public struct Pair
+                {
+                    public int X;
+                    public int Y;
+                    public Pair(int x, int y) { X = x; Y = y; }
+                }
+                public struct Box
+                {
+                    public Pair Pair;
+                    public Box(Pair pair) { Pair = pair; }
+                }
+                public sealed class ExampleValues
+                {
+                    public Box Field;
+                    public Box Value => Field;
+                    static Box Pass(Box box) => box;
+                    public int Read(Pair pair)
+                    {
+                        Box local = new Box(pair);
+                        System.ReadOnlySpan<Box> values = [default, local, Pass(local), Field, Value, new Box(pair)];
+                        int sum = 0;
+                        foreach (var box in values) sum += box.Pair.X;
+                        return sum;
+                    }
+                }
+                """);
+            var policy = new Policy();
+            Inspect(image, policy);
+            Check.Assert(policy.Proven > 0, "Expected verified value initialization.");
+            Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(deny: true)));
+        });
         yield return ("Inline buffers admit verified numeric value constructors", () =>
         {
             var framework = new[] { typeof(object).Assembly, typeof(System.Numerics.Vector2).Assembly }.Distinct().ToArray();
