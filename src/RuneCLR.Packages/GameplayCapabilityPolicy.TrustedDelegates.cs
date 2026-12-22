@@ -59,6 +59,7 @@ public static partial class GameplayCapabilityPolicy
         var snapshot = image.ToArray();
         _ = ManagedAssemblyInspector.Inspect(snapshot);
         var privateDefinitions = ImmutableDictionary.CreateBuilder<string, TrustedDelegateProvider>(StringComparer.OrdinalIgnoreCase);
+        var consumerImages = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.OrdinalIgnoreCase);
         var privateIdentities = privateAssemblyIdentities.ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var privateImage in privateAssemblyImages)
         {
@@ -66,11 +67,12 @@ public static partial class GameplayCapabilityPolicy
             if (!privateIdentities.Contains(definition.AssemblyIdentity) || providers.ContainsKey(definition.AssemblyIdentity) ||
                 !privateDefinitions.TryAdd(definition.AssemblyIdentity, definition))
                 throw Invalid("Private delegate definitions require unique, admitted author identities and cannot be trusted providers.");
+            consumerImages.Add(definition.AssemblyIdentity, privateImage);
         }
         ValidateCore(snapshot, privateAssemblyIdentities, contractAssemblyIdentity, null, null, apiPolicy,
             allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction: true,
             trustedDelegateProviders: providers.ToImmutable(), resolveVerifiedRuntime: resolveVerifiedRuntime,
-            privateDelegateDefinitions: privateDefinitions.ToImmutable());
+            privateDelegateDefinitions: privateDefinitions.ToImmutable(), privateConsumerImages: consumerImages);
     }
 
     private sealed partial class Inspection

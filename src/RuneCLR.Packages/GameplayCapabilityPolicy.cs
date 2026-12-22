@@ -48,7 +48,8 @@ public static partial class GameplayCapabilityPolicy
         bool allowManagedDelegateConstruction = false,
         ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders = null,
         Func<AssemblyName, Assembly?>? resolveVerifiedRuntime = null,
-        ImmutableDictionary<string, TrustedDelegateProvider>? privateDelegateDefinitions = null)
+        ImmutableDictionary<string, TrustedDelegateProvider>? privateDelegateDefinitions = null,
+        IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? privateConsumerImages = null)
     {
         ArgumentNullException.ThrowIfNull(privateAssemblyIdentities);
         if (image.IsEmpty || image.Length > ManagedAssemblyInspector.MaximumImageBytes)
@@ -59,7 +60,7 @@ public static partial class GameplayCapabilityPolicy
             var reader = pe.GetMetadataReader(MetadataReaderOptions.None);
             new Inspection(reader, pe, privateAssemblyIdentities, contractAssemblyIdentity, hostInterface, allowedMethods, apiPolicy,
                 allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction, trustedDelegateProviders, resolveVerifiedRuntime,
-                privateDelegateDefinitions).Validate();
+                privateDelegateDefinitions, privateConsumerImages).Validate();
         }
         catch (Exception error) when (error is BadImageFormatException or ArgumentException or
             InvalidOperationException or IndexOutOfRangeException or OverflowException)
@@ -166,6 +167,7 @@ public static partial class GameplayCapabilityPolicy
         private readonly bool allowReflectionTypeTokens;
         private readonly bool allowSessionAssemblyNames;
         private readonly bool allowManagedDelegateConstruction;
+        private readonly IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? privateConsumerImages;
         private bool decodingDelegateConstructor;
         private int depth;
         private int activeSpecificationBytes;
@@ -183,7 +185,8 @@ public static partial class GameplayCapabilityPolicy
             bool allowManagedDelegateConstruction = false,
             ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders = null,
             Func<AssemblyName, Assembly?>? resolveVerifiedRuntime = null,
-            ImmutableDictionary<string, TrustedDelegateProvider>? privateDelegateDefinitions = null)
+            ImmutableDictionary<string, TrustedDelegateProvider>? privateDelegateDefinitions = null,
+            IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? privateConsumerImages = null)
         {
             this.metadata = metadata;
             this.pe = pe;
@@ -199,6 +202,7 @@ public static partial class GameplayCapabilityPolicy
             ownIdentity = ownName.FullName!;
             this.trustedDelegateProviders = trustedDelegateProviders;
             this.privateDelegateDefinitions = privateDelegateDefinitions;
+            this.privateConsumerImages = privateConsumerImages;
             this.resolveVerifiedRuntime = resolveVerifiedRuntime;
             if (trustedDelegateProviders is not null)
             {

@@ -298,6 +298,7 @@ public static partial class GameplayCapabilityPolicy
 
             var buffers = new HashSet<int>();
             var spans = new Dictionary<int, (Node Element, bool Writable)>();
+            var pending = new SortedDictionary<int, (int End, Node Element)>();
             var consumed = new HashSet<int>();
             for (var pos = 0; pos < ops.Count; pos++)
             {
@@ -362,8 +363,59 @@ public static partial class GameplayCapabilityPolicy
                 if (i + 2 < ops.Count && TryGetInteger(ops[i], out _) &&
                     ops[i + 1].Name.StartsWith("stloc", StringComparison.Ordinal) &&
                     (uint)Slot(ops[i + 1]) < locals.Length && IsInt(locals[Slot(ops[i + 1])])) i += 2;
-                if (!StoreSpan(i, element, writable) || !Protect(start, i)) return false;
-                pos = i;
+                if (StoreSpan(i, element, writable))
+                {
+                    if (!Protect(start, i)) return false;
+                    pos = i;
+                }
+                else
+                {
+                    if (writable) return false;
+                    pending.Add(start, (i, element));
+                    pos = i - 1;
+                }
+            }
+
+            foreach (var (start, _) in pending)
+            {
+                if (consumed.Contains(start)) continue;
+                if (!ProtectReaderCall(start, out _)) return false;
+            }
+
+            bool ProtectReaderCall(int start, out int end)
+            {
+                var pushed = new List<(Node Type, bool Span)>();
+                end = start;
+                for (; end < ops.Count && pushed.Count < 32; end++)
+                {
+                    if (pending.TryGetValue(end, out var next))
+                    {
+                        pushed.Add((next.Element, true));
+                        end = next.End - 1;
+                    }
+                    else if (ops[end].Name is "ldloc" or "ldloc.s" or "ldloc.0" or "ldloc.1" or "ldloc.2" or "ldloc.3" &&
+                        spans.TryGetValue(Slot(ops[end]), out var localSpan) && !localSpan.Writable)
+                        pushed.Add((localSpan.Element, true));
+                    else if (InlineLoad(ops[end], locals, arguments) is { } scalar && IsReaderInteger(scalar))
+                        pushed.Add((scalar, false));
+                    else break;
+                }
+                if (end >= ops.Count || !TryReadOnlySpanConsumer(ops[end], out var parameters)) return false;
+                int leading = parameters.Length - pushed.Count;
+                if (leading < 0 || leading > start) return false;
+                for (int j = 0; j < parameters.Length; j++)
+                {
+                    if (j < leading)
+                    {
+                        if (!IsReaderInteger(parameters[j]) ||
+                            InlineLoad(ops[start - leading + j], locals, arguments) is not { } prefix ||
+                            !IsReaderInteger(prefix)) return false;
+                        continue;
+                    }
+                    var (value, isSpan) = pushed[j - leading];
+                    if (isSpan ? !SpanOf(parameters[j], value) : !IsReaderInteger(parameters[j])) return false;
+                }
+                return Protect(start - leading, end);
             }
 
             // No untracked copy, capture or writable reference may leave a recognized expression.
@@ -381,8 +433,16 @@ public static partial class GameplayCapabilityPolicy
                     {
                         if (!Protect(i, i + 1)) return false;
                     }
-                    else if (writable || !IsInlineFrameworkConsumer(ops[i + 1], element, out var separator) ||
-                        !ProtectConsumer(i, i + 1, separator)) return false;
+                    else if (!writable && IsInlineFrameworkConsumer(ops[i + 1], element, out var separator))
+                    {
+                        if (!ProtectConsumer(i, i + 1, separator)) return false;
+                    }
+                    else
+                    {
+                        if (writable || !ProtectReaderCall(i, out var end)) return false;
+                        i = end;
+                        continue;
+                    }
                     i++;
                     continue;
                 }
@@ -531,9 +591,9 @@ public static partial class GameplayCapabilityPolicy
                 (b.Kind != NodeKind.Generic || b.Children[0].DefinitionHandle == local.Children[0].DefinitionHandle);
         }
 
-        private bool IsInlineItem(MemberReference member, MethodShape method, bool writable)
+        private bool IsInlineItem(MemberReference member, MethodShape method, bool writable, MetadataReader? reader = null)
         {
-            if (method.Header != 0x20 || method.Arity != 0 || !metadata.StringComparer.Equals(member.Name, "get_Item") ||
+            if (method.Header != 0x20 || method.Arity != 0 || !(reader ?? metadata).StringComparer.Equals(member.Name, "get_Item") ||
                 method.Parameters is not [var index] || !IsInt(index)) return false;
             return writable
                 ? method.Return is { Kind: NodeKind.ByRef, Children: [{ Kind: NodeKind.TypeParameter, Name: "0" }] }
