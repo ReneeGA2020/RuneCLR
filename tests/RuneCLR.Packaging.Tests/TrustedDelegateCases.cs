@@ -685,15 +685,15 @@ internal static class TrustedDelegateCases
             "public static class Entry { static int Read(out int x) => x = 1; public static int Run() { " +
             string.Concat(Enumerable.Range(0, count).Select(i => $"Read(out var x{i});")) +
             "return " + string.Join("+", Enumerable.Range(0, count).Select(i => $"x{i}")) + "; } }");
-        var large = AuthorWithLocals(700);
+        var large = AuthorWithLocals(2100);
         using var pe = new PEReader(new MemoryStream(large));
         var md = pe.GetMetadataReader();
         var run = md.MethodDefinitions.Single(h => md.GetString(md.GetMethodDefinition(h).Name) == "Run");
         var locals = pe.GetMethodBody(md.GetMethodDefinition(run).RelativeVirtualAddress).LocalSignature;
-        Check.Assert(md.GetBlobReader(md.GetStandaloneSignature(locals).Signature).Length > 512,
-            "Expected a compiler-generated local signature above the member limit");
+        Check.Assert(md.GetBlobReader(md.GetStandaloneSignature(locals).Signature).Length > 2048,
+            "Expected a compiler-generated local signature above the former local byte limit");
         f.Validate(large);
-        Reject(() => f.Validate(AuthorWithLocals(2100)), "2048-byte");
+        Reject(() => f.Validate(AuthorWithLocals(4100)), "Signature count");
     }
 
     private static void StaticByteLiterals()

@@ -37,8 +37,7 @@ internal static class BoundedSignature
         var blob = metadata.GetBlobReader(handle);
         var limit = kind switch
         {
-            SignatureKind.Method or SignatureKind.MethodSpecification => MaxMethodBytes,
-            SignatureKind.LocalVariables => 2048,
+            SignatureKind.Method or SignatureKind.MethodSpecification or SignatureKind.LocalVariables => MaxMethodBytes,
             _ => 512
         };
         if (blob.Length > limit)
@@ -80,7 +79,9 @@ internal static class BoundedSignature
                         ReadMethodType(metadata, ref blob);
                     break;
                 case SignatureKind.LocalVariables:
-                    ReadTypes(metadata, ref blob, ReadCount(ref blob, limit), 0, allowByRef: true, allowPinned: true);
+                    var locals = ReadCount(ref blob, MaxMethodItems);
+                    for (var i = 0; i < locals; i++)
+                        ReadMethodType(metadata, ref blob, allowByRef: true, allowPinned: true);
                     break;
             }
         }
@@ -91,10 +92,10 @@ internal static class BoundedSignature
 
     // A large list of ordinary arguments must not enlarge the budget for one type.
     private static void ReadMethodType(MetadataReader metadata, ref BlobReader blob,
-        bool allowVoid = false, bool allowByRef = false)
+        bool allowVoid = false, bool allowByRef = false, bool allowPinned = false)
     {
         var start = blob.Offset;
-        ReadType(metadata, ref blob, 0, allowVoid, allowByRef);
+        ReadType(metadata, ref blob, 0, allowVoid, allowByRef, allowPinned);
         if (blob.Offset - start > 512) throw Invalid("Individual signature type exceeds 512 bytes.");
     }
 

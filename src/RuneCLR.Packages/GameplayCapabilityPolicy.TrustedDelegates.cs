@@ -239,7 +239,10 @@ public static partial class GameplayCapabilityPolicy
                 Demand(new(ownIdentity, ApiTargetKind.Method, DefinitionTypeName(method.GetDeclaringType(), 0), name,
                     new(signature.ReturnType.SignatureName,
                         signature.ParameterTypes.Select(part => part.SignatureName).ToImmutableArray(),
-                        signature.GenericParameterCount, signature.Header.IsInstance)));
+                        signature.GenericParameterCount, signature.Header.IsInstance))
+                {
+                    HasValidatedMetadataSignature = true
+                });
             }
             finally { decodingDelegateConstructor = false; }
         }
@@ -301,7 +304,10 @@ public static partial class GameplayCapabilityPolicy
             if (name is ".ctor" or ".cctor") throw Invalid("A delegate handler cannot be a constructor.");
             DemandEvidenceType(declaring);
             Demand(new(declaring.Assembly, ApiTargetKind.Method, declaring.Name, name,
-                new(shape.Return.Display, shape.Parameters.Select(n => n.Display).ToImmutableArray(), shape.Arity, (shape.Header & 0x20) != 0)));
+                new(shape.Return.Display, shape.Parameters.Select(n => n.Display).ToImmutableArray(), shape.Arity, (shape.Header & 0x20) != 0))
+            {
+                HasValidatedMetadataSignature = true
+            });
             if (shape.Arity != (methodArguments.IsDefault ? 0 : methodArguments.Length))
                 throw Invalid("Trusted delegate handler generic method arguments do not match.");
             if (callerArity.HasValue && !typeArguments.IsDefault)

@@ -65,7 +65,19 @@ public static partial class GameplayCapabilityPolicy
                 var parent = metadata.GetMemberReference(h).Parent;
                 if (parent == owner || parent.Kind == HandleKind.MethodDefinition &&
                     helpers.ContainsKey(MetadataTokens.GetToken(parent))) return;
-                if (parent.Kind is HandleKind.TypeSpecification or HandleKind.TypeReference &&
+                if (parent.Kind == HandleKind.TypeSpecification)
+                {
+                    // A member on a constructed declaring type identifies that type
+                    // by the generic head. The arguments are checked by the regular
+                    // signature scan and are irrelevant to identifying this owner.
+                    var blob = metadata.GetBlobReader(metadata.GetTypeSpecification((TypeSpecificationHandle)parent).Signature);
+                    if (blob.ReadSignatureTypeCode() != SignatureTypeCode.GenericTypeInstance)
+                        continue;
+                    if (blob.ReadSignatureTypeCode() != SignatureTypeCode.TypeHandle)
+                        throw Invalid("Invalid generic member parent.");
+                    parent = blob.ReadTypeHandle();
+                }
+                if (parent == owner || parent.Kind == HandleKind.TypeReference &&
                     EvidenceDecoder.Type(parent).Name == ownerName) return;
             }
 

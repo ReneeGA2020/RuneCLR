@@ -262,16 +262,16 @@ public sealed class RuleBasedApiAccessPolicy : IApiAccessPolicy
         }
     }
 
-    private static string? SignatureProblem(ApiMethodSignature signature)
+    private static string? SignatureProblem(ApiMethodSignature signature, bool validateSelectorLength = true)
     {
         if (string.IsNullOrWhiteSpace(signature.ReturnType)) return "missing return type";
-        if (signature.ReturnType.Length > MaximumSelectorLength) return "unbounded return type";
+        if (validateSelectorLength && signature.ReturnType.Length > MaximumSelectorLength) return "unbounded return type";
         if (signature.ParameterTypes.IsDefault) return "missing parameter types";
         if (signature.ParameterTypes.Length > MaximumSignatureParameters) return "too many parameters";
         foreach (var parameter in signature.ParameterTypes)
         {
             if (string.IsNullOrWhiteSpace(parameter)) return "empty parameter type";
-            if (parameter.Length > MaximumSelectorLength) return "unbounded parameter type";
+            if (validateSelectorLength && parameter.Length > MaximumSelectorLength) return "unbounded parameter type";
         }
         if (signature.GenericArity < 0 || signature.GenericArity > MaximumSignatureArity)
             return "generic arity out of range";
@@ -446,7 +446,7 @@ public sealed class RuleBasedApiAccessPolicy : IApiAccessPolicy
                 if (string.IsNullOrWhiteSpace(target.MemberName)) return "A target member name is required.";
                 if (target.Signature is { } signature)
                 {
-                    var problem = SignatureProblem(signature);
+                    var problem = SignatureProblem(signature, validateSelectorLength: !target.HasValidatedMetadataSignature);
                     if (problem is not null) return "A method target signature is malformed (" + problem + ").";
                 }
                 return operation is ApiOperation.Reference or ApiOperation.ReadMetadata or ApiOperation.Invoke or

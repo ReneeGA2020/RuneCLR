@@ -340,7 +340,10 @@ public static partial class GameplayCapabilityPolicy
                         throw Invalid("Unsupported CLR array member.");
                     // The element type and signature have already been checked. The CLR
                     // defines these intrinsic members on the array, not on its element type.
-                    Demand(new(typeof(Array).Assembly.FullName!, ApiTargetKind.Method, "System.Array", name, methodShape));
+                    Demand(new(typeof(Array).Assembly.FullName!, ApiTargetKind.Method, "System.Array", name, methodShape)
+                    {
+                        HasValidatedMetadataSignature = true
+                    });
                 }
                 else
                 {
@@ -351,7 +354,8 @@ public static partial class GameplayCapabilityPolicy
                             IsEnvironmentReadV1(member, name),
                         IsProvenStaticSpanInitializer = provenStaticSpanInitializers.Contains(handle),
                         IsProvenDefaultBinderLookup = provenBinderReferences.Contains(handle),
-                        IsProvenInlineArrayAccess = provenInline
+                        IsProvenInlineArrayAccess = provenInline,
+                        HasValidatedMetadataSignature = methodShape is not null
                     });
                 }
             }

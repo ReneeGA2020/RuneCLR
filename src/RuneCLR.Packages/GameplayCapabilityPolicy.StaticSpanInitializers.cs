@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Immutable;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 
@@ -17,7 +18,7 @@ public static partial class GameplayCapabilityPolicy
             int call = token + 5;
             if (call > il.Length - 5 || il[call] != 0x28) return false;
             var operand = MetadataTokens.EntityHandle(BinaryPrimitives.ReadInt32LittleEndian(il.AsSpan(call + 1, 4)));
-            if (!TryStaticSpanInitializer(operand, out _, out int width)) return false;
+            if (!TryStaticSpanInitializer(operand, out _, out int width) || width == 0) return false;
             int size = CompilerDataSize(field);
             int rva = metadata.GetFieldDefinition(field).GetRelativeVirtualAddress();
             return size >= width && size % width == 0 && rva % width == 0 &&
@@ -61,11 +62,57 @@ public static partial class GameplayCapabilityPolicy
                 var spec = metadata.GetMethodSpecification((MethodSpecificationHandle)operand);
                 BoundedSignature.Check(metadata, spec);
                 var arguments = metadata.GetBlobReader(spec.Signature);
-                if (arguments.ReadByte() == 0x0a && arguments.ReadCompressedInteger() == 1 &&
-                    arguments.RemainingBytes == 1)
-                    width = ElementWidth((SignatureTypeCode)arguments.ReadByte());
+                if (arguments.ReadByte() == 0x0a && arguments.ReadCompressedInteger() == 1)
+                {
+                    var element = arguments.ReadByte();
+                    if (element == (byte)SignatureTypeKind.ValueType)
+                        width = EnumWidth(arguments.ReadTypeHandle());
+                    else if (arguments.RemainingBytes == 0)
+                        width = ElementWidth((SignatureTypeCode)element);
+                }
             }
             return true;
+        }
+
+        private int EnumWidth(EntityHandle handle)
+        {
+            SignatureTypeCode storage;
+            if (handle.Kind == HandleKind.TypeDefinition)
+            {
+                var type = metadata.GetTypeDefinition((TypeDefinitionHandle)handle);
+                if (!IsFrameworkTypeReference(type.BaseType, "System", "Enum")) return 0;
+                var instanceFields = type.GetFields().Where(h =>
+                    (metadata.GetFieldDefinition(h).Attributes & FieldAttributes.Static) == 0).Take(2).ToArray();
+                if (instanceFields is not [var fieldHandle]) return 0;
+                var field = metadata.GetFieldDefinition(fieldHandle);
+                if (!metadata.StringComparer.Equals(field.Name, "value__") ||
+                    (field.Attributes & FieldAttributes.RTSpecialName) == 0 || !field.GetMarshallingDescriptor().IsNil)
+                    return 0;
+                var signature = metadata.GetBlobReader(field.Signature);
+                if (signature.Length != 2 || signature.ReadByte() != (byte)SignatureKind.Field) return 0;
+                storage = (SignatureTypeCode)signature.ReadByte();
+            }
+            else if (handle.Kind == HandleKind.TypeReference &&
+                VerifiedRuntimeType(EvidenceDecoder.Type(handle)) is { IsEnum: true } type)
+            {
+                storage = System.Type.GetTypeCode(Enum.GetUnderlyingType(type)) switch
+                {
+                    TypeCode.SByte => SignatureTypeCode.SByte,
+                    TypeCode.Byte => SignatureTypeCode.Byte,
+                    TypeCode.Int16 => SignatureTypeCode.Int16,
+                    TypeCode.UInt16 => SignatureTypeCode.UInt16,
+                    TypeCode.Int32 => SignatureTypeCode.Int32,
+                    TypeCode.UInt32 => SignatureTypeCode.UInt32,
+                    TypeCode.Int64 => SignatureTypeCode.Int64,
+                    TypeCode.UInt64 => SignatureTypeCode.UInt64,
+                    _ => SignatureTypeCode.Invalid
+                };
+            }
+            else return 0;
+
+            return storage is SignatureTypeCode.SByte or SignatureTypeCode.Byte or SignatureTypeCode.Int16 or
+                SignatureTypeCode.UInt16 or SignatureTypeCode.Int32 or SignatureTypeCode.UInt32 or
+                SignatureTypeCode.Int64 or SignatureTypeCode.UInt64 ? ElementWidth(storage) : 0;
         }
 
         private void CheckStaticSpanInitializerUse(byte[] il, ushort opcode, int start, int previous,
