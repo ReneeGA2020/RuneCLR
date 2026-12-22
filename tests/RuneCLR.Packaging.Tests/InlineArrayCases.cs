@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using RuneCLR.Compiler;
@@ -49,8 +50,60 @@ internal static class InlineArrayCases
                     .FirstOrDefault(assembly => requested.Name == assembly.GetName().Name)
                 : null);
 
+    private static void ScopedSpanAndFieldBorrows()
+    {
+        var policy = new Policy();
+        var core = typeof(object).Assembly;
+        var numerics = typeof(System.Numerics.Vector3).Assembly;
+        var references = new[] { core.Location, numerics.Location }.Distinct().ToArray();
+        Assembly? Resolve(AssemblyName name) => new[] { core, numerics }.FirstOrDefault(
+            assembly => assembly.FullName == name.FullName);
+
+        string SourceWith(string helper) => $$"""
+            using System;
+            using System.Numerics;
+            public sealed class Entry
+            {
+                float result;
+
+                public float Run(float x)
+                {
+                    Span<float> source = stackalloc float[2];
+                    Span<float> alias = source;
+                    alias[0] = 3;
+                    Record([Point(x), Point(1)], alias);
+                    return result;
+
+                    Vector3 Point(float y)
+                    {
+                        {{helper}}
+                        return new Vector3(x + y, 0, 0);
+                    }
+                }
+
+                void Record(ReadOnlySpan<Vector3> positions, ReadOnlySpan<float> weights) =>
+                    result = positions[0].X + weights[0];
+            }
+            """;
+        void Validate(string helper)
+        {
+            var result = SourceCompiler.Compile("ScopedSpanAndFieldBorrows",
+                [new("Entry.cs", SourceWith(helper))], references);
+            Check.Assert(result.Succeeded, string.Join("; ", result.Diagnostics.Select(d => d.Message)));
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(result.Assembly!, [],
+                typeof(RuneCLR.IMapScript).Assembly.FullName!, policy, [], true, true, Resolve);
+        }
+
+        Validate("");
+        Check.Assert(policy.Proven > 0, "Expected verified compiler inline-array operations.");
+        var error = Check.Throws<InvalidDataException>(() => Validate("x += y;"));
+        Check.Assert(error.Message.Contains("restricted intrinsic", StringComparison.Ordinal), error.Message);
+    }
+
+
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Scoped Span conversion and captured value reads preserve borrow boundaries", ScopedSpanAndFieldBorrows);
         yield return ("Inline span readers bind plain value arguments and empty spans", () =>
         {
             var image = Compile("""

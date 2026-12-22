@@ -93,7 +93,8 @@ public static partial class GameplayCapabilityPolicy
             }
             if (spans.Count == 0) return default;
             var body = pe.GetMethodBody(method.RelativeVirtualAddress);
-            if (!body.ExceptionRegions.IsEmpty || !body.LocalVariablesInitialized || body.Size > 2048) return default;
+            if (!body.ExceptionRegions.IsEmpty || body.Size > 2048 ||
+                (!body.LocalVariablesInitialized && !body.LocalSignature.IsNil)) return default;
             var bytes = body.GetILBytes()!;
             var locals = body.LocalSignature.IsNil ? [] :
                 DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature));

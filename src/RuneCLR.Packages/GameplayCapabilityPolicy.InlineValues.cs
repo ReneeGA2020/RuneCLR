@@ -98,6 +98,23 @@ public static partial class GameplayCapabilityPolicy
             return (uint)arg < arguments.Length ? arguments[arg] : null;
         }
 
+        private Node? ReadOwnedValueField(LookupInstruction op, Node? input)
+        {
+            if (op.Name != "ldfld" || input is not
+                    { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType,
+                        DefinitionHandle.IsNil: false } receiver ||
+                receiver.Assembly != ownIdentity ||
+                !IsRuntimeType(metadata.GetTypeDefinition(receiver.DefinitionHandle).BaseType, typeof(ValueType)) ||
+                MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.FieldDefinition } token)
+                return null;
+            var field = metadata.GetFieldDefinition((FieldDefinitionHandle)token);
+            if (field.GetDeclaringType() != receiver.DefinitionHandle ||
+                (field.Attributes & FieldAttributes.Static) != 0) return null;
+            CheckEncodedSignature(field.Signature, SignatureKind.Field);
+            var value = field.DecodeSignature(EvidenceDecoder, null);
+            return IsReaderValue(value) ? value : null;
+        }
+
         // Model only the values above the destination. There is no instruction that
         // can take that reference as input except the final, type-matched store.
         private bool ConsumeInlineStore(List<LookupInstruction> ops, ref int i, Node element,
@@ -148,6 +165,12 @@ public static partial class GameplayCapabilityPolicy
                 }
                 if (InlineLoad(op, locals, arguments) is { } value)
                 {
+                    if (i < ops.Count && ReadOwnedValueField(ops[i], value) is { } fieldValue)
+                    {
+                        values.Push(fieldValue);
+                        i++;
+                        continue;
+                    }
                     if (InlineAccess(value) is null && !value.Same(element) && !IsInlineReference(value) && !IsInlineTuple(value) &&
                         ResolveValueLayout(value) is null && !(value.Kind == NodeKind.Named && !value.DefinitionHandle.IsNil &&
                           IsRuntimeType(metadata.GetTypeDefinition(value.DefinitionHandle).BaseType, typeof(object))))
@@ -214,6 +237,16 @@ public static partial class GameplayCapabilityPolicy
                     {
                         if ((uint)op.Value >= locals.Length) return false;
                         receiver = locals[op.Value];
+                        if (i < ops.Count && CheckInlineFieldReader(ops[i], receiver) is { } reader)
+                        {
+                            for (int p = reader.Parameters.Length - 2; p >= 0; p--)
+                                if (!values.TryPop(out var arg) || !SameReaderValue(arg, reader.Parameters[p]))
+                                    return false;
+                            values.Push(reader.Return);
+                            i++;
+                            continue;
+                        }
+
                         if (i < ops.Count && ops[i].Name == "initobj" &&
                             receiver.Same(element) && ResolveValueLayout(receiver) is not null &&
                             SameElement(MetadataTokens.EntityHandle(ops[i].Value), receiver))
@@ -336,6 +369,53 @@ public static partial class GameplayCapabilityPolicy
 
             bool Receiver(TypeDefinitionHandle owner) =>
                 values.TryPop(out var obj) && !owner.IsNil && obj.DefinitionHandle == owner;
+        }
+
+        // The borrowed argument is an independent local address. Its only
+        // permitted uses in the callee copy fields out by value.
+        private MethodShape? CheckInlineFieldReader(LookupInstruction call, Node receiver)
+        {
+            if (call.Name != "call" || receiver is not
+                { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType,
+                    DefinitionHandle.IsNil: false } || receiver.Assembly != ownIdentity ||
+                !IsRuntimeType(metadata.GetTypeDefinition(receiver.DefinitionHandle).BaseType, typeof(ValueType)) ||
+                MetadataTokens.EntityHandle(call.Value) is not { Kind: HandleKind.MethodDefinition } token)
+                return null;
+            var method = metadata.GetMethodDefinition((MethodDefinitionHandle)token);
+            if ((method.Attributes & (MethodAttributes.Static | MethodAttributes.Virtual |
+                    MethodAttributes.Abstract | MethodAttributes.PinvokeImpl)) != MethodAttributes.Static ||
+                method.ImplAttributes != MethodImplAttributes.IL || method.RelativeVirtualAddress == 0 ||
+                metadata.GetTypeDefinition(method.GetDeclaringType()).GetGenericParameters().Count != 0) return null;
+            var shape = EvidenceDecoder.Method(method.Signature);
+            int borrow = shape.Parameters.Length - 1;
+            if (shape.Header != 0 || shape.Arity != 0 || borrow < 0 || !IsReaderValue(shape.Return) ||
+                shape.Parameters[borrow] is not { Kind: NodeKind.ByRef, Children: [var target] } ||
+                !target.Same(receiver) || target.DefinitionHandle != receiver.DefinitionHandle ||
+                shape.Parameters.Take(borrow).Any(parameter => !IsReaderValue(parameter))) return null;
+
+            var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+            if (body.Size > 1024 || !body.ExceptionRegions.IsEmpty) return null;
+            var ops = DecodeLookupInstructions(body.GetILBytes()!);
+            for (int i = 0; i < ops.Count; i++)
+            {
+                var op = ops[i];
+                if (op.Name is "jmp" or "calli" || Slot(op, "starg") == borrow || Slot(op, "ldarga") == borrow)
+                    return null;
+                if (Slot(op, "ldarg") != borrow) continue;
+                if (++i == ops.Count || ops[i].Name != "ldfld" ||
+                    MetadataTokens.EntityHandle(ops[i].Value) is not { Kind: HandleKind.FieldDefinition } fieldToken)
+                    return null;
+                var field = metadata.GetFieldDefinition((FieldDefinitionHandle)fieldToken);
+                if (field.GetDeclaringType() != receiver.DefinitionHandle ||
+                    (field.Attributes & FieldAttributes.Static) != 0) return null;
+                CheckEncodedSignature(field.Signature, SignatureKind.Field);
+                var type = field.DecodeSignature(EvidenceDecoder, null);
+                if (!IsReaderValue(type) &&
+                    !(type is { Kind: NodeKind.Generic, Children: [var generic, var inner] } &&
+                      IsRuntimeType(generic, typeof(Nullable<>)) && ResolveValueLayout(inner) is not null))
+                    return null;
+            }
+            return shape;
         }
 
         // Value constructors consume only modeled scalar arguments and produce the

@@ -303,6 +303,7 @@ public static partial class GameplayCapabilityPolicy
             var spans = new Dictionary<int, (Node Element, bool Writable)>();
             var pending = new SortedDictionary<int, (int End, Node Element)>();
             var staticSpanLocals = new Dictionary<int, Node?>();
+            var stackSpanLocals = new Dictionary<int, bool>();
             var staticSpanBranchTargets = targets.Keys.ToHashSet();
             var consumed = new HashSet<int>();
             for (var pos = 0; pos < ops.Count; pos++)
@@ -406,9 +407,15 @@ public static partial class GameplayCapabilityPolicy
                         pushed.Add((empty, true));
                         end += 2;
                     }
+                    else if (TryReadStackSpanConversion(end, out var stackElement))
+                    {
+                        pushed.Add((stackElement, true));
+                        end++;
+                    }
                     else if (TryReadStaticSpanLocal(end, out var staticElement))
                         pushed.Add((staticElement, true));
-                    else if (TryReadOwnedValueField(end) is { } fieldValue)
+                    else if (end + 1 < ops.Count &&
+                        ReadOwnedValueField(ops[end + 1], InlineLoad(ops[end], locals, arguments)) is { } fieldValue)
                     {
                         pushed.Add((fieldValue, false));
                         end++;
@@ -448,24 +455,6 @@ public static partial class GameplayCapabilityPolicy
                 return Protect(start - leading, end);
             }
 
-            Node? TryReadOwnedValueField(int load)
-            {
-                if (load + 1 >= ops.Count || ops[load + 1] is not { Name: "ldfld" } op ||
-                    InlineLoad(ops[load], locals, arguments) is not
-                        { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType,
-                            DefinitionHandle.IsNil: false } receiver ||
-                    receiver.Assembly != ownIdentity ||
-                    !IsRuntimeType(metadata.GetTypeDefinition(receiver.DefinitionHandle).BaseType, typeof(ValueType)) ||
-                    MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.FieldDefinition } token)
-                    return null;
-                var field = metadata.GetFieldDefinition((FieldDefinitionHandle)token);
-                if (field.GetDeclaringType() != receiver.DefinitionHandle ||
-                    (field.Attributes & FieldAttributes.Static) != 0) return null;
-                CheckEncodedSignature(field.Signature, SignatureKind.Field);
-                var value = field.DecodeSignature(EvidenceDecoder, null);
-                return IsReaderValue(value) ? value : null;
-            }
-
             Node? TryReadRuntimeValueLocal(int load)
             {
                 int slot = Slot(ops[load], "ldloca");
@@ -477,6 +466,91 @@ public static partial class GameplayCapabilityPolicy
                     !ReferenceEquals(actual, VerifiedRuntimeType(receiver)) ||
                     !IsReaderValue(result)) return null;
                 return result;
+            }
+
+
+            bool TryReadStackSpanConversion(int load, out Node element)
+            {
+                element = null!;
+                int slot = Slot(ops[load], "ldloc");
+                if ((uint)slot >= locals.Length || load + 1 >= ops.Count ||
+                    locals[slot] is not { Kind: NodeKind.Generic, Children: [_, var item] } ||
+                    InlineAccess(item) is null || ResolveValueLayout(item) is not { } layout ||
+                    !SpanOf(locals[slot], item, writable: true) ||
+                    SpanMember(ops[load + 1], item) is not { } conversion ||
+                    !metadata.StringComparer.Equals(conversion.Name, "op_Implicit")) return false;
+                var variable = new Node(NodeKind.TypeParameter, "0", "", []);
+                if (EvidenceDecoder.Method(conversion.Signature) is not
+                        { Header: 0, Arity: 0, Parameters: [var source], Return: var result } ||
+                    !SpanOf(source, variable, writable: true) || !SpanOf(result, variable) ||
+                    !VerifyStackSpanLocal(slot, item, layout.Size, 0)) return false;
+                element = item;
+                return true;
+            }
+
+            MemberReference? SpanMember(LookupInstruction op, Node item, string opcode = "call")
+            {
+                if (op.Name != opcode || MetadataTokens.EntityHandle(op.Value) is not
+                    { Kind: HandleKind.MemberReference } token) return null;
+                var member = metadata.GetMemberReference((MemberReferenceHandle)token);
+                return member.GetKind() == MemberReferenceKind.Method &&
+                    SpanOf(EvidenceDecoder.Type(member.Parent), item, writable: true) ? member : null;
+            }
+
+            bool VerifyStackSpanLocal(int slot, Node item, int width, int depth)
+            {
+                if (depth >= 16 || buffers.Contains(slot) || spans.ContainsKey(slot)) return false;
+                if (stackSpanLocals.TryGetValue(slot, out bool proven)) return proven;
+                stackSpanLocals.Add(slot, false);
+                bool initialized = false;
+                for (int i = 0; i < ops.Count; i++)
+                {
+                    if (Slot(ops[i], "ldloca") == slot &&
+                        (i + 1 >= ops.Count || !IsStackSpanReceiver(i, item))) return false;
+                    if (Slot(ops[i], "stloc") != slot) continue;
+                    if (i == 0 || staticSpanBranchTargets.Contains(ops[i].Offset) ||
+                        CrossesExceptionBoundary(ops[i - 1].Offset, ops[i].Offset)) return false;
+                    int alias = Slot(ops[i - 1], "ldloc");
+                    if ((uint)alias < locals.Length && SpanOf(locals[alias], item, writable: true))
+                    {
+                        if (!VerifyStackSpanLocal(alias, item, width, depth + 1)) return false;
+                    }
+                    else if (!IsFixedStackSpanStore(i, item, width)) return false;
+                    initialized = true;
+                }
+                return stackSpanLocals[slot] = initialized;
+            }
+
+            bool IsStackSpanReceiver(int address, Node item)
+            {
+                int call = address + 1;
+                if (SpanMember(ops[call], item) is { } length &&
+                    metadata.StringComparer.Equals(length.Name, "get_Length") &&
+                    EvidenceDecoder.Method(length.Signature) is { Header: 0x20, Arity: 0, Parameters: [], Return: var type } &&
+                    IsInt(type)) return !staticSpanBranchTargets.Contains(ops[call].Offset) &&
+                        !CrossesExceptionBoundary(ops[address].Offset, ops[call].Offset);
+                call = FindSpanIndexCall(ops, call, locals, arguments);
+                return call >= 0 && SpanMember(ops[call], item) is { } indexer &&
+                    IsInlineItem(indexer, EvidenceDecoder.Method(indexer.Signature), writable: true) &&
+                    !CrossesExceptionBoundary(ops[address].Offset, ops[call].Offset) &&
+                    !Enumerable.Range(address + 1, call - address).Any(i => staticSpanBranchTargets.Contains(ops[i].Offset));
+            }
+
+            bool IsFixedStackSpanStore(int store, Node item, int width)
+            {
+                // The ordinary localloc verifier still checks the method-wide
+                // byte budget, repeated allocations and pointer uses.
+                if (trustedDelegateProviders is null || store < 5 ||
+                    SpanMember(ops[store - 1], item, "newobj") is not { } constructor ||
+                    !metadata.StringComparer.Equals(constructor.Name, ".ctor") ||
+                    !metadata.GetBlobBytes(constructor.Signature).AsSpan().SequenceEqual(
+                        new byte[] { 0x20, 0x02, 0x01, 0x0f, 0x01, 0x08 }) ||
+                    !TryGetInteger(ops[store - 2], out int count) || count < 0 ||
+                    ops[store - 3].Name != "localloc" || ops[store - 4].Name != "conv.u" ||
+                    !TryGetInteger(ops[store - 5], out int bytes) || bytes < 0 ||
+                    (long)count * width != bytes ||
+                    CrossesExceptionBoundary(ops[store - 5].Offset, ops[store].Offset)) return false;
+                return !Enumerable.Range(store - 4, 4).Any(i => staticSpanBranchTargets.Contains(ops[i].Offset));
             }
 
             bool TryReadStaticSpanLocal(int load, out Node element)
@@ -497,7 +571,6 @@ public static partial class GameplayCapabilityPolicy
             // Taking its address would leave indirect writes outside this proof.
             bool VerifyStaticSpanLocal(int slot, Node item)
             {
-                var branchTargets = targets.Keys.ToHashSet();
                 bool initialized = false;
                 for (int i = 0; i < ops.Count; i++)
                 {
