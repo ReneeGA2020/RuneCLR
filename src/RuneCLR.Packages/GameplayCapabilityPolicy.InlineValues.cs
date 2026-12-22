@@ -216,7 +216,7 @@ public static partial class GameplayCapabilityPolicy
                 {
                     int slot = Slot(op);
                     if ((uint)slot >= locals.Length ||
-                        (InlineNumber(locals[slot]) is null && ResolveValueLayout(locals[slot]) is null) ||
+                        (InlineNumber(locals[slot]) is null && !IsInlineTransportValue(locals[slot])) ||
                         !values.TryPop(out var temp) || !InlineAssignable(temp, locals[slot])) return false;
                     continue;
                 }
@@ -243,6 +243,26 @@ public static partial class GameplayCapabilityPolicy
                                 if (!values.TryPop(out var arg) || !SameReaderValue(arg, reader.Parameters[p]))
                                     return false;
                             values.Push(reader.Return);
+                            i++;
+                            continue;
+                        }
+
+                        if (i < ops.Count && ResolveValueLayout(receiver) is not null &&
+                            CheckRuntimeValueCall(ops[i]) is
+                                { Receiver: { } owner, Signature: { Parameters: [], Return: var result } } &&
+                            VerifiedRuntimeType(receiver) is { } actual &&
+                            ReferenceEquals(actual, VerifiedRuntimeType(owner)) && IsReaderValue(result))
+                        {
+                            values.Push(result);
+                            i++;
+                            continue;
+                        }
+
+                        if (i < ops.Count && ops[i].Name == "call" &&
+                            MetadataTokens.EntityHandle(ops[i].Value) is { Kind: HandleKind.MemberReference } getterToken &&
+                            ReadProviderValueGetter(getterToken, receiver) is { } fieldValue)
+                        {
+                            values.Push(fieldValue);
                             i++;
                             continue;
                         }
@@ -355,7 +375,7 @@ public static partial class GameplayCapabilityPolicy
                 }
                 else return false;
                 if (method.Arity != 0 || InlineAccess(method.Return) is null && !method.Return.Same(element) &&
-                    !IsInlineReference(method.Return)) return false;
+                    !IsInlineReference(method.Return) && !IsProviderValueGetter(handle, method)) return false;
                 for (int p = method.Parameters.Length - 1; p >= 0; p--)
                 {
                     var parameter = method.Parameters[p];
@@ -370,6 +390,42 @@ public static partial class GameplayCapabilityPolicy
             bool Receiver(TypeDefinitionHandle owner) =>
                 values.TryPop(out var obj) && !owner.IsNil && obj.DefinitionHandle == owner;
         }
+
+        private bool IsProviderValueGetter(EntityHandle handle, MethodShape shape)
+        {
+            if (handle.Kind != HandleKind.MemberReference || shape is not { Header: 0x20, Arity: 0, Parameters: [] } ||
+                !IsInlineTransportValue(shape.Return)) return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+            var owner = EvidenceDecoder.Type(member.Parent);
+            // Bind to the exact host-selected image. A matching author TypeRef alone
+            // gives no evidence of the declaration or its dispatch behavior.
+            return owner.Kind == NodeKind.Named &&
+                trustedDelegateProviders?.TryGetValue(owner.Assembly, out var provider) == true &&
+                provider.ValueGetters.TryGetValue((owner.Name, metadata.GetString(member.Name)), out var result) &&
+                result.Same(shape.Return, SameRuntimeType);
+        }
+
+
+        private Node? ReadProviderValueGetter(EntityHandle handle, Node receiver)
+        {
+            if (!IsInlineTransportValue(receiver)) return null;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+            if (member.GetKind() != MemberReferenceKind.Method) return null;
+            var owner = EvidenceDecoder.Type(member.Parent) with { SignatureKind = (byte)SignatureTypeKind.ValueType };
+            if (!owner.Same(receiver)) return null;
+            var shape = EvidenceDecoder.Method(member.Signature);
+            return IsReaderValue(shape.Return) && IsProviderValueGetter(handle, shape) ? shape.Return : null;
+        }
+
+        // These values only travel through managed locals and exact, by-value
+        // calls. Provider metadata here never grants a stack-allocation layout.
+        private bool IsInlineTransportValue(Node value) => ResolveValueLayout(value) is not null ||
+            value is { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType } &&
+            trustedDelegateProviders?.TryGetValue(value.Assembly, out var provider) == true &&
+            provider.StackValues.TryGetValue(value.Name, out var layout) &&
+            VerifiedRuntimeType(layout.BaseType) == typeof(ValueType) &&
+            layout.Fields.All(field => ResolveValueLayout(field) is not null);
+
 
         // The borrowed argument is an independent local address. Its only
         // permitted uses in the callee copy fields out by value.

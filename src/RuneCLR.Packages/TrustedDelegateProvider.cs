@@ -18,16 +18,19 @@ public sealed class TrustedDelegateProvider
     internal ImmutableDictionary<string, Definition> Definitions { get; }
     internal ImmutableDictionary<string, ReferenceType> ReferenceTypes { get; }
     internal ImmutableDictionary<string, StackValueDefinition> StackValues { get; }
+    internal ImmutableDictionary<(string Owner, string Name), Node> ValueGetters { get; }
 
     private TrustedDelegateProvider(string identity, string hash, ImmutableDictionary<string, Definition> definitions,
         ImmutableDictionary<string, ReferenceType> referenceTypes,
-        ImmutableDictionary<string, StackValueDefinition>? stackValues = null)
+        ImmutableDictionary<string, StackValueDefinition>? stackValues = null,
+        ImmutableDictionary<(string Owner, string Name), Node>? valueGetters = null)
     {
         AssemblyIdentity = identity;
         ImageSha256 = hash;
         Definitions = definitions;
         ReferenceTypes = referenceTypes;
         StackValues = stackValues ?? ImmutableDictionary<string, StackValueDefinition>.Empty;
+        ValueGetters = valueGetters ?? ImmutableDictionary<(string, string), Node>.Empty;
         DelegateTypeNames = definitions.Keys.Order(StringComparer.Ordinal).ToImmutableArray();
     }
 
@@ -75,11 +78,52 @@ public sealed class TrustedDelegateProvider
             }
             if (definitions.Count != selected.Count) throw Error("A selected delegate definition was not found in the provider.");
             return new(identity, Convert.ToHexString(SHA256.HashData(snapshot)).ToLowerInvariant(), definitions.ToImmutable(),
-                ReadReferenceTypes(reader, decoder));
+                ReadReferenceTypes(reader, decoder), ReadStackValues(reader, decoder), ReadValueGetters(reader, decoder));
         }
         catch (Exception e) when (e is BadImageFormatException or ArgumentException or InvalidOperationException or
             IndexOutOfRangeException or OverflowException)
         { throw Error("Malformed trusted delegate metadata: " + e.GetType().Name); }
+    }
+
+
+    private static ImmutableDictionary<(string Owner, string Name), Node> ReadValueGetters(
+        MetadataReader reader, Decoder decoder)
+    {
+        var result = ImmutableDictionary.CreateBuilder<(string, string), Node>();
+        var ambiguous = new HashSet<(string, string)>();
+        foreach (var handle in reader.TypeDefinitions)
+        {
+            var type = reader.GetTypeDefinition(handle);
+            if ((type.Attributes & TypeAttributes.VisibilityMask) != TypeAttributes.Public ||
+                type.GetGenericParameters().Count != 0) continue;
+            foreach (var property in type.GetProperties())
+            {
+                var getter = reader.GetPropertyDefinition(property).GetAccessors().Getter;
+                if (getter.IsNil) continue;
+                var method = reader.GetMethodDefinition(getter);
+                if ((method.Attributes & (MethodAttributes.MemberAccessMask | MethodAttributes.Static |
+                        MethodAttributes.Virtual | MethodAttributes.Abstract | MethodAttributes.PinvokeImpl))
+                    != MethodAttributes.Public || method.ImplAttributes != MethodImplAttributes.IL ||
+                    method.RelativeVirtualAddress == 0) continue;
+                var signature = reader.GetBlobReader(method.Signature);
+                if (signature.Length is < 3 or > 7 || signature.ReadByte() != 0x20 ||
+                    signature.ReadByte() != 0 || signature.ReadByte() is not
+                        ((byte)SignatureTypeKind.ValueType or (byte)SignatureTypeCode.Single or (byte)SignatureTypeCode.Double))
+                    continue;
+                var shape = decoder.Method(method.Signature);
+                if (shape is not { Header: 0x20, Arity: 0, Parameters: [], Return: var value } ||
+                    value.Kind is not (NodeKind.Named or NodeKind.Primitive)) continue;
+                var key = (decoder.Type(handle).Name, reader.GetString(method.Name));
+                if (result.ContainsKey(key))
+                {
+                    result.Remove(key);
+                    ambiguous.Add(key);
+                }
+                else if (!ambiguous.Contains(key))
+                    result.Add(key, value);
+            }
+        }
+        return result.ToImmutable();
     }
 
     internal static TrustedDelegateProvider FromAuthorImage(ReadOnlyMemory<byte> image)

@@ -101,9 +101,69 @@ internal static class InlineArrayCases
     }
 
 
+
+    private static void ProviderValueGetters()
+    {
+        var core = typeof(object).Assembly;
+        var json = typeof(System.Text.Json.Nodes.JsonNode).Assembly;
+        var runtime = Assembly.Load("System.Runtime");
+        var references = new[] { core.Location, runtime.Location, json.Location };
+        Assembly? Resolve(AssemblyName name) => new[] { core, runtime, json }.FirstOrDefault(
+            assembly => assembly.FullName == name.FullName);
+
+        byte[] Build(string name, string text, string[] refs)
+        {
+            var result = SourceCompiler.Compile(name, [new("Entry.cs", text)], refs);
+            Check.Assert(result.Succeeded, string.Join("; ", result.Diagnostics.Select(d => d.Message)));
+            return result.Assembly!;
+        }
+
+        byte[] Provider(string dispatch) => Build("VerifiedMetrics", $$"""
+            namespace Metrics;
+            public readonly struct Extent
+            {
+                readonly float width;
+                public Extent(float value) { width = value; }
+                public float Width => width;
+            }
+            public class Meter
+            {
+                public {{dispatch}} Extent Current => new(7f);
+            }
+            """, references);
+        var provider = Provider("");
+        string path = Path.Combine(Path.GetTempPath(), "RuneCLR-Metrics-" + Guid.NewGuid() + ".dll");
+        byte[] author;
+        try
+        {
+            File.WriteAllBytes(path, provider);
+            author = Build("MetricAuthor", """
+                using System.Text.Json.Nodes;
+                using Metrics;
+                public sealed class Entry
+                {
+                    public JsonArray Read(Meter meter) => new JsonArray([meter.Current.Width, meter.Current.Width]);
+                }
+                """, [.. references, path]);
+        }
+        finally { File.Delete(path); }
+
+        void Validate(Policy policy, byte[] image)
+        {
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [], typeof(RuneCLR.IMapScript).Assembly.FullName!,
+                policy, [TrustedDelegateProvider.CreateReferenceOnly(image)], true, true, Resolve);
+        }
+        var allow = new Policy();
+        Validate(allow, provider);
+        Check.Assert(allow.Proven > 0, "Expected verified compiler inline-array operations.");
+        var error = Check.Throws<InvalidDataException>(() => Validate(new Policy(), Provider("virtual")));
+        Check.Assert(error.Message.Contains("restricted intrinsic", StringComparison.Ordinal), error.Message);
+    }
+
     public static IEnumerable<(string, Action)> Cases()
     {
         yield return ("Scoped Span conversion and captured value reads preserve borrow boundaries", ScopedSpanAndFieldBorrows);
+        yield return ("Verified provider getters can supply inline elements without open dispatch", ProviderValueGetters);
         yield return ("Inline span readers bind plain value arguments and empty spans", () =>
         {
             var image = Compile("""
