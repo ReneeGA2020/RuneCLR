@@ -51,6 +51,50 @@ internal static class InlineArrayCases
 
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Inline spans reach a typed reader through a readonly local merge", () =>
+        {
+            var image = Compile("""
+                public static class SpanReader
+                {
+                    public static int Read(float value, bool choose)
+                    {
+                        ReadOnlySpan<float> first = [value, 2f];
+                        ReadOnlySpan<float> second = [3f, value];
+                        var selected = first;
+                        if (choose) selected = second;
+                        return Sum(1f, selected, first);
+                    }
+
+                    private static int Sum(float bias, ReadOnlySpan<float> first, ReadOnlySpan<float> second)
+                    {
+                        float result = bias;
+                        for (int i = 0; i < first.Length; i++) result += first[i];
+                        return (int)(result + second[0]);
+                    }
+                }
+                """);
+            var policy = new Policy();
+            Inspect(image, policy);
+            Check.Assert(policy.Proven > 0, "Expected verified readonly Span consumption.");
+            Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(deny: true)));
+        });
+        yield return ("Inline span copies require a proven writable destination", () =>
+        {
+            string Copy(string destination) => """
+                public static class SpanCopy
+                {
+                    public static int Read(int value, int[] other)
+                    {
+                        ReadOnlySpan<int> source = [value, 3];
+                        Span<int> target = DESTINATION;
+                        source.CopyTo(target);
+                        return target[0] + target[1];
+                    }
+                }
+                """.Replace("DESTINATION", destination, StringComparison.Ordinal);
+            Inspect(Compile(Copy("[value, 0, 1]")), new Policy());
+            Check.Throws<InvalidDataException>(() => Inspect(Compile(Copy("other")), new Policy()));
+        });
         yield return ("Inline buffers preserve typed layout for nested local values", () =>
         {
             var image = Compile("""
