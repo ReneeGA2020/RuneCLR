@@ -66,7 +66,7 @@ public static partial class GameplayCapabilityPolicy
                 {
                     var element = arguments.ReadByte();
                     if (element == (byte)SignatureTypeKind.ValueType)
-                        width = EnumWidth(arguments.ReadTypeHandle());
+                        width = ElementWidth(EnumStorage(arguments.ReadTypeHandle()));
                     else if (arguments.RemainingBytes == 0)
                         width = ElementWidth((SignatureTypeCode)element);
                 }
@@ -74,22 +74,26 @@ public static partial class GameplayCapabilityPolicy
             return true;
         }
 
-        private int EnumWidth(EntityHandle handle)
+        private SignatureTypeCode EnumStorage(EntityHandle handle)
         {
             SignatureTypeCode storage;
             if (handle.Kind == HandleKind.TypeDefinition)
             {
                 var type = metadata.GetTypeDefinition((TypeDefinitionHandle)handle);
-                if (!IsFrameworkTypeReference(type.BaseType, "System", "Enum")) return 0;
+                if (!IsFrameworkTypeReference(type.BaseType, "System", "Enum") ||
+                    (type.Attributes & (TypeAttributes.LayoutMask | TypeAttributes.Sealed)) != TypeAttributes.Sealed ||
+                    !type.GetLayout().IsDefault || type.GetGenericParameters().Count != 0)
+                    return SignatureTypeCode.Invalid;
                 var instanceFields = type.GetFields().Where(h =>
                     (metadata.GetFieldDefinition(h).Attributes & FieldAttributes.Static) == 0).Take(2).ToArray();
-                if (instanceFields is not [var fieldHandle]) return 0;
+                if (instanceFields is not [var fieldHandle]) return SignatureTypeCode.Invalid;
                 var field = metadata.GetFieldDefinition(fieldHandle);
                 if (!metadata.StringComparer.Equals(field.Name, "value__") ||
                     (field.Attributes & FieldAttributes.RTSpecialName) == 0 || !field.GetMarshallingDescriptor().IsNil)
-                    return 0;
+                    return SignatureTypeCode.Invalid;
                 var signature = metadata.GetBlobReader(field.Signature);
-                if (signature.Length != 2 || signature.ReadByte() != (byte)SignatureKind.Field) return 0;
+                if (signature.Length != 2 || signature.ReadByte() != (byte)SignatureKind.Field)
+                    return SignatureTypeCode.Invalid;
                 storage = (SignatureTypeCode)signature.ReadByte();
             }
             else if (handle.Kind == HandleKind.TypeReference &&
@@ -108,11 +112,11 @@ public static partial class GameplayCapabilityPolicy
                     _ => SignatureTypeCode.Invalid
                 };
             }
-            else return 0;
+            else return SignatureTypeCode.Invalid;
 
             return storage is SignatureTypeCode.SByte or SignatureTypeCode.Byte or SignatureTypeCode.Int16 or
                 SignatureTypeCode.UInt16 or SignatureTypeCode.Int32 or SignatureTypeCode.UInt32 or
-                SignatureTypeCode.Int64 or SignatureTypeCode.UInt64 ? ElementWidth(storage) : 0;
+                SignatureTypeCode.Int64 or SignatureTypeCode.UInt64 ? storage : SignatureTypeCode.Invalid;
         }
 
         private void CheckStaticSpanInitializerUse(byte[] il, ushort opcode, int start, int previous,

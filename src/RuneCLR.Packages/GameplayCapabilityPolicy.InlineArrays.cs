@@ -597,7 +597,8 @@ public static partial class GameplayCapabilityPolicy
             return i + 1 == ops.Count && ops[i].Name == "ret";
         }
 
-        private bool IsInlineElement(Node element) => InlineAccess(element) is not null || IsInlineReference(element) ||
+        private bool IsInlineElement(Node element) => InlineAccess(element) is not null || InlineEnumAccess(element) is not null ||
+            IsInlineReference(element) ||
             element.SignatureKind == (byte)SignatureTypeKind.ValueType &&
             (ResolveValueLayout(element) is not null ||
              element.DefinitionHandle.IsNil && VerifiedRuntimeType(element) is
@@ -615,6 +616,9 @@ public static partial class GameplayCapabilityPolicy
         private bool ConsumeInlineRead(LookupInstruction op, Node element)
         {
             if (InlineAccess(element) is { } access) return op.Name == access.Load;
+            if (InlineEnumAccess(element) is { } enumAccess)
+                return op.Name == enumAccess.Load ||
+                    op.Name == "ldobj" && SameElement(MetadataTokens.EntityHandle(op.Value), element);
             if (IsInlineReference(element)) return op.Name == "ldind.ref";
             if (op.Name == "ldobj") return SameElement(MetadataTokens.EntityHandle(op.Value), element);
             if (op.Name is not ("call" or "ldfld")) return false;

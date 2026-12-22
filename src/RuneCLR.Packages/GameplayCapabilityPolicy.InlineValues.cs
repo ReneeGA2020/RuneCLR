@@ -33,7 +33,7 @@ public static partial class GameplayCapabilityPolicy
                 _ => null
             };
 
-        private static string? InlineNumber(Node n) => InlineAccess(n)?.Store switch
+        private string? InlineNumber(Node n) => (InlineAccess(n)?.Store ?? InlineEnumAccess(n)?.Store) switch
         {
             "stind.i1" or "stind.i2" or "stind.i4" => "i4",
             "stind.i8" => "i8",
@@ -54,7 +54,26 @@ public static partial class GameplayCapabilityPolicy
 
         // A typed class reference is used only as a value. Its managed reference
         // store has the same width and write-barrier requirements as string.
-        private string? InlineStore(Node type) => InlineAccess(type)?.Store ?? (IsInlineReference(type) ? "stind.ref" : null);
+        private string? InlineStore(Node type) => InlineAccess(type)?.Store ?? InlineEnumAccess(type)?.Store ??
+            (IsInlineReference(type) ? "stind.ref" : null);
+
+        private (string Load, string Store)? InlineEnumAccess(Node type)
+        {
+            if (type is not { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType,
+                    DefinitionHandle.IsNil: false })
+                return null;
+            return EnumStorage(type.DefinitionHandle) switch
+            {
+                SignatureTypeCode.Byte => ("ldind.u1", "stind.i1"),
+                SignatureTypeCode.SByte => ("ldind.i1", "stind.i1"),
+                SignatureTypeCode.UInt16 => ("ldind.u2", "stind.i2"),
+                SignatureTypeCode.Int16 => ("ldind.i2", "stind.i2"),
+                SignatureTypeCode.UInt32 => ("ldind.u4", "stind.i4"),
+                SignatureTypeCode.Int32 => ("ldind.i4", "stind.i4"),
+                SignatureTypeCode.UInt64 or SignatureTypeCode.Int64 => ("ldind.i8", "stind.i8"),
+                _ => null
+            };
+        }
 
         private bool IsInlineTuple(Node type) => type is { Kind: NodeKind.Generic, Children.Length: > 1 } &&
             VerifiedRuntimeType(type.Children[0]) is { IsValueType: true, Namespace: "System" } definition &&
@@ -211,6 +230,19 @@ public static partial class GameplayCapabilityPolicy
                         if (!ConsumeInlineFormatting(ops, ref i, receiver)) return false;
                         values.Push(RuntimeType(typeof(string)));
                     }
+                    continue;
+                }
+                if (op.Name == "ldsfld")
+                {
+                    if (MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.FieldDefinition } staticField)
+                        return false;
+                    var field = metadata.GetFieldDefinition((FieldDefinitionHandle)staticField);
+                    if ((field.Attributes & FieldAttributes.Static) == 0 || field.GetRelativeVirtualAddress() != 0)
+                        return false;
+                    BoundedSignature.Check(metadata, field.Signature, SignatureKind.Field);
+                    var fieldType = field.DecodeSignature(EvidenceDecoder, null);
+                    if (!IsInlineElement(fieldType)) return false;
+                    values.Push(fieldType);
                     continue;
                 }
                 if (op.Name == "ldfld")
@@ -370,7 +402,7 @@ public static partial class GameplayCapabilityPolicy
                 (parameters == 0 || signature.Parameters[0] is { Kind: NodeKind.Primitive, Name: "System.String" });
         }
 
-        private static bool ConsumeInlineCondition(string name, Stack<Node> values)
+        private bool ConsumeInlineCondition(string name, Stack<Node> values)
         {
             if (name is "brtrue" or "brtrue.s" or "brfalse" or "brfalse.s")
                 return values.Count == 1 && InlineNumber(values.Pop()) is "i4" or "i8";

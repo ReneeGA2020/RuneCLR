@@ -3,7 +3,6 @@ using System.Collections.Immutable;
 using System.Reflection.Emit;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
-using static RuneCLR.Packages.TrustedDelegateProvider;
 
 namespace RuneCLR.Packages;
 
