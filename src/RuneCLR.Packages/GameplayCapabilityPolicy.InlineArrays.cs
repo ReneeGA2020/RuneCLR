@@ -272,7 +272,10 @@ public static partial class GameplayCapabilityPolicy
             var locals = DecodeEvidenceLocals(signature);
             var arguments = EvidenceDecoder.Method(caller.Signature).Parameters;
             if ((caller.Attributes & MethodAttributes.Static) == 0)
-                arguments = arguments.Insert(0, EvidenceDecoder.Type(caller.GetDeclaringType()));
+                arguments = arguments.Insert(0, EvidenceDecoder.Type(caller.GetDeclaringType()) with
+                {
+                    SignatureKind = (byte)SignatureTypeKind.Class
+                });
             var targets = new Dictionary<int, int>();
             var firstUse = new Dictionary<int, int>();
             var lastUse = new Dictionary<int, int>();

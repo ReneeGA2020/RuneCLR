@@ -167,7 +167,7 @@ public static partial class GameplayCapabilityPolicy
             if (verifiedConstructors.Count != 0)
                 ProveValueSpanLocalUses(instructions, locals, blocks, verifiedConstructors, spanLocals!,
                     DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature)),
-                    EvidenceDecoder.Method(method.Signature));
+                    EvidenceDecoder.Method(method.Signature), method.GetDeclaringType());
             return proof;
         }
 

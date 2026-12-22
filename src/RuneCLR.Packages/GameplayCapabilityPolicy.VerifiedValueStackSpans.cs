@@ -20,6 +20,55 @@ public static partial class GameplayCapabilityPolicy
         private readonly Dictionary<int, StackValue> verifiedValueSpanConstructors = [];
         private readonly Dictionary<int, Node> verifiedValueSpanItems = [];
         private readonly Dictionary<int, Node> verifiedValueSpanLengths = [];
+        private sealed record ByValueCall(Node? Receiver, MethodShape Signature);
+        private readonly Dictionary<(int, bool), ByValueCall?> verifiedByValueCalls = [];
+
+        private ByValueCall? CheckByValueCall(LookupInstruction instruction)
+        {
+            bool virtualCall = instruction.Name == "callvirt";
+            var key = (instruction.Value, virtualCall);
+            if (verifiedByValueCalls.TryGetValue(key, out var previous)) return previous;
+            var token = MetadataTokens.EntityHandle(instruction.Value);
+            var result = token.Kind switch
+            {
+                HandleKind.MethodDefinition => Inspect(metadata, pe, EvidenceDecoder, (MethodDefinitionHandle)token),
+                HandleKind.MemberReference => WithPeerMethod((MemberReferenceHandle)token, Inspect),
+                _ => null
+            };
+            return verifiedByValueCalls[key] = result;
+
+            ByValueCall? Inspect(MetadataReader reader, System.Reflection.PortableExecutable.PEReader image,
+                Decoder decoder, MethodDefinitionHandle handle)
+            {
+                var method = reader.GetMethodDefinition(handle);
+                if ((method.Attributes & (MethodAttributes.Abstract | MethodAttributes.PinvokeImpl)) != 0 ||
+                    method.ImplAttributes != MethodImplAttributes.IL || method.RelativeVirtualAddress == 0 ||
+                    reader.GetString(method.Name) is ".ctor" or ".cctor")
+                    return null;
+                var owner = method.GetDeclaringType();
+                var type = reader.GetTypeDefinition(owner);
+                bool instance = (method.Attributes & MethodAttributes.Static) == 0;
+                if (type.GetGenericParameters().Count != 0 || virtualCall && (!instance ||
+                    (method.Attributes & (MethodAttributes.Virtual | MethodAttributes.Final)) == MethodAttributes.Virtual &&
+                    (type.Attributes & TypeAttributes.Sealed) == 0))
+                    return null;
+                var signature = decoder.Method(method.Signature);
+                if (signature.Arity != 0 || signature.Header != (instance ? 0x20 : 0) ||
+                    ResolveValueLayout(signature.Return) is null ||
+                    signature.Parameters.Any(parameter => ResolveValueLayout(parameter) is null))
+                    return null;
+                var receiver = instance ? decoder.Type(owner) with { SignatureKind = (byte)SignatureTypeKind.Class } : null;
+                if (receiver is not null && !IsInlineReference(receiver)) return null;
+                var body = image.GetMethodBody(method.RelativeVirtualAddress);
+                if (body.Size > 1024 || !body.ExceptionRegions.IsEmpty ||
+                    DecodeLookupInstructions(body.GetILBytes()!).Any(op =>
+                        op.Name is "localloc" or "calli" or "jmp" or "cpblk" or "initblk" or "tail."))
+                    return null;
+                // The method's own image still undergoes ordinary admission.
+                // No destination address is present in its receiver or arguments.
+                return new(receiver, signature);
+            }
+        }
 
         private bool HasVerifiedValueOutputs(MethodDefinition method)
         {
@@ -135,8 +184,10 @@ public static partial class GameplayCapabilityPolicy
 
         private void ProveValueSpanLocalUses(List<LookupInstruction> ops, ImmutableArray<Shape> locals, HashSet<int> blocks,
             HashSet<int> verifiedConstructors, Dictionary<int, Node> spanLocals, ImmutableArray<Node> localTypes,
-            MethodShape caller)
+            MethodShape caller, TypeDefinitionHandle owner)
         {
+            var arguments = (caller.Header & 0x20) == 0 ? caller.Parameters :
+                caller.Parameters.Insert(0, EvidenceDecoder.Type(owner) with { SignatureKind = (byte)SignatureTypeKind.Class });
             bool SpanLocal(int index) => spanLocals.ContainsKey(index);
             bool SameLocal(int index, Node expected) =>
                 spanLocals.TryGetValue(index, out var actual) && SameStackValue(actual, expected);
@@ -172,7 +223,7 @@ public static partial class GameplayCapabilityPolicy
                     throw Invalid("A verified value span address must be used by its bounded indexer.");
                 int end = i + 3;
                 if (ops[end].Name != "ldobj" || !MatchesStackValue(ops[end].Value, element))
-                    end = FindVerifiedValueStore(ops, end, localTypes, element);
+                    end = FindVerifiedValueStore(ops, end, localTypes, arguments, element);
                 if (end < 0 || !SafeInterior(i, end))
                     throw Invalid("A verified value span element must be read or written by value.");
             }
@@ -210,21 +261,30 @@ public static partial class GameplayCapabilityPolicy
             }
         }
 
-        private int FindVerifiedValueStore(List<LookupInstruction> ops, int start, ImmutableArray<Node> locals, Node element)
+        private int FindVerifiedValueStore(List<LookupInstruction> ops, int start, ImmutableArray<Node> locals,
+            ImmutableArray<Node> arguments, Node element)
         {
             var values = new List<Node>();
-            for (int i = start; i < ops.Count && i - start < 32; i++)
+            for (int i = start; i < ops.Count && i - start < 64; i++)
             {
                 var op = ops[i];
-                int local = Slot(op, "ldloc");
-                if (local >= 0 && local < locals.Length && ResolveValueLayout(locals[local]) is not null)
-                    values.Add(locals[local]);
-                else if (op.Name == "ldc.r4")
-                    values.Add(new(NodeKind.Primitive, "System.Single", "", []));
-                else if (op.Name == "ldc.r8")
-                    values.Add(new(NodeKind.Primitive, "System.Double", "", []));
-                else if (TryGetInteger(op, out _))
-                    values.Add(new(NodeKind.Primitive, "System.Int32", "", []));
+                if (InlineLoad(op, locals, arguments) is { } value &&
+                    (ResolveValueLayout(value) is not null || IsInlineReference(value) || IsScopedOwnReceiver(value)))
+                    values.Add(value);
+                else if (TryReadValueParameter(ops, ref i, locals, arguments, out var indexed))
+                    values.Add(indexed);
+                else if (op.Name == "ldfld" && values.Count != 0 &&
+                    MetadataTokens.EntityHandle(op.Value) is { Kind: HandleKind.FieldDefinition } fieldToken)
+                {
+                    var field = metadata.GetFieldDefinition((FieldDefinitionHandle)fieldToken);
+                    if ((field.Attributes & FieldAttributes.Static) != 0 ||
+                        field.GetDeclaringType() != values[^1].DefinitionHandle ||
+                        !IsScopedOwnReceiver(values[^1])) return -1;
+                    CheckEncodedSignature(field.Signature, SignatureKind.Field);
+                    var fieldType = field.DecodeSignature(EvidenceDecoder, null);
+                    if (ResolveValueLayout(fieldType) is null && !IsInlineReference(fieldType)) return -1;
+                    values[^1] = fieldType;
+                }
                 else if (op.Name is "add" or "sub" or "mul" or "div" && values.Count >= 2 &&
                     values[^1].Kind == NodeKind.Primitive && values[^1].Same(values[^2]))
                     values.RemoveAt(values.Count - 1);
@@ -236,12 +296,48 @@ public static partial class GameplayCapabilityPolicy
                     values.RemoveRange(values.Count - signature.Parameters.Length, signature.Parameters.Length);
                     values.Add(constructed);
                 }
+                else if (op.Name is "call" or "callvirt" && CheckByValueCall(op) is { } call &&
+                    call.Signature.Parameters.Length + (call.Receiver is null ? 0 : 1) <= values.Count)
+                {
+                    int first = values.Count - call.Signature.Parameters.Length;
+                    if (!call.Signature.Parameters.Zip(values.Skip(first)).All(pair => SameStackValue(pair.Second, pair.First)))
+                        return -1;
+                    if (call.Receiver is { } receiver && (!IsInlineReference(values[--first]) ||
+                        !SameStackValue(values[first], receiver))) return -1;
+                    values.RemoveRange(first, values.Count - first);
+                    values.Add(call.Signature.Return);
+                }
                 else if (op.Name == "stobj" && values.Count == 1 && SameStackValue(values[0], element) &&
                     MatchesStackValue(op.Value, element))
                     return i;
                 else return -1;
             }
             return -1;
+        }
+
+        // The destination is below the modeled operand stack. A separate
+        // readonly parameter's indexer may contribute a value, never a byref.
+        private bool TryReadValueParameter(List<LookupInstruction> ops, ref int index,
+            ImmutableArray<Node> locals, ImmutableArray<Node> arguments, out Node value)
+        {
+            value = null!;
+            if (index > ops.Count - 4 || ops[index].Name is not ("ldarga" or "ldarga.s") ||
+                (uint)ops[index].Value >= arguments.Length ||
+                arguments[ops[index].Value] is not { Kind: NodeKind.Generic, Children: [_, var element] } source ||
+                !SpanOf(source, element) || ResolveValueLayout(element) is null ||
+                InlineLoad(ops[index + 1], locals, arguments) is not { } idx || !IsInt(idx) ||
+                ops[index + 2].Name != "call" ||
+                MetadataTokens.EntityHandle(ops[index + 2].Value) is not { Kind: HandleKind.MemberReference } token)
+                return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)token);
+            if (member.GetKind() != MemberReferenceKind.Method || !SpanOf(EvidenceDecoder.Type(member.Parent), element) ||
+                !IsInlineItem(member, EvidenceDecoder.Method(member.Signature), writable: false)) return false;
+            var read = ops[index + 3];
+            if (InlineAccess(element) is { } scalar ? read.Name != scalar.Load :
+                read.Name != "ldobj" || !MatchesStackValue(read.Value, element)) return false;
+            value = element;
+            index += 3;
+            return true;
         }
 
         private bool TryVerifiedValueConstructor(int token, out Node type, out MethodShape signature)

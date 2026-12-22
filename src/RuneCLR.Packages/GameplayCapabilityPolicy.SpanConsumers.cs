@@ -28,7 +28,13 @@ public static partial class GameplayCapabilityPolicy
 
         private bool SameReaderValue(Node actual, Node expected) =>
             ReaderScalar(expected) is { } scalar ? ReaderScalar(actual) == scalar :
-            IsReaderValue(actual) && IsReaderValue(expected) && SameStackValue(actual, expected);
+            IsReaderValue(actual) && IsReaderValue(expected) && SameStackValue(actual, expected) ||
+            IsScopedOwnReceiver(actual) && IsScopedOwnReceiver(expected) &&
+                actual.DefinitionHandle == expected.DefinitionHandle;
+
+        private bool IsScopedOwnReceiver(Node type) =>
+            type.Assembly == ownIdentity && !type.DefinitionHandle.IsNil &&
+            IsRuntimeType(metadata.GetTypeDefinition(type.DefinitionHandle).BaseType, typeof(object));
 
         private enum ReaderKind { Integer, Float, SpanAddress, ElementAddress, Value, ValueAddress }
         private readonly record struct ReaderValue(ReaderKind Kind, int Argument = -1, Node? Type = null);
@@ -42,7 +48,7 @@ public static partial class GameplayCapabilityPolicy
             {
                 parameters = handle.Kind switch
                 {
-                    HandleKind.MethodDefinition => CheckReadOnlySpanConsumer(metadata, pe, EvidenceDecoder, (MethodDefinitionHandle)handle),
+                    HandleKind.MethodDefinition => CheckLocalSpanConsumer((MethodDefinitionHandle)handle),
                     HandleKind.MethodSpecification => CheckSpecializedSpanConsumer((MethodSpecificationHandle)handle),
                     HandleKind.MemberReference => CheckPeerSpanConsumer((MemberReferenceHandle)handle),
                     _ => default
@@ -50,6 +56,99 @@ public static partial class GameplayCapabilityPolicy
                 readOnlySpanConsumers.Add(handle, parameters);
             }
             return !parameters.IsDefault;
+        }
+
+        private ImmutableArray<Node> CheckLocalSpanConsumer(MethodDefinitionHandle handle)
+        {
+            var reader = CheckReadOnlySpanConsumer(metadata, pe, EvidenceDecoder, handle);
+            return reader.IsDefault ? CheckScopedInstanceConsumer(handle) : reader;
+        }
+
+        // The ordinary assembly checks still validate effects and writable
+        // locals. Here prove the narrower property needed at the call site:
+        // none of the incoming readonly spans (or their element addresses)
+        // can reach an effect or outlive this call.
+        private ImmutableArray<Node> CheckScopedInstanceConsumer(MethodDefinitionHandle handle)
+        {
+            var method = metadata.GetMethodDefinition(handle);
+            if ((method.Attributes & (MethodAttributes.Static | MethodAttributes.Virtual |
+                    MethodAttributes.Abstract | MethodAttributes.PinvokeImpl)) != 0 ||
+                method.ImplAttributes != MethodImplAttributes.IL || method.RelativeVirtualAddress == 0)
+                return default;
+            var owner = method.GetDeclaringType();
+            if (metadata.GetTypeDefinition(owner).GetGenericParameters().Count != 0) return default;
+            var self = EvidenceDecoder.Type(owner) with { SignatureKind = (byte)SignatureTypeKind.Class };
+            if (!IsScopedOwnReceiver(self)) return default;
+            var signature = EvidenceDecoder.Method(method.Signature);
+            if (signature is not { Header: 0x20, Arity: 0, Return.Kind: NodeKind.Primitive, Return.Name: "System.Void" } ||
+                signature.Parameters.Length is < 1 or > 16) return default;
+            var arguments = signature.Parameters.Insert(0, self);
+            var spans = new Dictionary<int, Node>();
+            for (int i = 1; i < arguments.Length; ++i)
+            {
+                if (IsReaderValue(arguments[i])) continue;
+                if (arguments[i] is not { Kind: NodeKind.Generic, Children: [_, var element] } span ||
+                    !SpanOf(span, element) || ResolveValueLayout(element) is null) return default;
+                spans.Add(i, element);
+            }
+            if (spans.Count == 0) return default;
+            var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+            if (!body.ExceptionRegions.IsEmpty || !body.LocalVariablesInitialized || body.Size > 2048) return default;
+            var bytes = body.GetILBytes()!;
+            var locals = body.LocalSignature.IsNil ? [] :
+                DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature));
+            var ops = DecodeLookupInstructions(bytes);
+            var entries = new HashSet<int>();
+            foreach (var op in ops)
+            {
+                if (op.Operand is System.Reflection.Emit.OperandType.InlineBrTarget or
+                    System.Reflection.Emit.OperandType.ShortInlineBrTarget) entries.Add(op.End + op.Value);
+                if (op.Operand == System.Reflection.Emit.OperandType.InlineSwitch)
+                    for (int p = op.Offset + 5; p < op.End; p += 4)
+                        entries.Add(op.End + System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(p)));
+            }
+            for (int i = 0; i < ops.Count; ++i)
+            {
+                var op = ops[i];
+                if (spans.ContainsKey(Slot(op, "ldarg")) || spans.ContainsKey(Slot(op, "starg"))) return default;
+                if (!spans.TryGetValue(Slot(op, "ldarga"), out var element)) continue;
+                int start = i;
+                if (i + 1 >= ops.Count) return default;
+                if (IsLength(ops[i + 1], element)) i++;
+                else if (i + 2 < ops.Count && Slot(ops[i + 1], "ldloc") is >= 0 and var local &&
+                    (uint)local < locals.Length && SpanOf(locals[local], element, writable: true) &&
+                    IsInlineCopy(ops[i + 2], element, writable: false))
+                    i += 2;
+                else if (TryReadValueParameter(ops, ref i, locals, arguments, out _)) { }
+                else if (i + 3 < ops.Count && InlineLoad(ops[i + 1], locals, arguments) is { } index && IsInt(index) &&
+                    TryIndex(ops[i + 2], element) && ops[i + 3].Name == "ldfld" &&
+                    TryReadElementField(metadata, EvidenceDecoder, element,
+                        MetadataTokens.EntityHandle(ops[i + 3].Value), out _))
+                    i += 3;
+                else return default;
+                for (int j = start + 1; j <= i; j++)
+                    if (entries.Contains(ops[j].Offset)) return default;
+            }
+            return arguments;
+
+            bool IsLength(LookupInstruction op, Node element) =>
+                SpanMember(op, element) is { } member &&
+                metadata.StringComparer.Equals(member.Name, "get_Length") &&
+                EvidenceDecoder.Method(member.Signature) is { Header: 0x20, Arity: 0, Parameters: [] } length &&
+                IsInt(length.Return);
+
+            bool TryIndex(LookupInstruction op, Node element) =>
+                SpanMember(op, element) is { } member &&
+                IsInlineItem(member, EvidenceDecoder.Method(member.Signature), writable: false);
+
+            MemberReference? SpanMember(LookupInstruction op, Node element)
+            {
+                if (op.Name != "call" || MetadataTokens.EntityHandle(op.Value) is not
+                    { Kind: HandleKind.MemberReference } target) return null;
+                var member = metadata.GetMemberReference((MemberReferenceHandle)target);
+                return member.GetKind() == MemberReferenceKind.Method &&
+                    SpanOf(EvidenceDecoder.Type(member.Parent), element) ? member : null;
+            }
         }
 
         private ImmutableArray<Node> CheckSpecializedSpanConsumer(MethodSpecificationHandle handle)
@@ -62,7 +161,11 @@ public static partial class GameplayCapabilityPolicy
             return CheckReadOnlySpanConsumer(metadata, pe, decoder, (MethodDefinitionHandle)spec.Method, arguments);
         }
 
-        private ImmutableArray<Node> CheckPeerSpanConsumer(MemberReferenceHandle handle)
+        private ImmutableArray<Node> CheckPeerSpanConsumer(MemberReferenceHandle handle) =>
+            WithPeerMethod(handle, (reader, image, decoder, target) => CheckReadOnlySpanConsumer(reader, image, decoder, target));
+
+        private T? WithPeerMethod<T>(MemberReferenceHandle handle,
+            Func<MetadataReader, PEReader, Decoder, MethodDefinitionHandle, T> inspect)
         {
             var reference = metadata.GetMemberReference(handle);
             if (privateConsumerImages is null || privateDelegateDefinitions is null ||
@@ -114,7 +217,7 @@ public static partial class GameplayCapabilityPolicy
                     target = candidateHandle;
                 }
             }
-            return target.IsNil ? default : CheckReadOnlySpanConsumer(reader, image, decoder, target);
+            return target.IsNil ? default : inspect(reader, image, decoder, target);
         }
 
         // Abstractly execute only by-value operations. A Span address can enter
