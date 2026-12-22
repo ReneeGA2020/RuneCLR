@@ -160,10 +160,64 @@ internal static class InlineArrayCases
         Check.Assert(error.Message.Contains("restricted intrinsic", StringComparison.Ordinal), error.Message);
     }
 
+
+    private static void PrivateFieldValueFlow()
+    {
+        var core = typeof(object).Assembly;
+        var runtime = Assembly.Load("System.Runtime");
+        var json = typeof(System.Text.Json.Nodes.JsonNode).Assembly;
+        var numerics = typeof(System.Numerics.Vector2).Assembly;
+        var framework = new[] { core, runtime, json, numerics }.Distinct().ToArray();
+        var refs = framework.Select(a => a.Location).ToArray();
+        Assembly? Resolve(AssemblyName name) => framework.FirstOrDefault(a => a.FullName == name.FullName);
+        byte[] Build(string name, string source, string[] references)
+        {
+            var result = SourceCompiler.Compile(name, [new("Entry.cs", source)], references);
+            Check.Assert(result.Succeeded, string.Join("; ", result.Diagnostics.Select(d => d.Message)));
+            return result.Assembly!;
+        }
+        byte[] Peer(string dispatch) => Build("PrivateState", $$"""
+            using System.Numerics;
+            public class State
+            {
+                private Vector2 position;
+                public void Write(float x) => position.X = x;
+                public {{dispatch}} Vector2 Position => position;
+            }
+            """, refs);
+        var peer = Peer("");
+        using var temp = new TempDirectory();
+        var path = Path.Combine(temp.Path, "PrivateState.dll");
+        File.WriteAllBytes(path, peer);
+        var author = Build("PrivateFieldAuthor", """
+            using System.Text.Json.Nodes;
+            public sealed class Entry
+            {
+                private readonly State state = new();
+                public JsonArray Read()
+                {
+                    state.Write(7);
+                    return new JsonArray([state.Position.X, state.Position.Y]);
+                }
+            }
+            """, [.. refs, path]);
+
+        var identity = AssemblyName.GetAssemblyName(path).FullName!;
+        void Validate(Policy policy, byte[] image) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [identity],
+                typeof(RuneCLR.IMapScript).Assembly.FullName!, policy, [], true, true, Resolve, [image]);
+        var allow = new Policy();
+        Validate(allow, peer);
+        Check.Assert(allow.Proven > 0, "Expected verified inline-array operations.");
+        var denied = Check.Throws<InvalidDataException>(() => Validate(new Policy(), Peer("virtual")));
+        Check.Assert(denied.Message.Contains("restricted intrinsic", StringComparison.Ordinal), denied.Message);
+    }
+
     public static IEnumerable<(string, Action)> Cases()
     {
         yield return ("Scoped Span conversion and captured value reads preserve borrow boundaries", ScopedSpanAndFieldBorrows);
         yield return ("Verified provider getters can supply inline elements without open dispatch", ProviderValueGetters);
+        yield return ("Private author fields compose with same-batch value getters", PrivateFieldValueFlow);
         yield return ("Inline span readers bind plain value arguments and empty spans", () =>
         {
             var image = Compile("""

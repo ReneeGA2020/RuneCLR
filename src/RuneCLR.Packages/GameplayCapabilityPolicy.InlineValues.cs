@@ -317,8 +317,13 @@ public static partial class GameplayCapabilityPolicy
                         var member = metadata.GetMemberReference((MemberReferenceHandle)fieldHandle);
                         if (member.GetKind() != MemberReferenceKind.Field || !values.TryPop(out var receiver)) return false;
                         var owner = EvidenceDecoder.Type(member.Parent);
-                        if (!IsInlineTuple(owner) || !owner.Same(receiver, SameRuntimeType)) return false;
-                        var fieldValue = EvidenceDecoder.Field(member).Substitute(owner.Children.RemoveAt(0));
+                        Node fieldValue;
+                        if (IsInlineTuple(owner) && owner.Same(receiver, SameRuntimeType))
+                            fieldValue = EvidenceDecoder.Field(member).Substitute(owner.Children.RemoveAt(0));
+                        else if (ResolveValueLayout(receiver) is not null && TryReadElementField(metadata, EvidenceDecoder,
+                            receiver, fieldHandle, out _))
+                            fieldValue = EvidenceDecoder.Field(member);
+                        else return false;
                         if (!IsInlineElement(fieldValue)) return false;
                         values.Push(fieldValue);
                         continue;
@@ -328,7 +333,8 @@ public static partial class GameplayCapabilityPolicy
                     if ((field.Attributes & FieldAttributes.Static) != 0 || !Receiver(field.GetDeclaringType())) return false;
                     CheckEncodedSignature(field.Signature, SignatureKind.Field);
                     var fieldType = field.DecodeSignature(EvidenceDecoder, null);
-                    if (InlineAccess(fieldType) is null && !fieldType.Same(element)) return false;
+                    if (InlineAccess(fieldType) is null && !fieldType.Same(element) &&
+                        !IsInlineReference(fieldType) && !IsInlineTransportValue(fieldType)) return false;
                     values.Push(fieldType);
                     continue;
                 }
@@ -350,6 +356,7 @@ public static partial class GameplayCapabilityPolicy
                 if (op.Name is not ("call" or "callvirt")) return false;
                 var handle = MetadataTokens.EntityHandle(op.Value);
                 MethodShape method;
+                bool verifiedPeerResult = false;
                 if (handle.Kind == HandleKind.MethodDefinition)
                 {
                     var definition = metadata.GetMethodDefinition((MethodDefinitionHandle)handle);
@@ -370,12 +377,14 @@ public static partial class GameplayCapabilityPolicy
                         var owner = EvidenceDecoder.Type(member.Parent) with { SignatureKind = (byte)SignatureTypeKind.Class };
                         if (!method.Parameters.IsEmpty || !values.TryPop(out var receiver) ||
                             !IsInlineReference(owner) || !InlineAssignable(receiver, owner)) return false;
+                        verifiedPeerResult = method.Return.Kind == NodeKind.Named && IsReaderValue(method.Return) &&
+                            CheckByValueCall(op) is { Receiver: { } target } && InlineAssignable(receiver, target);
                     }
                     else if (method.Header != 0 || op.Name != "call") return false;
                 }
                 else return false;
                 if (method.Arity != 0 || InlineAccess(method.Return) is null && !method.Return.Same(element) &&
-                    !IsInlineReference(method.Return) && !IsProviderValueGetter(handle, method)) return false;
+                    !IsInlineReference(method.Return) && !verifiedPeerResult && !IsProviderValueGetter(handle, method)) return false;
                 for (int p = method.Parameters.Length - 1; p >= 0; p--)
                 {
                     var parameter = method.Parameters[p];
@@ -388,7 +397,7 @@ public static partial class GameplayCapabilityPolicy
             return false;
 
             bool Receiver(TypeDefinitionHandle owner) =>
-                values.TryPop(out var obj) && !owner.IsNil && obj.DefinitionHandle == owner;
+                values.TryPop(out var obj) && obj.Assembly == ownIdentity && !owner.IsNil && obj.DefinitionHandle == owner;
         }
 
         private bool IsProviderValueGetter(EntityHandle handle, MethodShape shape)
