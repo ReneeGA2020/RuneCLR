@@ -231,6 +231,12 @@ public static partial class GameplayCapabilityPolicy
                     values.Push(RuntimeType(typeof(object)));
                     continue;
                 }
+                if (op.Name == "newobj")
+                {
+                    if (!ConsumeInlineValueConstructor(op, element, values)) return false;
+                    values.Push(element);
+                    continue;
+                }
                 if (op.Name is not ("call" or "callvirt")) return false;
                 var handle = MetadataTokens.EntityHandle(op.Value);
                 MethodShape method;
@@ -272,6 +278,31 @@ public static partial class GameplayCapabilityPolicy
 
             bool Receiver(TypeDefinitionHandle owner) =>
                 values.TryPop(out var obj) && !owner.IsNil && obj.DefinitionHandle == owner;
+        }
+
+        // Value constructors consume only modeled scalar arguments and produce the
+        // exact verified element. The destination never reaches the constructor.
+        private bool ConsumeInlineValueConstructor(LookupInstruction op, Node element, Stack<Node> values)
+        {
+            if (MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.MemberReference } handle ||
+                ResolveValueLayout(element) is null || VerifiedRuntimeType(element) is not { } type) return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+            if (member.GetKind() != MemberReferenceKind.Method ||
+                !metadata.StringComparer.Equals(member.Name, ".ctor") ||
+                !SameElement(member.Parent, element)) return false;
+            var signature = EvidenceDecoder.Method(member.Signature);
+            if (signature is not { Header: 0x20, Arity: 0,
+                Return: { Kind: NodeKind.Primitive, Name: "System.Void" } }) return false;
+            var parameterTypes = new Type[signature.Parameters.Length];
+            for (int i = parameterTypes.Length - 1; i >= 0; i--)
+            {
+                var parameter = signature.Parameters[i];
+                if (InlineNumber(parameter) is null || InlineAccess(parameter) is not { } access ||
+                    !values.TryPop(out var argument) || !InlineAssignable(argument, parameter)) return false;
+                parameterTypes[i] = access.Type;
+            }
+            return type.GetConstructor(BindingFlags.Public | BindingFlags.Instance | BindingFlags.ExactBinding,
+                binder: null, parameterTypes, modifiers: null) is { };
         }
 
         private bool ConsumeInlineFormatting(List<LookupInstruction> ops, ref int i, Node receiver)

@@ -51,6 +51,34 @@ internal static class InlineArrayCases
 
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Inline buffers admit verified numeric value constructors", () =>
+        {
+            var framework = new[] { typeof(object).Assembly, typeof(System.Numerics.Vector2).Assembly }.Distinct().ToArray();
+            var result = SourceCompiler.Compile("InlineVectors", [new("Vectors.cs", """
+                using System;
+                using System.Numerics;
+                public static class Vectors
+                {
+                    public static int Read(float x)
+                    {
+                        ReadOnlySpan<Vector2> points = [new(x, 4), new(5, 7)];
+                        int sum = 0;
+                        foreach (var point in points) sum += (int)point.Y;
+                        return sum;
+                    }
+                }
+                """)], framework.Select(assembly => assembly.Location).ToArray());
+            Check.Assert(result.Succeeded, string.Join(", ", result.Diagnostics.Select(d => d.Message)));
+            var policy = new Policy();
+            void Validate(bool resolve, Policy access) =>
+                GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(result.Assembly!, [],
+                    typeof(RuneCLR.IMapScript).Assembly.FullName!, access, [], true, true,
+                    requested => resolve ? framework.FirstOrDefault(a => requested.Name == a.GetName().Name) : null);
+            Validate(true, policy);
+            Check.Assert(policy.Proven > 0, "Expected verified value initialization.");
+            Check.Throws<InvalidDataException>(() => Validate(false, new Policy()));
+            Check.Throws<InvalidDataException>(() => Validate(true, new Policy(deny: true)));
+        });
         yield return ("Inline buffers support JSON construction, boxed arguments and formatting in exception regions", () =>
         {
             var image = Compile("""
