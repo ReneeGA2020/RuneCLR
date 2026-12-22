@@ -302,6 +302,8 @@ public static partial class GameplayCapabilityPolicy
             var buffers = new HashSet<int>();
             var spans = new Dictionary<int, (Node Element, bool Writable)>();
             var pending = new SortedDictionary<int, (int End, Node Element)>();
+            var staticSpanLocals = new Dictionary<int, Node?>();
+            var staticSpanBranchTargets = targets.Keys.ToHashSet();
             var consumed = new HashSet<int>();
             for (var pos = 0; pos < ops.Count; pos++)
             {
@@ -389,7 +391,7 @@ public static partial class GameplayCapabilityPolicy
             {
                 var pushed = new List<(Node Type, bool Span)>();
                 end = start;
-                for (; end < ops.Count && pushed.Count < 32; end++)
+                for (; end < ops.Count && end - start < 256 && pushed.Count < 32; end++)
                 {
                     if (pending.TryGetValue(end, out var next))
                     {
@@ -404,8 +406,28 @@ public static partial class GameplayCapabilityPolicy
                         pushed.Add((empty, true));
                         end += 2;
                     }
+                    else if (TryReadStaticSpanLocal(end, out var staticElement))
+                        pushed.Add((staticElement, true));
+                    else if (TryReadOwnedValueField(end) is { } fieldValue)
+                    {
+                        pushed.Add((fieldValue, false));
+                        end++;
+                    }
                     else if (InlineLoad(ops[end], locals, arguments) is { } value && IsReaderValue(value))
                         pushed.Add((value, false));
+                    else if (TryReadRuntimeValueLocal(end) is { } localValue)
+                    {
+                        pushed.Add((localValue, false));
+                        end++;
+                    }
+                    else if (CheckRuntimeValueCall(ops[end]) is { Receiver: null, Signature: var call } &&
+                        IsReaderValue(call.Return) && call.Parameters.Length <= pushed.Count &&
+                        pushed.Skip(pushed.Count - call.Parameters.Length).Zip(call.Parameters)
+                            .All(pair => !pair.First.Span && SameReaderValue(pair.First.Type, pair.Second)))
+                    {
+                        pushed.RemoveRange(pushed.Count - call.Parameters.Length, call.Parameters.Length);
+                        pushed.Add((call.Return, false));
+                    }
                     else break;
                 }
                 if (end >= ops.Count || !TryReadOnlySpanConsumer(ops[end], out var parameters)) return false;
@@ -424,6 +446,76 @@ public static partial class GameplayCapabilityPolicy
                         return false;
                 }
                 return Protect(start - leading, end);
+            }
+
+            Node? TryReadOwnedValueField(int load)
+            {
+                if (load + 1 >= ops.Count || ops[load + 1] is not { Name: "ldfld" } op ||
+                    InlineLoad(ops[load], locals, arguments) is not
+                        { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType,
+                            DefinitionHandle.IsNil: false } receiver ||
+                    receiver.Assembly != ownIdentity ||
+                    !IsRuntimeType(metadata.GetTypeDefinition(receiver.DefinitionHandle).BaseType, typeof(ValueType)) ||
+                    MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.FieldDefinition } token)
+                    return null;
+                var field = metadata.GetFieldDefinition((FieldDefinitionHandle)token);
+                if (field.GetDeclaringType() != receiver.DefinitionHandle ||
+                    (field.Attributes & FieldAttributes.Static) != 0) return null;
+                CheckEncodedSignature(field.Signature, SignatureKind.Field);
+                var value = field.DecodeSignature(EvidenceDecoder, null);
+                return IsReaderValue(value) ? value : null;
+            }
+
+            Node? TryReadRuntimeValueLocal(int load)
+            {
+                int slot = Slot(ops[load], "ldloca");
+                if ((uint)slot >= locals.Length || load + 1 >= ops.Count ||
+                    ResolveValueLayout(locals[slot]) is null ||
+                    CheckRuntimeValueCall(ops[load + 1]) is not
+                        { Receiver: { } receiver, Signature: { Parameters: [], Return: var result } } ||
+                    VerifiedRuntimeType(locals[slot]) is not { } actual ||
+                    !ReferenceEquals(actual, VerifiedRuntimeType(receiver)) ||
+                    !IsReaderValue(result)) return null;
+                return result;
+            }
+
+            bool TryReadStaticSpanLocal(int load, out Node element)
+            {
+                element = null!;
+                int slot = Slot(ops[load], "ldloc");
+                if ((uint)slot >= locals.Length ||
+                    locals[slot] is not { Kind: NodeKind.Generic, Children: [_, var item] } ||
+                    !SpanOf(locals[slot], item)) return false;
+                if (!staticSpanLocals.TryGetValue(slot, out var proven))
+                    staticSpanLocals.Add(slot, proven = VerifyStaticSpanLocal(slot, item) ? item : null);
+                if (proven is null) return false;
+                element = proven;
+                return true;
+            }
+
+            // A zero-initialized local is either empty or assigned a verified RVA span.
+            // Taking its address would leave indirect writes outside this proof.
+            bool VerifyStaticSpanLocal(int slot, Node item)
+            {
+                var branchTargets = targets.Keys.ToHashSet();
+                bool initialized = false;
+                for (int i = 0; i < ops.Count; i++)
+                {
+                    if (Slot(ops[i], "ldloca") == slot) return false;
+                    if (Slot(ops[i], "stloc") != slot) continue;
+                    if (i < 2 || staticSpanBranchTargets.Contains(ops[i].Offset) ||
+                        CrossesExceptionBoundary(ops[i - 2].Offset, ops[i].Offset) ||
+                        ops[i - 2].Name != "ldtoken" ||
+                        MetadataTokens.EntityHandle(ops[i - 2].Value) is not { Kind: HandleKind.FieldDefinition } field ||
+                        ops[i - 1].Name != "call" ||
+                        MetadataTokens.EntityHandle(ops[i - 1].Value) is not { Kind: HandleKind.MethodSpecification } spec ||
+                        !IsStaticSpanInitializer(data, ops[i - 2].Offset, (FieldDefinitionHandle)field, staticSpanBranchTargets, body.ExceptionRegions) ||
+                        EvidenceDecoder.MethodArguments(metadata.GetMethodSpecification((MethodSpecificationHandle)spec))
+                            is not [var actual] || !actual.Same(item, SameRuntimeType))
+                        return false;
+                    initialized = true;
+                }
+                return initialized;
             }
 
             bool TryReadDefaultSpan(int start, out Node element)

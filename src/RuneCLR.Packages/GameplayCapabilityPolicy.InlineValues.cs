@@ -155,6 +155,17 @@ public static partial class GameplayCapabilityPolicy
                     values.Push(value);
                     continue;
                 }
+                if (op.Name == "ldelem")
+                {
+                    if (!values.TryPop(out var index) || !IsInt(index) ||
+                        !values.TryPop(out var array) ||
+                        array is not { Kind: NodeKind.SzArray, Children: [var item] } ||
+                        ResolveValueLayout(item) is null ||
+                        !MatchesStackValue(op.Value, item)) return false;
+                    // The CLR bounds-checks this value load. No element address is produced.
+                    values.Push(item);
+                    continue;
+                }
                 if (op.Name is "neg" or "not")
                 {
                     if (!values.TryPeek(out var unary) || InlineNumber(unary) is not { } kind ||

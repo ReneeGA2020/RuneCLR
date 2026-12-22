@@ -53,6 +53,7 @@ internal static class TrustedDelegateCases
         yield return ("Compiler array initialization keeps field handles confined to the real intrinsic", StaticArrayInitializers);
         yield return ("Compiler rectangular array initialization preserves the intrinsic policy", RectangularArrayInitializers);
         yield return ("Fixed value stack spans preserve layout, scope and total budget", FixedValueStackSpans);
+        yield return ("Computed vector and verified RVA span arguments preserve the admission boundary", ComputedSpanArguments);
         yield return ("Generated locals have a separate bounded signature budget", GeneratedLocalSignatures);
         yield return ("UTF-8 literals get readonly spans sourced from compiler data", StaticByteLiterals);
         yield return ("Managed in, out and ref declarations and calls preserve type and member policy", ManagedByRefSignatures);
@@ -688,7 +689,7 @@ internal static class TrustedDelegateCases
                     Span<Vector3> destination = n <= {{threshold}} ? stackalloc Vector3[n] : new Vector3[n];
                     source.CopyTo(destination);
                     Vector3 value = destination[0];
-                    destination[1] = value;
+                    destination[requested + 1] = value;
                     return value;
                 }
             }
@@ -700,6 +701,46 @@ internal static class TrustedDelegateCases
             Reject(() => Validate(MakeCopy("requested"), Resolve), "stack span length");
             Reject(() => Validate(MakeCopy("source.Length", 400), Resolve), "byte budget");
         }
+    }
+
+    private static void ComputedSpanArguments()
+    {
+        var runtime = typeof(System.Numerics.Vector3).Assembly;
+        var core = typeof(object).Assembly;
+        var references = new[] { CoreLib, runtime.Location }.Distinct().ToArray();
+        Assembly? Resolve(AssemblyName name) => new[] { core, runtime }.FirstOrDefault(
+            assembly => string.Equals(assembly.FullName, name.FullName, StringComparison.Ordinal));
+        byte[] Make() => Compile("ComputedSpanArguments", """
+            using System;
+            using System.Numerics;
+            public sealed class Entry
+            {
+                struct Direction { public Vector3 Axis; }
+                float recorded;
+                public float Run(Vector3[] values, int index)
+                {
+                    ReadOnlySpan<float> weights = [1f, 2f, 3f, 4f];
+                    Direction direction = new() { Axis = Vector3.UnitZ };
+                    Vector3 scale = values[index];
+                    Record([values[index], values[index + 1]], -direction.Axis * scale.Length(), weights);
+                    return recorded;
+                }
+
+                void Record(ReadOnlySpan<Vector3> points, Vector3 axis, ReadOnlySpan<float> weights)
+                {
+                    recorded = points[0].X + axis.Z + weights[0];
+                }
+            }
+            """, references);
+        void Validate(byte[] image, IApiAccessPolicy policy) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(image, [], Contract, policy, [],
+                true, false, Resolve);
+
+        var valid = Make();
+        Validate(valid, Allow);
+        Reject(() => Validate(valid, Policy(ApiPolicyDefault.Allow,
+            new ApiRule("deny-vector", ApiRuleEffect.Exclude, TypeName: "System.Numerics.Vector3",
+                MemberName: "get_UnitZ"))), "deny-vector");
     }
 
     private static void GeneratedLocalSignatures()

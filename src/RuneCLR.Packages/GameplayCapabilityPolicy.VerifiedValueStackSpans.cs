@@ -22,6 +22,46 @@ public static partial class GameplayCapabilityPolicy
         private readonly Dictionary<int, Node> verifiedValueSpanLengths = [];
         private sealed record ByValueCall(Node? Receiver, MethodShape Signature);
         private readonly Dictionary<(int, bool), ByValueCall?> verifiedByValueCalls = [];
+        private readonly Dictionary<int, ByValueCall?> runtimeValueCalls = [];
+
+        private ByValueCall? CheckRuntimeValueCall(LookupInstruction op)
+        {
+            if (op.Name != "call" || MetadataTokens.EntityHandle(op.Value) is not
+                { Kind: HandleKind.MemberReference } handle) return null;
+            if (runtimeValueCalls.TryGetValue(op.Value, out var prior)) return prior;
+            return runtimeValueCalls[op.Value] = Inspect();
+
+            ByValueCall? Inspect()
+            {
+                var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+                if (member.GetKind() != MemberReferenceKind.Method ||
+                    VerifiedRuntimeType(EvidenceDecoder.Type(member.Parent)) is not { } owner ||
+                    ResolveRuntimeValueLayout(owner, 0) is null) return null;
+                var shape = EvidenceDecoder.Method(member.Signature);
+                if (shape.Header is not (0 or 0x20) || shape.Arity != 0 || ResolveValueLayout(shape.Return) is null ||
+                    shape.Parameters.Any(p => ResolveValueLayout(p) is null)) return null;
+                var name = metadata.GetString(member.Name);
+                bool instance = shape.Header == 0x20;
+                var flags = BindingFlags.Public | BindingFlags.DeclaredOnly |
+                    (instance ? BindingFlags.Instance : BindingFlags.Static);
+                var matches = owner.GetMethods(flags)
+                    .Where(method => method.Name == name && !method.IsGenericMethod &&
+                        Matches(method.ReturnParameter, shape.Return) &&
+                        method.GetParameters() is var parameters && parameters.Length == shape.Parameters.Length &&
+                        parameters.Zip(shape.Parameters).All(pair => Matches(pair.First, pair.Second)))
+                    .Take(2).Count();
+                return matches == 1 ? new(instance ? RuntimeType(owner) : null, shape) : null;
+            }
+
+            bool Matches(ParameterInfo actual, Node expected)
+            {
+                if (actual.GetRequiredCustomModifiers().Length != 0 ||
+                    actual.GetOptionalCustomModifiers().Length != 0) return false;
+                return expected.Kind == NodeKind.Primitive
+                    ? actual.ParameterType.IsPrimitive && actual.ParameterType.FullName == expected.Name
+                    : ReferenceEquals(actual.ParameterType, VerifiedRuntimeType(expected));
+            }
+        }
 
         private ByValueCall? CheckByValueCall(LookupInstruction instruction)
         {
@@ -58,7 +98,7 @@ public static partial class GameplayCapabilityPolicy
                     signature.Parameters.Any(parameter => ResolveValueLayout(parameter) is null))
                     return null;
                 var receiver = instance ? decoder.Type(owner) with { SignatureKind = (byte)SignatureTypeKind.Class } : null;
-                if (receiver is not null && !IsInlineReference(receiver)) return null;
+                if (receiver is not null && !IsInlineReference(receiver) && !IsScopedOwnReceiver(receiver)) return null;
                 var body = image.GetMethodBody(method.RelativeVirtualAddress);
                 if (body.Size > 1024 || !body.ExceptionRegions.IsEmpty ||
                     DecodeLookupInstructions(body.GetILBytes()!).Any(op =>
@@ -218,10 +258,11 @@ public static partial class GameplayCapabilityPolicy
                 if (i + 1 < ops.Count && ops[i + 1].Name == "call" &&
                     verifiedValueSpanLengths.TryGetValue(ops[i + 1].Value, out var lengthType) &&
                     SameStackValue(lengthType, element) && SafeInterior(i, i + 1)) continue;
-                if (i + 3 >= ops.Count || !IsIndex(ops[i + 1]) || ops[i + 2].Name != "call" ||
-                    (!verifiedValueSpanItems.TryGetValue(ops[i + 2].Value, out var itemType) || !SameStackValue(itemType, element)))
+                int accessor = FindSpanIndexCall(ops, i + 1, localTypes, arguments);
+                if (accessor < 0 || accessor + 1 >= ops.Count ||
+                    !verifiedValueSpanItems.TryGetValue(ops[accessor].Value, out var itemType) || !SameStackValue(itemType, element))
                     throw Invalid("A verified value span address must be used by its bounded indexer.");
-                int end = i + 3;
+                int end = accessor + 1;
                 if (ops[end].Name != "ldobj" || !MatchesStackValue(ops[end].Value, element))
                     end = FindVerifiedValueStore(ops, end, localTypes, arguments, element);
                 if (end < 0 || !SafeInterior(i, end))
@@ -253,12 +294,23 @@ public static partial class GameplayCapabilityPolicy
                     IsInlineCopy(ops[load + 1], element, writable: false);
             }
 
-            bool IsIndex(LookupInstruction instruction)
+        }
+
+        // An index expression may produce only one Int32 above the receiver.
+        // The bound runtime indexer still checks its numerical range.
+        private static int FindSpanIndexCall(List<LookupInstruction> ops, int start, ImmutableArray<Node> locals,
+            ImmutableArray<Node> arguments)
+        {
+            int depth = 0;
+            for (int i = start; i < ops.Count && i - start < 16; i++)
             {
-                int slot = Slot(instruction, "ldloc");
-                return TryGetInteger(instruction, out _) ||
-                    slot >= 0 && slot < locals.Length && locals[slot].SignatureName == "System.Int32";
+                var op = ops[i];
+                if (op.Name == "call") return depth == 1 ? i : -1;
+                if (InlineLoad(op, locals, arguments) is { } item && IsInt(item)) depth++;
+                else if (op.Name is "add" or "sub" or "mul" && depth >= 2) depth--;
+                else return -1;
             }
+            return -1;
         }
 
         private int FindVerifiedValueStore(List<LookupInstruction> ops, int start, ImmutableArray<Node> locals,
@@ -302,7 +354,7 @@ public static partial class GameplayCapabilityPolicy
                     int first = values.Count - call.Signature.Parameters.Length;
                     if (!call.Signature.Parameters.Zip(values.Skip(first)).All(pair => SameStackValue(pair.Second, pair.First)))
                         return -1;
-                    if (call.Receiver is { } receiver && (!IsInlineReference(values[--first]) ||
+                    if (call.Receiver is { } receiver && (!(IsInlineReference(values[--first]) || IsScopedOwnReceiver(values[first])) ||
                         !SameStackValue(values[first], receiver))) return -1;
                     values.RemoveRange(first, values.Count - first);
                     values.Add(call.Signature.Return);
