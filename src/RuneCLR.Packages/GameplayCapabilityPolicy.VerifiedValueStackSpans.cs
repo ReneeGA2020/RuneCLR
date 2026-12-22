@@ -53,6 +53,53 @@ public static partial class GameplayCapabilityPolicy
                 .ToDictionary(x => x.i, x => x.node.Children[1]);
         }
 
+        private bool TryBoundValueSpanLength(List<LookupInstruction> ops, int alloc, HashSet<int> blocks,
+            ImmutableArray<Shape> locals, MethodShape caller, out int maximum, out int guard)
+        {
+            maximum = 0;
+            guard = alloc - 9;
+            if (guard < 0) return false;
+            int source = Slot(ops[guard], "ldloc");
+            int temporary = Slot(ops[alloc - 4], "ldloc");
+            var branch = ops[guard + 2];
+            if ((uint)source >= locals.Length || (uint)temporary >= locals.Length || source == temporary ||
+                locals[source].SignatureName != "System.Int32" || locals[temporary].SignatureName != "System.Int32" ||
+                !TryGetInteger(ops[guard + 1], out maximum) || maximum < 0 ||
+                branch.Name is not ("bgt" or "bgt.s" or "bgt.un" or "bgt.un.s") ||
+                branch.End + (long)branch.Value <= ops[alloc + 3].Offset ||
+                Slot(ops[guard + 3], "ldloc") != source || Slot(ops[guard + 4], "stloc") != temporary ||
+                Slot(ops[alloc + 1], "ldloc") != temporary)
+                return false;
+            if (branch.Name is "bgt.un" or "bgt.un.s") return true;
+
+            // A signed upper bound suffices only for a local containing the
+            // nonnegative result of the actual readonly Span length accessor.
+            int definition = -1;
+            for (int i = 0; i < ops.Count; i++)
+            {
+                if (Slot(ops[i], "ldloca") == source) return false;
+                if (Slot(ops[i], "stloc") != source) continue;
+                if (definition >= 0 || i < 2 || i >= guard) return false;
+                definition = i;
+            }
+            if (definition < 0 || blocks.Contains(ops[definition].Offset) ||
+                blocks.Contains(ops[definition - 1].Offset) ||
+                ops[definition - 2].Name is not ("ldarga" or "ldarga.s") ||
+                ops[definition - 1].Name != "call" ||
+                MetadataTokens.EntityHandle(ops[definition - 1].Value) is not
+                    { Kind: HandleKind.MemberReference } handle) return false;
+            int argument = ops[definition - 2].Value - ((caller.Header & 0x20) != 0 ? 1 : 0);
+            if ((uint)argument >= caller.Parameters.Length ||
+                caller.Parameters[argument] is not { Kind: NodeKind.Generic, Children: [_, var element] } parameter ||
+                !SpanOf(parameter, element)) return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+            if (member.GetKind() != MemberReferenceKind.Method ||
+                !metadata.StringComparer.Equals(member.Name, "get_Length") ||
+                !SpanOf(EvidenceDecoder.Type(member.Parent), element)) return false;
+            var shape = EvidenceDecoder.Method(member.Signature);
+            return shape is { Header: 0x20, Arity: 0, Parameters: [] } && IsInt(shape.Return);
+        }
+
         private void CollectVerifiedValueSpanMembers()
         {
             if (trustedDelegateProviders is null || resolveVerifiedRuntime is null || !s_verifiedValueStackAbi) return;
@@ -87,7 +134,8 @@ public static partial class GameplayCapabilityPolicy
         }
 
         private void ProveValueSpanLocalUses(List<LookupInstruction> ops, ImmutableArray<Shape> locals, HashSet<int> blocks,
-            HashSet<int> verifiedConstructors, Dictionary<int, Node> spanLocals, ImmutableArray<Node> localTypes)
+            HashSet<int> verifiedConstructors, Dictionary<int, Node> spanLocals, ImmutableArray<Node> localTypes,
+            MethodShape caller)
         {
             bool SpanLocal(int index) => spanLocals.ContainsKey(index);
             bool SameLocal(int index, Node expected) =>
@@ -104,13 +152,16 @@ public static partial class GameplayCapabilityPolicy
                 var op = ops[i];
                 if (SpanLocal(Slot(op, "stloc")))
                 {
+                    var expected = spanLocals[Slot(op, "stloc")];
                     if (i == 0 || blocks.Contains(op.Offset) ||
                         (!verifiedConstructors.Contains(ops[i - 1].Offset) &&
-                         !SameLocal(Slot(ops[i - 1], "ldloc"), spanLocals[Slot(op, "stloc")])))
+                         !SameLocal(Slot(ops[i - 1], "ldloc"), expected) &&
+                         !IsFreshArrayConversion(i, expected)))
                         throw Invalid("A verified value span local requires a proven construction or local copy.");
                 }
-                if (SpanLocal(Slot(op, "ldloc")) &&
-                    (i + 1 >= ops.Count || !SpanLocal(Slot(ops[i + 1], "stloc"))))
+                if (spanLocals.TryGetValue(Slot(op, "ldloc"), out var destination) &&
+                    (i + 1 >= ops.Count || !SpanLocal(Slot(ops[i + 1], "stloc")) &&
+                        !IsReadOnlyParameterCopy(i, destination)))
                     throw Invalid("A verified value span cannot escape its local copies.");
                 if (!spanLocals.TryGetValue(Slot(op, "ldloca"), out var element)) continue;
                 if (i + 1 < ops.Count && ops[i + 1].Name == "call" &&
@@ -124,6 +175,31 @@ public static partial class GameplayCapabilityPolicy
                     end = FindVerifiedValueStore(ops, end, localTypes, element);
                 if (end < 0 || !SafeInterior(i, end))
                     throw Invalid("A verified value span element must be read or written by value.");
+            }
+
+            bool IsFreshArrayConversion(int store, Node element)
+            {
+                if (store < 2 || ops[store - 2].Name != "newarr" ||
+                    !MatchesStackValue(ops[store - 2].Value, element) || !SafeInterior(store - 2, store) ||
+                    ops[store - 1].Name != "call" || MetadataTokens.EntityHandle(ops[store - 1].Value) is not
+                        { Kind: HandleKind.MemberReference } handle) return false;
+                var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+                if (member.GetKind() != MemberReferenceKind.Method ||
+                    !metadata.StringComparer.Equals(member.Name, "op_Implicit") ||
+                    !SpanOf(EvidenceDecoder.Type(member.Parent), element, writable: true)) return false;
+                var method = EvidenceDecoder.Method(member.Signature);
+                var generic = new Node(NodeKind.TypeParameter, "0", "", []);
+                return method is { Header: 0, Arity: 0, Parameters: [{ Kind: NodeKind.SzArray, Children: [var item] }] } &&
+                    item.Same(generic) && SpanOf(method.Return, generic, writable: true);
+            }
+
+            bool IsReadOnlyParameterCopy(int load, Node element)
+            {
+                if (load == 0 || ops[load - 1].Name is not ("ldarga" or "ldarga.s") ||
+                    !SafeInterior(load - 1, load + 1)) return false;
+                int argument = ops[load - 1].Value - ((caller.Header & 0x20) != 0 ? 1 : 0);
+                return (uint)argument < caller.Parameters.Length && SpanOf(caller.Parameters[argument], element) &&
+                    IsInlineCopy(ops[load + 1], element, writable: false);
             }
 
             bool IsIndex(LookupInstruction instruction)

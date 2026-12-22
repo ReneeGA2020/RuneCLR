@@ -23,8 +23,15 @@ public static partial class GameplayCapabilityPolicy
             _ => null
         } : null;
 
-        private enum ReaderKind { Integer, Float, SpanAddress, ElementAddress }
-        private readonly record struct ReaderValue(ReaderKind Kind, int Argument = -1);
+        private bool IsReaderValue(Node type) => ReaderScalar(type) is not null ||
+            type.SignatureKind == (byte)SignatureTypeKind.ValueType && ResolveValueLayout(type) is not null;
+
+        private bool SameReaderValue(Node actual, Node expected) =>
+            ReaderScalar(expected) is { } scalar ? ReaderScalar(actual) == scalar :
+            IsReaderValue(actual) && IsReaderValue(expected) && SameStackValue(actual, expected);
+
+        private enum ReaderKind { Integer, Float, SpanAddress, ElementAddress, Value, ValueAddress }
+        private readonly record struct ReaderValue(ReaderKind Kind, int Argument = -1, Node? Type = null);
 
         private bool TryReadOnlySpanConsumer(LookupInstruction call, out ImmutableArray<Node> parameters)
         {
@@ -132,7 +139,7 @@ public static partial class GameplayCapabilityPolicy
             for (int i = 0; i < shape.Parameters.Length; i++)
             {
                 var parameter = shape.Parameters[i];
-                if (ReaderScalar(parameter) is not null) continue;
+                if (IsReaderValue(parameter)) continue;
                 if (parameter is not { Kind: NodeKind.Generic, Children: [_, var item] } ||
                     !SpanOf(parameter, item) || ResolveValueLayout(item) is null) return default;
                 elements.Add(i, item);
@@ -168,8 +175,12 @@ public static partial class GameplayCapabilityPolicy
                     case "nop": break;
                     case "ldarga":
                     case "ldarga.s":
-                        if (!elements.ContainsKey(op.Value)) return default;
-                        values.Add(new(ReaderKind.SpanAddress, op.Value));
+                        if (elements.ContainsKey(op.Value))
+                            values.Add(new(ReaderKind.SpanAddress, op.Value));
+                        else if ((uint)op.Value < shape.Parameters.Length && IsReaderValue(shape.Parameters[op.Value]) &&
+                            ReaderScalar(shape.Parameters[op.Value]) is null)
+                            values.Add(new(ReaderKind.ValueAddress, Type: shape.Parameters[op.Value]));
+                        else return default;
                         break;
                     case "ldind.i4": case "ldind.r4": case "ldind.r8":
                         if (!Pop(ReaderKind.ElementAddress, out var address) ||
@@ -187,9 +198,18 @@ public static partial class GameplayCapabilityPolicy
                         values.Add(new(objectKind));
                         break;
                     case "ldfld":
-                        if (!Pop(ReaderKind.ElementAddress, out var fieldReceiver) ||
-                            !TryReadElementField(reader, decoder, elements[fieldReceiver.Argument],
+                        if (values.Count == 0) return default;
+                        var fieldReceiver = values[^1];
+                        var fieldOwner = fieldReceiver.Kind switch
+                        {
+                            ReaderKind.ElementAddress => elements[fieldReceiver.Argument],
+                            ReaderKind.Value or ReaderKind.ValueAddress => fieldReceiver.Type,
+                            _ => null
+                        };
+                        if (fieldOwner is null ||
+                            !TryReadElementField(reader, decoder, fieldOwner,
                                 MetadataTokens.EntityHandle(op.Value), out var fieldKind)) return default;
+                        values.RemoveAt(values.Count - 1);
                         values.Add(new(fieldKind));
                         break;
                     case "conv.i4":
@@ -255,8 +275,9 @@ public static partial class GameplayCapabilityPolicy
                         else
                         {
                             if (InlineLoad(op, localTypes, shape.Parameters) is not { } load ||
-                                ReaderScalar(load) is not { } kind) return default;
-                            values.Add(new(kind));
+                                !IsReaderValue(load)) return default;
+                            values.Add(ReaderScalar(load) is { } kind ? new(kind) :
+                                new(ReaderKind.Value, Type: load));
                         }
                         break;
                 }

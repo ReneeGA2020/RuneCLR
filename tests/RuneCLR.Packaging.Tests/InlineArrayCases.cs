@@ -51,6 +51,28 @@ internal static class InlineArrayCases
 
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Inline span readers bind plain value arguments and empty spans", () =>
+        {
+            var image = Compile("""
+                public readonly struct Bias
+                {
+                    public readonly int Amount;
+                    public Bias(int amount) => Amount = amount;
+                }
+
+                public static class ReadWithBias
+                {
+                    public static int Read(int value, Bias bias) => Sum([value, 2], bias, default, 1);
+
+                    private static int Sum(ReadOnlySpan<int> input, Bias bias, ReadOnlySpan<float> empty, int extra)
+                        => input[0] + bias.Amount + empty.Length + extra;
+                }
+                """);
+            var policy = new Policy();
+            Inspect(image, policy);
+            Check.Assert(policy.Proven > 0, "Expected verified inline storage with value arguments.");
+            Check.Throws<InvalidDataException>(() => Inspect(image, new Policy(deny: true)));
+        });
         yield return ("Inline spans reach a typed reader through a readonly local merge", () =>
         {
             var image = Compile("""

@@ -676,6 +676,30 @@ internal static class TrustedDelegateCases
         Reject(() => Validate(valid, null), "localloc");
         Reject(() => Validate(Make("", "Span<Sample> values = stackalloc Sample[2];"), Resolve), "localloc");
         Reject(() => Validate(Make("Span<Sample> values = stackalloc Sample[400];"), Resolve));
+
+        byte[] MakeCopy(string extent, int threshold = 16) => Compile("GuardedSpanCopy", $$"""
+            using System;
+            using System.Numerics;
+            public static class SpanCopy
+            {
+                public static Vector3 Copy(ReadOnlySpan<Vector3> source, int requested)
+                {
+                    int n = {{extent}};
+                    Span<Vector3> destination = n <= {{threshold}} ? stackalloc Vector3[n] : new Vector3[n];
+                    source.CopyTo(destination);
+                    Vector3 value = destination[0];
+                    destination[1] = value;
+                    return value;
+                }
+            }
+            """, references);
+
+        if (supported)
+        {
+            Validate(MakeCopy("source.Length"), Resolve);
+            Reject(() => Validate(MakeCopy("requested"), Resolve), "stack span length");
+            Reject(() => Validate(MakeCopy("source.Length", 400), Resolve), "byte budget");
+        }
     }
 
     private static void GeneratedLocalSignatures()

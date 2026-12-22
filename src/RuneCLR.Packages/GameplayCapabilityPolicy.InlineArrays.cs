@@ -396,8 +396,13 @@ public static partial class GameplayCapabilityPolicy
                     else if (ops[end].Name is "ldloc" or "ldloc.s" or "ldloc.0" or "ldloc.1" or "ldloc.2" or "ldloc.3" &&
                         spans.TryGetValue(Slot(ops[end]), out var localSpan) && !localSpan.Writable)
                         pushed.Add((localSpan.Element, true));
-                    else if (InlineLoad(ops[end], locals, arguments) is { } scalar && ReaderScalar(scalar) is not null)
-                        pushed.Add((scalar, false));
+                    else if (TryReadDefaultSpan(end, out var empty))
+                    {
+                        pushed.Add((empty, true));
+                        end += 2;
+                    }
+                    else if (InlineLoad(ops[end], locals, arguments) is { } value && IsReaderValue(value))
+                        pushed.Add((value, false));
                     else break;
                 }
                 if (end >= ops.Count || !TryReadOnlySpanConsumer(ops[end], out var parameters)) return false;
@@ -407,16 +412,29 @@ public static partial class GameplayCapabilityPolicy
                 {
                     if (j < leading)
                     {
-                        if (ReaderScalar(parameters[j]) is not { } expected ||
-                            InlineLoad(ops[start - leading + j], locals, arguments) is not { } prefix ||
-                            ReaderScalar(prefix) != expected) return false;
+                        if (InlineLoad(ops[start - leading + j], locals, arguments) is not { } prefix ||
+                            !SameReaderValue(prefix, parameters[j])) return false;
                         continue;
                     }
                     var (value, isSpan) = pushed[j - leading];
-                    if (isSpan ? !SpanOf(parameters[j], value) : ReaderScalar(parameters[j]) != ReaderScalar(value))
+                    if (isSpan ? !SpanOf(parameters[j], value) : !SameReaderValue(value, parameters[j]))
                         return false;
                 }
                 return Protect(start - leading, end);
+            }
+
+            bool TryReadDefaultSpan(int start, out Node element)
+            {
+                element = null!;
+                if (start > ops.Count - 3 || Slot(ops[start], "ldloca") is not (>= 0 and var slot) ||
+                    (uint)slot >= locals.Length || Slot(ops[start + 2], "ldloc") != slot ||
+                    ops[start + 1].Name != "initobj" ||
+                    locals[slot] is not { Kind: NodeKind.Generic, Children: [_, var item] } ||
+                    !SpanOf(locals[slot], item) || !SameBuffer(locals[slot],
+                        EvidenceDecoder.Type(MetadataTokens.EntityHandle(ops[start + 1].Value))))
+                    return false;
+                element = item;
+                return true;
             }
 
             // No untracked copy, capture or writable reference may leave a recognized expression.

@@ -74,20 +74,26 @@ public static partial class GameplayCapabilityPolicy
                         throw Invalid("Unsupported localloc lifetime or uninitialized frame.");
                     if (!regions.IsEmpty || loops.Any(l => l.Start <= op.Offset && op.Offset <= l.End))
                         throw Invalid("Repeated or handler localloc is unsupported.");
-                    if (instructions[i - 3].Name != "conv.u" ||
-                        !TryGetInteger(instructions[i - 4], out int size) || size < 0 || size > remaining / element.Layout.Size ||
-                        i + 3 >= instructions.Count ||
-                        !TryGetInteger(instructions[i + 1], out int verifiedLength) || verifiedLength != size ||
+                    if (instructions[i - 3].Name != "conv.u" || i + 3 >= instructions.Count ||
                         instructions[i + 2].Name != "newobj" ||
                         (!verifiedValueSpanConstructors.TryGetValue(instructions[i + 2].Value, out var destination) ||
                          !SameStackValue(destination.Type, element.Type)) ||
                         instructions[i + 3].Name is not ("stloc" or "stloc.s" or "stloc.0" or "stloc.1" or "stloc.2" or "stloc.3"))
                         throw Invalid("Unproven verified value stack span construction.");
+                    int firstChecked = i - 4;
+                    bool fixedExtent = TryGetInteger(instructions[firstChecked], out int size);
+                    if (fixedExtent
+                        ? !TryGetInteger(instructions[i + 1], out int verifiedLength) || verifiedLength != size
+                        : !TryBoundValueSpanLength(instructions, i, blocks, locals, EvidenceDecoder.Method(method.Signature),
+                            out size, out firstChecked))
+                        throw Invalid("Unproven verified value stack span length.");
+                    if (size < 0 || size > remaining / element.Layout.Size)
+                        throw Invalid("Stack allocation exceeds the method byte budget.");
                     int local = Slot(instructions[i + 3], "stloc");
                     spanLocals ??= VerifiedSpanLocals(body);
                     if (!spanLocals.TryGetValue(local, out var localType) || !SameStackValue(localType, element.Type))
                         throw Invalid("A verified value stack span requires an exact local destination.");
-                    for (int k = i - 3; k <= i + 3; k++)
+                    for (int k = firstChecked + 1; k <= i + 3; k++)
                         if (blocks.Contains(instructions[k].Offset))
                             throw Invalid("Control flow enters a verified stack span construction.");
                     int charged = AlignValue(size * element.Layout.Size, StackAllocationAlignment);
@@ -159,7 +165,9 @@ public static partial class GameplayCapabilityPolicy
                 i = next + 1;
             }
             if (verifiedConstructors.Count != 0)
-                ProveValueSpanLocalUses(instructions, locals, blocks, verifiedConstructors, spanLocals!, DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature)));
+                ProveValueSpanLocalUses(instructions, locals, blocks, verifiedConstructors, spanLocals!,
+                    DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature)),
+                    EvidenceDecoder.Method(method.Signature));
             return proof;
         }
 
