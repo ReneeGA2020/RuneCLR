@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Reflection.Emit;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
+using static RuneCLR.Packages.TrustedDelegateProvider;
 
 namespace RuneCLR.Packages;
 
@@ -144,7 +145,7 @@ public static partial class GameplayCapabilityPolicy
                 var extent = max * scale;
                 remaining -= extent;
                 int next = i + 1;
-                if (constant) CheckStackWrites(instructions, ref next, extent, proof);
+                if (constant) CheckStackWrites(instructions, ref next, extent, proof, body);
                 if (next + 1 >= instructions.Count || instructions[next + 1].Name != "newobj" ||
                     !stackSpanWidths.TryGetValue(instructions[next + 1].Value, out var width) ||
                     (constant ? !TryGetInteger(instructions[next], out int length) || length < 0 ||
@@ -184,11 +185,18 @@ public static partial class GameplayCapabilityPolicy
             return -1;
         }
 
-        private void CheckStackWrites(List<LookupInstruction> ops, ref int next, int extent, HashSet<int> proof)
+        private void CheckStackWrites(List<LookupInstruction> ops, ref int next, int extent,
+            HashSet<int> proof, MethodBodyBlock body)
         {
             while (next < ops.Count && ops[next].Name == "dup")
             {
                 int start = ++next;
+                if (TryStackSpanDataCopy(ops, start, extent, body, out int copy))
+                {
+                    proof.Add(ops[copy].Offset);
+                    next = copy + 1;
+                    continue;
+                }
                 if (start + 2 < ops.Count && TryGetInteger(ops[start + 1], out int size) && size >= 0 && size <= extent)
                 {
                     var end = start + 2;
@@ -219,6 +227,59 @@ public static partial class GameplayCapabilityPolicy
                     throw Invalid("Stack initializer outside the allocated range.");
                 next += 2;
             }
+        }
+
+        // The fresh allocation is still on the stack. Track this source from
+        // a read-only RVA span, through its temporary, to its first element.
+        // The caller checks every control-flow entry through the Span constructor.
+        private bool TryStackSpanDataCopy(List<LookupInstruction> ops, int start, int extent,
+            MethodBodyBlock body, out int end)
+        {
+            end = 0;
+            if (start > ops.Count - 8 || ops[start].Name != "ldtoken" ||
+                MetadataTokens.EntityHandle(ops[start].Value) is not { Kind: HandleKind.FieldDefinition } field ||
+                ops[start + 1].Name != "call" ||
+                MetadataTokens.EntityHandle(ops[start + 1].Value) is not { Kind: HandleKind.MethodSpecification } source ||
+                !TryStaticSpanInitializer(source, out _, out var width) || width == 0 ||
+                Slot(ops[start + 2], "stloc") is not (>= 0) ||
+                ops[start + 3].Name is not ("ldloca" or "ldloca.s") ||
+                ops[start + 3].Value != Slot(ops[start + 2], "stloc") ||
+                !TryGetInteger(ops[start + 4], out int index) || index != 0 ||
+                ops[start + 5].Name != "call" ||
+                MetadataTokens.EntityHandle(ops[start + 5].Value) is not { Kind: HandleKind.MemberReference } getter ||
+                !TryGetInteger(ops[start + 6], out int count) || count <= 0 || count > extent)
+                return false;
+
+            var fieldHandle = (FieldDefinitionHandle)field;
+            var size = CompilerDataSize(fieldHandle);
+            var rva = metadata.GetFieldDefinition(fieldHandle).GetRelativeVirtualAddress();
+            if (size < count || size % width != 0 || rva % width != 0 || count % width != 0 ||
+                !pe.PEHeaders.SectionHeaders.Any(section =>
+                    rva >= section.VirtualAddress &&
+                    (long)rva - section.VirtualAddress + size <= section.SizeOfRawData &&
+                    (section.SectionCharacteristics & System.Reflection.PortableExecutable.SectionCharacteristics.MemWrite) == 0))
+                return false;
+
+            var member = metadata.GetMemberReference((MemberReferenceHandle)getter);
+            var arguments = EvidenceDecoder.MethodArguments(metadata.GetMethodSpecification((MethodSpecificationHandle)source));
+            if (arguments is not [var element] || member.GetKind() != MemberReferenceKind.Method ||
+                !SpanOf(EvidenceDecoder.Type(member.Parent), element) ||
+                !IsInlineItem(member, EvidenceDecoder.Method(member.Signature), writable: false) ||
+                body.LocalSignature.IsNil)
+                return false;
+            var locals = metadata.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(EvidenceDecoder, null);
+            int local = ops[start + 3].Value;
+            if (local >= locals.Length || !SpanOf(locals[local], element))
+                return false;
+
+            end = start + 7;
+            if (ops[end].Name == "unaligned.")
+            {
+                int alignment = ops[end++].Value;
+                if (alignment is not (1 or 2 or 4) || rva % alignment != 0 || end >= ops.Count)
+                    return false;
+            }
+            return ops[end].Name == "cpblk";
         }
     }
 }
