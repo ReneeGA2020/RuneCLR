@@ -427,6 +427,15 @@ public static partial class GameplayCapabilityPolicy
                 return m.Header == 0x20 && m.Return is { Kind: NodeKind.Primitive, Name: "System.Void" } &&
                     m.Parameters.Length == 1 && metadata.StringComparer.Equals(member.Name, ".ctor") &&
                     element.Name == typeof(JsonNode).FullName && VerifiedRuntimeType(element) == typeof(JsonNode);
+            // The bound framework overload copies task references before registering
+            // continuations. The result can retain those objects, never the input span.
+            if (op.Name == "call" && m.Header == 0 && m.Parameters.Length == 1 &&
+                metadata.StringComparer.Equals(member.Name, nameof(Task.WhenAny)) &&
+                VerifiedRuntimeType(EvidenceDecoder.Type(member.Parent)) == typeof(Task) &&
+                m.Return is { Kind: NodeKind.Generic, Children: [var taskGeneric, var result] } &&
+                VerifiedRuntimeType(taskGeneric) == typeof(Task<>) &&
+                VerifiedRuntimeType(result) == typeof(Task) && VerifiedRuntimeType(element) == typeof(Task))
+                return true;
             if (op.Name == "callvirt" && IsRuntimeType(member.Parent, typeof(StringBuilder)))
             {
                 if (element is not { Kind: NodeKind.Primitive, Name: "System.Object" } || m.Header != 0x20 ||
