@@ -16,11 +16,14 @@ public static partial class GameplayCapabilityPolicy
         private int peerConsumerLookups;
         private int peerConsumerBytes;
 
-        private static bool IsReaderInteger(Node type) => IsInt(type);
-        private static bool IsReaderLocal(Node type) => IsReaderInteger(type) ||
-            type is { Kind: NodeKind.Primitive, Name: "System.Boolean" };
+        private static ReaderKind? ReaderScalar(Node type) => type.Kind == NodeKind.Primitive ? type.Name switch
+        {
+            "System.Int32" or "System.Boolean" => ReaderKind.Integer,
+            "System.Single" or "System.Double" => ReaderKind.Float,
+            _ => null
+        } : null;
 
-        private enum ReaderKind { Integer, SpanAddress, ElementAddress }
+        private enum ReaderKind { Integer, Float, SpanAddress, ElementAddress }
         private readonly record struct ReaderValue(ReaderKind Kind, int Argument = -1);
 
         private bool TryReadOnlySpanConsumer(LookupInstruction call, out ImmutableArray<Node> parameters)
@@ -33,12 +36,23 @@ public static partial class GameplayCapabilityPolicy
                 parameters = handle.Kind switch
                 {
                     HandleKind.MethodDefinition => CheckReadOnlySpanConsumer(metadata, pe, EvidenceDecoder, (MethodDefinitionHandle)handle),
+                    HandleKind.MethodSpecification => CheckSpecializedSpanConsumer((MethodSpecificationHandle)handle),
                     HandleKind.MemberReference => CheckPeerSpanConsumer((MemberReferenceHandle)handle),
                     _ => default
                 };
                 readOnlySpanConsumers.Add(handle, parameters);
             }
             return !parameters.IsDefault;
+        }
+
+        private ImmutableArray<Node> CheckSpecializedSpanConsumer(MethodSpecificationHandle handle)
+        {
+            var spec = metadata.GetMethodSpecification(handle);
+            if (spec.Method.Kind != HandleKind.MethodDefinition) return default;
+            var decoder = EvidenceDecoder;
+            var arguments = decoder.MethodArguments(spec);
+            if (arguments.Length > 16 || arguments.Any(a => ResolveValueLayout(a) is null)) return default;
+            return CheckReadOnlySpanConsumer(metadata, pe, decoder, (MethodDefinitionHandle)spec.Method, arguments);
         }
 
         private ImmutableArray<Node> CheckPeerSpanConsumer(MemberReferenceHandle handle)
@@ -100,25 +114,27 @@ public static partial class GameplayCapabilityPolicy
         // a verified framework accessor, and its element address can only be
         // consumed by a matching load. Neither can be stored or returned.
         private ImmutableArray<Node> CheckReadOnlySpanConsumer(MetadataReader reader, PEReader image, Decoder decoder,
-            MethodDefinitionHandle handle)
+            MethodDefinitionHandle handle, ImmutableArray<Node> methodArguments = default)
         {
             var method = reader.GetMethodDefinition(handle);
             if ((method.Attributes & (MethodAttributes.Static | MethodAttributes.Virtual |
                     MethodAttributes.PinvokeImpl | MethodAttributes.Abstract)) != MethodAttributes.Static ||
                 method.ImplAttributes != MethodImplAttributes.IL || method.RelativeVirtualAddress == 0 ||
-                method.GetGenericParameters().Count != 0 ||
+                method.GetGenericParameters().Count != (methodArguments.IsDefault ? 0 : methodArguments.Length) ||
                 reader.GetTypeDefinition(method.GetDeclaringType()).GetGenericParameters().Count != 0)
                 return default;
-            var shape = decoder.Method(method.Signature);
-            if (shape.Header != 0 || shape.Arity != 0 || !IsReaderInteger(shape.Return) ||
+            var shape = decoder.Method(method.Signature).Substitute(default, methodArguments);
+            if (shape.Header != (methodArguments.IsDefault ? 0 : 0x10) ||
+                shape.Arity != (methodArguments.IsDefault ? 0 : methodArguments.Length) ||
+                ReaderScalar(shape.Return) is not { } resultKind ||
                 shape.Parameters.Length is < 1 or > 32) return default;
             var elements = new Dictionary<int, Node>();
             for (int i = 0; i < shape.Parameters.Length; i++)
             {
                 var parameter = shape.Parameters[i];
-                if (IsReaderInteger(parameter)) continue;
+                if (ReaderScalar(parameter) is not null) continue;
                 if (parameter is not { Kind: NodeKind.Generic, Children: [_, var item] } ||
-                    !SpanOf(parameter, item) || !IsReaderInteger(item)) return default;
+                    !SpanOf(parameter, item) || ResolveValueLayout(item) is null) return default;
                 elements.Add(i, item);
             }
             if (elements.Count == 0) return default;
@@ -130,9 +146,10 @@ public static partial class GameplayCapabilityPolicy
             {
                 var locals = reader.GetStandaloneSignature(body.LocalSignature);
                 BoundedSignature.Check(reader, locals.Signature, SignatureKind.LocalVariables, budget: signatureWork);
-                localTypes = locals.DecodeLocalSignature(decoder, null);
+                localTypes = locals.DecodeLocalSignature(decoder, null)
+                    .Select(t => t.Substitute(default, methodArguments)).ToImmutableArray();
             }
-            if (localTypes.Any(t => !IsReaderLocal(t)) || (localTypes.Length != 0 && !body.LocalVariablesInitialized))
+            if (localTypes.Any(t => ReaderScalar(t) is null) || (localTypes.Length != 0 && !body.LocalVariablesInitialized))
                 return default;
             var ops = DecodeLookupInstructions(body.GetILBytes()!);
             if (ops.Count is 0 or > 160) return default;
@@ -154,12 +171,44 @@ public static partial class GameplayCapabilityPolicy
                         if (!elements.ContainsKey(op.Value)) return default;
                         values.Add(new(ReaderKind.SpanAddress, op.Value));
                         break;
-                    case "ldind.i4":
-                        if (!Pop(ReaderKind.ElementAddress, out _)) return default;
+                    case "ldind.i4": case "ldind.r4": case "ldind.r8":
+                        if (!Pop(ReaderKind.ElementAddress, out var address) ||
+                            InlineAccess(elements[address.Argument]) is not { } elementAccess ||
+                            elementAccess.Load != op.Name ||
+                            ReaderScalar(elements[address.Argument]) is not { } loadKind) return default;
+                        values.Add(new(loadKind));
+                        break;
+                    case "ldobj":
+                        if (!Pop(ReaderKind.ElementAddress, out var objectAddress) ||
+                            !decoder.Type(MetadataTokens.EntityHandle(op.Value)).Substitute(default, methodArguments)
+                                .Same(elements[objectAddress.Argument]) ||
+                            ReaderScalar(elements[objectAddress.Argument]) is not { } objectKind)
+                            return default;
+                        values.Add(new(objectKind));
+                        break;
+                    case "ldfld":
+                        if (!Pop(ReaderKind.ElementAddress, out var fieldReceiver) ||
+                            !TryReadElementField(reader, decoder, elements[fieldReceiver.Argument],
+                                MetadataTokens.EntityHandle(op.Value), out var fieldKind)) return default;
+                        values.Add(new(fieldKind));
+                        break;
+                    case "conv.i4":
+                        if (!PopScalar(out _)) return default;
                         values.Add(integer);
                         break;
+                    case "conv.r4": case "conv.r8":
+                        if (!PopScalar(out _)) return default;
+                        values.Add(new(ReaderKind.Float));
+                        break;
                     case "add": case "sub": case "mul": case "div": case "rem":
-                    case "and": case "or": case "xor": case "ceq": case "clt": case "cgt":
+                        if (!PopScalar(out var right) || !Pop(right.Kind, out _)) return default;
+                        values.Add(right);
+                        break;
+                    case "ceq": case "clt": case "cgt":
+                        if (!PopScalar(out var compare) || !Pop(compare.Kind, out _)) return default;
+                        values.Add(integer);
+                        break;
+                    case "and": case "or": case "xor":
                         if (!Pop(ReaderKind.Integer, out _) || !Pop(ReaderKind.Integer, out _)) return default;
                         values.Add(integer);
                         break;
@@ -172,14 +221,15 @@ public static partial class GameplayCapabilityPolicy
                         bool item = IsInlineItem(member, access, writable: false, reader);
                         if (item && !Pop(ReaderKind.Integer, out _)) return default;
                         if (!Pop(ReaderKind.SpanAddress, out var receiver) ||
-                            !SpanOf(decoder.Type(member.Parent), elements[receiver.Argument])) return default;
+                            !SpanOf(decoder.Type(member.Parent).Substitute(default, methodArguments),
+                                elements[receiver.Argument])) return default;
                         if (!item && (!reader.StringComparer.Equals(member.Name, "get_Length") ||
                             access.Header != 0x20 || access.Arity != 0 ||
-                            !access.Parameters.IsEmpty || !IsReaderInteger(access.Return))) return default;
+                            !access.Parameters.IsEmpty || !IsInt(access.Return))) return default;
                         values.Add(item ? new(ReaderKind.ElementAddress, receiver.Argument) : integer);
                         break;
                     case "ret":
-                        if (!Pop(ReaderKind.Integer, out _) || values.Count != 0) return default;
+                        if (!Pop(resultKind, out _) || values.Count != 0) return default;
                         returned = true;
                         continue;
                     case "brtrue": case "brtrue.s": case "brfalse": case "brfalse.s":
@@ -189,7 +239,7 @@ public static partial class GameplayCapabilityPolicy
                     case "beq": case "beq.s": case "bne.un": case "bne.un.s":
                     case "blt": case "blt.s": case "bge": case "bge.s":
                     case "ble": case "ble.s": case "bgt": case "bgt.s":
-                        if (!Pop(ReaderKind.Integer, out _) || !Pop(ReaderKind.Integer, out _) || !Branch())
+                        if (!PopScalar(out var condition) || !Pop(condition.Kind, out _) || !Branch())
                             return default;
                         break;
                     case "br": case "br.s":
@@ -199,19 +249,27 @@ public static partial class GameplayCapabilityPolicy
                         int store = Slot(op, "stloc");
                         if (store >= 0)
                         {
-                            if ((uint)store >= localTypes.Length || !Pop(ReaderKind.Integer, out _)) return default;
+                            if ((uint)store >= localTypes.Length || ReaderScalar(localTypes[store]) is not { } kind ||
+                                !Pop(kind, out _)) return default;
                         }
                         else
                         {
                             if (InlineLoad(op, localTypes, shape.Parameters) is not { } load ||
-                                !IsReaderLocal(load)) return default;
-                            values.Add(integer);
+                                ReaderScalar(load) is not { } kind) return default;
+                            values.Add(new(kind));
                         }
                         break;
                 }
                 if (!Offer(index + 1, values)) return default;
 
                 bool Branch() => indices.TryGetValue(op.End + op.Value, out int target) && Offer(target, values);
+
+                bool PopScalar(out ReaderValue value)
+                {
+                    value = default;
+                    return values.Count != 0 && values[^1].Kind is ReaderKind.Integer or ReaderKind.Float &&
+                        Pop(values[^1].Kind, out value);
+                }
 
                 bool Pop(ReaderKind kind, out ReaderValue value)
                 {
@@ -231,6 +289,35 @@ public static partial class GameplayCapabilityPolicy
                 queue.Enqueue(target);
                 return true;
             }
+        }
+
+        private bool TryReadElementField(MetadataReader reader, Decoder decoder, Node element,
+            EntityHandle token, out ReaderKind kind)
+        {
+            kind = default;
+            Node type;
+            if (token.Kind == HandleKind.FieldDefinition)
+            {
+                var field = reader.GetFieldDefinition((FieldDefinitionHandle)token);
+                if (element.DefinitionHandle.IsNil || field.GetDeclaringType() != element.DefinitionHandle ||
+                    (field.Attributes & FieldAttributes.Static) != 0) return false;
+                BoundedSignature.Check(reader, field.Signature, SignatureKind.Field, budget: signatureWork);
+                type = field.DecodeSignature(decoder, null);
+            }
+            else if (token.Kind == HandleKind.MemberReference)
+            {
+                var field = reader.GetMemberReference((MemberReferenceHandle)token);
+                if (field.GetKind() != MemberReferenceKind.Field || VerifiedRuntimeType(element) is not { } actualType ||
+                    VerifiedRuntimeType(decoder.Type(field.Parent)) != actualType) return false;
+                var definition = actualType.GetField(reader.GetString(field.Name),
+                    BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                type = decoder.Field(field);
+                if (definition is null || !RuntimeType(definition.FieldType).Same(type)) return false;
+            }
+            else return false;
+            if (ReaderScalar(type) is not { } scalar) return false;
+            kind = scalar;
+            return true;
         }
     }
 }

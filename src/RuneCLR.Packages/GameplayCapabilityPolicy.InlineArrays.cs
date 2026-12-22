@@ -396,7 +396,7 @@ public static partial class GameplayCapabilityPolicy
                     else if (ops[end].Name is "ldloc" or "ldloc.s" or "ldloc.0" or "ldloc.1" or "ldloc.2" or "ldloc.3" &&
                         spans.TryGetValue(Slot(ops[end]), out var localSpan) && !localSpan.Writable)
                         pushed.Add((localSpan.Element, true));
-                    else if (InlineLoad(ops[end], locals, arguments) is { } scalar && IsReaderInteger(scalar))
+                    else if (InlineLoad(ops[end], locals, arguments) is { } scalar && ReaderScalar(scalar) is not null)
                         pushed.Add((scalar, false));
                     else break;
                 }
@@ -407,13 +407,14 @@ public static partial class GameplayCapabilityPolicy
                 {
                     if (j < leading)
                     {
-                        if (!IsReaderInteger(parameters[j]) ||
+                        if (ReaderScalar(parameters[j]) is not { } expected ||
                             InlineLoad(ops[start - leading + j], locals, arguments) is not { } prefix ||
-                            !IsReaderInteger(prefix)) return false;
+                            ReaderScalar(prefix) != expected) return false;
                         continue;
                     }
                     var (value, isSpan) = pushed[j - leading];
-                    if (isSpan ? !SpanOf(parameters[j], value) : !IsReaderInteger(parameters[j])) return false;
+                    if (isSpan ? !SpanOf(parameters[j], value) : ReaderScalar(parameters[j]) != ReaderScalar(value))
+                        return false;
                 }
                 return Protect(start - leading, end);
             }
@@ -447,6 +448,20 @@ public static partial class GameplayCapabilityPolicy
                     continue;
                 }
                 if (!Address(ops[i], slot)) return false;
+                // Both sides already have independently proven frame storage.
+                // The exact framework CopyTo checks destination length before
+                // writing and handles overlapping spans.
+                if (i + 2 < ops.Count &&
+                    ops[i + 1].Name is "ldloc" or "ldloc.s" or "ldloc.0" or "ldloc.1" or "ldloc.2" or "ldloc.3" &&
+                    spans.TryGetValue(Slot(ops[i + 1]), out var destination) && destination.Writable &&
+                    destination.Element.Same(element) &&
+                    destination.Element.DefinitionHandle == element.DefinitionHandle &&
+                    IsInlineCopy(ops[i + 2], element, writable))
+                {
+                    if (!Protect(i, i + 2)) return false;
+                    i += 2;
+                    continue;
+                }
                 int j = i + 1;
                 while (j < ops.Count && j <= i + 2 && ops[j].Name != "call")
                 {
@@ -553,14 +568,18 @@ public static partial class GameplayCapabilityPolicy
                 return true;
             }
 
-            // An alias must start at a fresh, exactly typed local. No prior use can
-            // have escaped checking when we add the alias during the second pass.
+            // The first alias store claims an exactly typed local. Later stores
+            // can replace a readonly view with another proven view of that type.
+            // Every other use/store of the destination is still audited.
             bool StoreSpan(int index, Node element, bool writable)
             {
                 if (index >= ops.Count || !ops[index].Name.StartsWith("stloc", StringComparison.Ordinal)) return false;
                 int slot = Slot(ops[index]);
-                return (uint)slot < locals.Length && firstUse[slot] == ops[index].Offset &&
-                    SpanOf(locals[slot], element, writable) && spans.TryAdd(slot, (element, writable));
+                if ((uint)slot >= locals.Length || !SpanOf(locals[slot], element, writable)) return false;
+                if (spans.TryGetValue(slot, out var prior))
+                    return !writable && !prior.Writable && prior.Element.Same(element) &&
+                        prior.Element.DefinitionHandle == element.DefinitionHandle;
+                return firstUse[slot] == ops[index].Offset && spans.TryAdd(slot, (element, writable));
             }
 
             bool ProtectConsumer(int first, int last, Node? separator)
@@ -600,6 +619,20 @@ public static partial class GameplayCapabilityPolicy
                 : method.Return is { Kind: NodeKind.Modified, Children: [var modifier,
                     { Kind: NodeKind.ByRef, Children: [{ Kind: NodeKind.TypeParameter, Name: "0" }] }] } &&
                     ResolvesRuntimeType(modifier.Assembly, typeof(InAttribute));
+        }
+
+        private bool IsInlineCopy(LookupInstruction op, Node element, bool writable)
+        {
+            if (op.Name != "call" || MetadataTokens.EntityHandle(op.Value) is not
+                { Kind: HandleKind.MemberReference } handle) return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+            if (member.GetKind() != MemberReferenceKind.Method ||
+                !metadata.StringComparer.Equals(member.Name, "CopyTo") ||
+                !SpanOf(EvidenceDecoder.Type(member.Parent), element, writable)) return false;
+            var signature = EvidenceDecoder.Method(member.Signature);
+            return signature is { Header: 0x20, Arity: 0, Return.Kind: NodeKind.Primitive, Return.Name: "System.Void",
+                Parameters: [var destination] } &&
+                SpanOf(destination, new Node(NodeKind.TypeParameter, "0", "", []), writable: true);
         }
 
         // Inspect the complete body of a direct, same-image static reader. No
