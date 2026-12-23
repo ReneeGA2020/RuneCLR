@@ -13,6 +13,9 @@ internal static class ReviewedManagedCompatibilityCases
         yield return ("Reviewed managed own-module identity reads require complete guarded nonescaping chains", ModuleReads);
         yield return ("Reviewed managed inline formatting and resolver construction keep intrinsic refusals", InlineReferences);
         yield return ("Reviewed managed provider delegates bind method parameters at every caller", ProviderMethodParameters);
+        yield return ("Reviewed managed arrays implement exact verified collection interfaces without boxing", ArrayInterfaceDelegates);
+        yield return ("Reviewed managed friend declarations require a closed guarded local-helper proof", InlineFriends);
+        yield return ("Reviewed managed task collections preserve null joins and struct field reads", TaskCollections);
     }
 
     private sealed class Policy : IApiAccessPolicy
@@ -126,15 +129,21 @@ internal static class ReviewedManagedCompatibilityCases
             using System;
             using System.Globalization;
             using System.Text.Json.Serialization.Metadata;
-            public sealed class Item { public int Number => 23; public string Name => "x"; }
+            public sealed record Item(string Name, int Number)
+            {
+                public string Product => string.Join('.', ["a", Name, Number.ToString(CultureInfo.InvariantCulture),
+                    Number.ToString("D", CultureInfo.InvariantCulture), "b"]);
+            }
+            public sealed class LocalResolver : DefaultJsonTypeInfoResolver
+            {
+                public static LocalResolver Default { get; } = new();
+            }
             public static class Entry
             {
                 public static int Run()
                 {
-                    var item = new Item();
-                    string text = string.Join('.', ["a", item.Name, item.Number.ToString(CultureInfo.InvariantCulture),
-                        item.Number.ToString("D", CultureInfo.InvariantCulture), "b"]);
-                    IJsonTypeInfoResolver resolver = JsonTypeInfoResolver.Combine([new DefaultJsonTypeInfoResolver(), new DefaultJsonTypeInfoResolver()]);
+                    string text = new Item("x", 23).Product;
+                    IJsonTypeInfoResolver resolver = JsonTypeInfoResolver.Combine([LocalResolver.Default, new DefaultJsonTypeInfoResolver()]);
                     return text == "a.x.23.23.b" && resolver != null ? 17 : 0;
                 }
             }
@@ -216,5 +225,202 @@ internal static class ReviewedManagedCompatibilityCases
             }, providerAssembly);
         }
         finally { providerContext.Unload(); }
+    }
+
+    private static void ArrayInterfaceDelegates()
+    {
+        const string source = """
+            using System;
+            using System.Collections;
+            using System.Collections.Generic;
+            public sealed class Page { }
+            public interface IImpostor<T> { }
+            public sealed class Custom : IImpostor<object> { }
+            public static class Entry
+            {
+                static object[] Read(Page page) => new object[] { page };
+                static string[] Text(Page page) => new string[] { "text" };
+                static int[] Numbers(Page page) => new int[] { 17 };
+                static object[,] Grid(Page page) => new object[1, 1];
+                static Custom CustomRead(Page page) => new Custom();
+                public static Func<Page, IEnumerable<object>> Make() => Read;
+                public static Func<Page, IEnumerable<string>> ExactText() => Text;
+                public static Func<Page, IReadOnlyList<object>> ReadOnly() => Text;
+                public static Func<Page, IList<object>> Mutable() => Text;
+                public static Func<Page, IEnumerable<int>> Integers() => Numbers;
+                public static Func<Page, ICloneable> Clone() => Read;
+                public static Func<Page, IEnumerable> Nongeneric() => Grid;
+                public static Func<Page, IImpostor<object>> Fake() => CustomRead;
+                public static int Run()
+                {
+                    var page = new Page();
+                    var enumerator = Make()(page).GetEnumerator();
+                    if (!enumerator.MoveNext() || !object.ReferenceEquals(page, enumerator.Current)) return 0;
+                    if (ReadOnly()(page).Count != 1 || !(Clone()(page) is object[])) return 0;
+                    try { Mutable()(page)[0] = new object(); return 0; }
+                    catch (ArrayTypeMismatchException) { return 17; }
+                }
+            }
+            """;
+        var policy = new Policy();
+        var image = ReadonlyLengthCases.Compile("ReviewedArrayInterfaceDelegates", source);
+        Validate(image, policy);
+        foreach (var (caller, target) in new[] { ("Make", "Numbers"), ("Make", "Grid"), ("ExactText", "Read"), ("Fake", "Read") })
+            _ = Check.Throws<InvalidDataException>(() => Validate(ManagedDelegateCompatibilityCases.Retarget(image, caller, target), policy));
+        var denied = new RuleBasedApiAccessPolicy(ApiPolicyDefault.Allow,
+            [new ApiRule("interface-reference-denied", ApiRuleEffect.Exclude, TypeName: "System.Collections.Generic.IEnumerable`1")]);
+        _ = Check.Throws<InvalidDataException>(() => Validate(image, denied));
+        Controlled(policy, (guard, jit) =>
+        {
+            Validate(image, policy);
+            var assembly = guard.LoadOwnedImage(image);
+            Check.Assert(assembly.GetType("Entry")!.GetMethod("Run")!.CreateDelegate<Func<int>>()() == 17,
+                "Expected array interface result and original covariant store check");
+            Console.WriteLine($"PASS reviewed array interfaces actual mode={(jit ? "protected-jit" : "required")} result=17 covariant-store=checked boxing/multidimensional-generic/downcast/impostor=refused");
+        });
+    }
+
+    private static void InlineFriends()
+    {
+        using var directory = new TempDirectory();
+        var padding = new string('P', "<PrivateImplementationDetails>".Length);
+        var source = """
+            using System;
+            using System.Globalization;
+            using System.Reflection;
+            using System.Runtime.CompilerServices;
+            using System.Text.Json.Serialization.Metadata;
+            [assembly: InternalsVisibleTo("ReviewedFriend")]
+            [assembly: InternalsVisibleTo("NotInSelectedClosure")]
+            public class PADDING { }
+            public sealed record Item(string Name, int Number)
+            {
+                public string Product => string.Join('.', ["a", Name, Number.ToString(CultureInfo.InvariantCulture),
+                    Number.ToString("D", CultureInfo.InvariantCulture), "b"]);
+            }
+            public sealed class LocalResolver : DefaultJsonTypeInfoResolver
+            {
+                public static LocalResolver Default { get; } = new();
+            }
+            public static class Entry
+            {
+                static readonly IJsonTypeInfoResolver Resolver = JsonTypeInfoResolver.Combine([LocalResolver.Default, new DefaultJsonTypeInfoResolver()]);
+                public static int Run() => new Item("x", 23).Product == "a.x.23.23.b" && Resolver != null ? 17 : 0;
+                public static Type Describe() => typeof(PADDING);
+                public static int ReflectHelper()
+                {
+                    foreach (var type in typeof(Entry).Assembly.GetTypes())
+                    {
+                        if (type.Name != "<PrivateImplementationDetails>") continue;
+                        var method = type.GetMethod("InlineArrayElementRef", BindingFlags.Static | BindingFlags.NonPublic);
+                        if (method == null) throw new Exception("Missing fixture helper");
+                        try { method.MakeGenericMethod(typeof(int), typeof(int)).Invoke(null, new object[] { 1, 0 }); return 0; }
+                        catch (InvalidOperationException error) { if (error.Message.StartsWith("Reflection access:")) return 17; throw; }
+                    }
+                    throw new Exception("Missing fixture helper type");
+                }
+            }
+            """.Replace("PADDING", padding);
+        string[] references = [typeof(object).Assembly.Location, typeof(JsonTypeInfoResolver).Assembly.Location, Assembly.Load("System.Runtime").Location];
+        var library = ReadonlyLengthCases.Compile("ReviewedFriendLibrary", source, references: references);
+        var libraryPath = Path.Combine(directory.Path, "ReviewedFriendLibrary.dll");
+        File.WriteAllBytes(libraryPath, library);
+        var friend = ReadonlyLengthCases.Compile("ReviewedFriend", "public static class Friend { public static System.Type Describe() => typeof(" + padding + "); }",
+            references: [typeof(object).Assembly.Location, libraryPath]);
+        string Identity(byte[] image) => TrustedDelegateProvider.CreateReferenceOnly(image).AssemblyIdentity;
+        var identities = new[] { Identity(library), Identity(friend) };
+        var policy = new Policy();
+        void CheckClosure(byte[] current, byte[][] closure, string[]? selected = null) =>
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(current, selected ?? identities,
+                typeof(RuneCLR.IMapScript).Assembly.FullName!, policy, [], true, false, Resolve,
+                closure.Select(bytes => (ReadOnlyMemory<byte>)bytes).ToArray());
+        _ = Check.Throws<InvalidDataException>(() => CheckClosure(library, [library, friend]));
+        var leaked = friend.ToArray();
+        var localToken = library.ToArray();
+        using (var pe = new PEReader(new MemoryStream(friend)))
+        {
+            var md = pe.GetMetadataReader();
+            var reference = md.TypeReferences.Select(md.GetTypeReference).Single(type => md.GetString(type.Name) == padding);
+            int offset = pe.PEHeaders.MetadataStartOffset + md.GetHeapMetadataOffset(HeapIndex.String) + MetadataTokens.GetHeapOffset(reference.Name);
+            System.Text.Encoding.UTF8.GetBytes("<PrivateImplementationDetails>").CopyTo(leaked, offset);
+        }
+        using (var pe = new PEReader(new MemoryStream(library)))
+        {
+            var md = pe.GetMetadataReader();
+            var helper = md.TypeDefinitions.Single(h => md.GetString(md.GetTypeDefinition(h).Name) == "<PrivateImplementationDetails>");
+            var describe = md.GetMethodDefinition(md.MethodDefinitions.Single(h => md.GetString(md.GetMethodDefinition(h).Name) == "Describe"));
+            var section = pe.PEHeaders.SectionHeaders.Single(s => describe.RelativeVirtualAddress >= s.VirtualAddress &&
+                describe.RelativeVirtualAddress < s.VirtualAddress + s.SizeOfRawData);
+            int offset = section.PointerToRawData + describe.RelativeVirtualAddress - section.VirtualAddress;
+            int header = (library[offset] & 3) == 2 ? 1 : (library[offset + 1] >> 4) * 4;
+            Check.Assert(library[offset + header] == 0xd0, "Expected owned fixture type-token instruction");
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(localToken.AsSpan(offset + header + 1), MetadataTokens.GetToken(helper));
+        }
+        Controlled(policy, (guard, jit) =>
+        {
+            CheckClosure(library, [library, friend]);
+            CheckClosure(friend, [library, friend]);
+            _ = Check.Throws<InvalidDataException>(() => CheckClosure(library, []));
+            _ = Check.Throws<InvalidDataException>(() => CheckClosure(library, [library]));
+            _ = Check.Throws<InvalidDataException>(() => CheckClosure(library, [library, friend], [.. identities, "Unknown, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null"]));
+            _ = Check.Throws<InvalidDataException>(() => CheckClosure(library, [library.Concat(new byte[] { 0 }).ToArray(), friend]));
+            _ = Check.Throws<InvalidDataException>(() => CheckClosure(library, [library, leaked]));
+            _ = Check.Throws<InvalidDataException>(() => CheckClosure(localToken, [localToken, friend]));
+            var competing = RequiredAuthorReflection.TryCreateProtectedJit("friend-proof-competing", static (_, _) => null)!;
+            try
+            {
+                using var second = RequiredAuthorReflection.TryAttach(competing, policy) ?? throw new Exception("Missing competing guard");
+                _ = Check.Throws<InvalidDataException>(() => CheckClosure(library, [library, friend]));
+            }
+            finally { competing.Unload(); }
+            CheckClosure(library, [library, friend]);
+            var assembly = guard.LoadOwnedImage(library);
+            var entry = assembly.GetType("Entry")!;
+            Check.Assert(entry.GetMethod("Run")!.CreateDelegate<Func<int>>()() == 17, "Friend-declared local collection result differs");
+            Check.Assert(entry.GetMethod("ReflectHelper")!.CreateDelegate<Func<int>>()() == 17, "Reflection invoked a byref compiler helper");
+            guard.Dispose();
+            _ = Check.Throws<InvalidDataException>(() => CheckClosure(library, [library, friend]));
+            Console.WriteLine($"PASS reviewed friend proof actual mode={(jit ? "protected-jit" : "required")} local-collections=17 reflected-helper=refused missing/incomplete/mismatched-self/foreign-helper/local-token/multiple/disposed=refused");
+        });
+    }
+
+    private static void TaskCollections()
+    {
+        const string source = """
+            using System;
+            using System.Threading.Tasks;
+            public sealed class Child { public Task<string> Pending => Task.FromResult("done"); }
+            public sealed class Session { public Task Pending; public Child Child; public Task<string> Generic; }
+            public struct Carrier
+            {
+                public Session Session;
+                public Task Work => Task.WhenAll([Task.CompletedTask, Session.Pending ?? Task.CompletedTask,
+                    Session.Child?.Pending ?? Task.CompletedTask, Session.Generic ?? Task.CompletedTask]);
+            }
+            public static class Entry
+            {
+                public static int Run()
+                {
+                    var absent = new Carrier { Session = new Session() };
+                    var present = new Carrier { Session = new Session { Pending = Task.CompletedTask, Child = new Child(), Generic = Task.FromResult("x") } };
+                    return absent.Work.IsCompletedSuccessfully && present.Work.IsCompletedSuccessfully ? 17 : 0;
+                }
+            }
+            """;
+        var policy = new Policy();
+        var image = ReadonlyLengthCases.Compile("ReviewedTaskCollections", source);
+        foreach (bool debug in new[] { false, true })
+            Validate(ReadonlyLengthCases.Compile("ReviewedTaskCollections", source, debug), policy);
+        var invalid = ReadonlyLengthCases.Compile("UnprovenByrefTaskProducer", source
+            .Replace("Session.Pending ?? Task.CompletedTask", "Escape(ref Session.Pending)")
+            .Replace("public Task Work", "static Task Escape(ref Task value) => value ?? Task.CompletedTask; public Task Work"));
+        _ = Check.Throws<InvalidDataException>(() => Validate(invalid, policy));
+        Controlled(policy, (guard, jit) =>
+        {
+            Validate(image, policy);
+            var assembly = guard.LoadOwnedImage(image);
+            Check.Assert(assembly.GetType("Entry")!.GetMethod("Run")!.CreateDelegate<Func<int>>()() == 17, "Expected completed task collection in both null states");
+            Console.WriteLine($"PASS reviewed task values actual mode={(jit ? "protected-jit" : "required")} null+nonnull=17 unproven-byref=refused");
+        });
     }
 }

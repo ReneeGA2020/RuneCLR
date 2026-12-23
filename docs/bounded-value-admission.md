@@ -43,6 +43,26 @@ and the verified `JsonTypeInfoResolver.Combine(ReadOnlySpan<IJsonTypeInfoResolve
 copying overload can consume these values; their ordinary API decisions remain
 independent. Other span consumers still require their own complete proof.
 
+An actual `InternalsVisibleTo` declaration requires additional evidence, rather
+than disabling all local compiler lowering. The host supplies the entire selected
+author catalog as exact private images and must validate every load against that
+catalog. Exactly one active origin guard is required. All selected identities
+must have matching image/hash evidence, the current image must match its catalog
+entry, and no other catalog image may reference the proven internal helper type.
+Forwarded/linked modules, incomplete catalogs, external helper references and
+helper type-token uses provide no proof. Unselected friend names are not load
+authority. Signature and image scanning share the existing bounded work budget.
+The original runtime reflection bridge continues to refuse byref/byref-like
+helper invocation and reflected delegate construction.
+
+Managed `??`/`?.` productions use only forward, uniquely entered compiler joins
+above the destination, with at most16 nested null-coalescing checks. Both paths
+retain compatible reference values; branch/EH protection still audits the whole
+initializer. An implicit value-type receiver can supply an immediate own-field
+value without exposing its address. The verified readonly-span Task.WhenAll
+overload copies/consumes task references, as does the existing Task.WhenAny case;
+neither grants arbitrary span consumers or unproven byref producers.
+
 ## Own module identifiers
 
 Guarded admission can mark only the exact framework references in a complete
@@ -69,6 +89,13 @@ against each actual calling method's generic parameter ownership and arity.
 Constructor/Invoke signatures and handler substitution still match the verified
 provider. Missing provider evidence, malformed indices, mismatched handlers and
 raw native-integer/function-pointer use retain their original refusals.
+
+Vectors additionally implement the five actual framework generic collection
+interfaces: IEnumerable, ICollection, IList, IReadOnlyCollection and IReadOnlyList.
+Conversion requires the exact verified interface definition and identical
+elements or an existing managed reference conversion. It never boxes value
+elements. Multidimensional arrays use Array's real nongeneric metadata, not the
+vector-only generic interfaces. CLR covariant array-store checks remain active.
 
 ## Private span entry bounds
 

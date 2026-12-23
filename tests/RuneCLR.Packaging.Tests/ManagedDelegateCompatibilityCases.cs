@@ -227,7 +227,7 @@ internal static class ManagedDelegateCompatibilityCases
         Reject(() => Validate(Retarget(readonlyReturn, "Make", "Wrong")), "handler signature");
     }
 
-    private static byte[] Retarget(byte[] image, string caller, string target)
+    internal static byte[] Retarget(byte[] image, string caller, string target)
     {
         using var pe = new PEReader(new MemoryStream(image));
         var reader = pe.GetMetadataReader();

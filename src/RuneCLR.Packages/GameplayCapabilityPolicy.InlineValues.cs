@@ -13,6 +13,8 @@ public static partial class GameplayCapabilityPolicy
 {
     private sealed partial class Inspection
     {
+        private static readonly Node InlineNull = new(NodeKind.Primitive, "<null>", "", []);
+        private int inlineNullBranchDepth;
         // The evaluation stack widens small integers. The load and store must still
         // match the exact element type, including signedness on narrow reads.
         private static (string Load, string Store, Type Type)? InlineAccess(Node n) =>
@@ -44,11 +46,12 @@ public static partial class GameplayCapabilityPolicy
         };
 
         private bool InlineAssignable(Node value, Node target) =>
+            value.Same(InlineNull) && IsInlineReference(target) ||
             value.Same(target) && value.DefinitionHandle == target.DefinitionHandle ||
             InlineNumber(value) is { } kind && kind == InlineNumber(target) ||
             IsInlineReference(value) && IsInlineReference(target) && Convertible(value, target);
 
-        private bool IsInlineReference(Node type) => type is { Kind: NodeKind.Primitive, Name: "System.Object" or "System.String" } ||
+        private bool IsInlineReference(Node type) => type.Same(InlineNull) || type is { Kind: NodeKind.Primitive, Name: "System.Object" or "System.String" } ||
             type.Kind is NodeKind.SzArray or NodeKind.Array ||
             type is { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.Class } &&
             ReferenceDefinition(type) is { IsValueType: false } ||
@@ -87,7 +90,8 @@ public static partial class GameplayCapabilityPolicy
         private static Node? InlineLoad(LookupInstruction op, ImmutableArray<Node> locals, ImmutableArray<Node> arguments)
         {
             if (TryGetInteger(op, out _) || op.Name == "ldc.i4.m1") return RuntimeType(typeof(int));
-            if (op.Name is "ldstr" or "ldnull") return RuntimeType(typeof(string));
+            if (op.Name == "ldstr") return RuntimeType(typeof(string));
+            if (op.Name == "ldnull") return InlineNull;
             if (op.Name == "ldc.i8") return RuntimeType(typeof(long));
             if (op.Name == "ldc.r4") return RuntimeType(typeof(float));
             if (op.Name == "ldc.r8") return RuntimeType(typeof(double));
@@ -105,7 +109,7 @@ public static partial class GameplayCapabilityPolicy
         private Node? ReadOwnedValueField(LookupInstruction op, Node? input)
         {
             if (op.Name != "ldfld" || input is not
-                    { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType,
+                    { Kind: NodeKind.Named,
                         DefinitionHandle.IsNil: false } receiver ||
                 receiver.Assembly != ownIdentity ||
                 !IsRuntimeType(metadata.GetTypeDefinition(receiver.DefinitionHandle).BaseType, typeof(ValueType)) ||
@@ -116,7 +120,7 @@ public static partial class GameplayCapabilityPolicy
                 (field.Attributes & FieldAttributes.Static) != 0) return null;
             CheckEncodedSignature(field.Signature, SignatureKind.Field);
             var value = field.DecodeSignature(EvidenceDecoder, null);
-            return IsReaderValue(value) ? value : null;
+            return IsReaderValue(value) || IsInlineReference(value) ? value : null;
         }
 
         // Model only the values above the destination. There is no instruction that
@@ -142,6 +146,8 @@ public static partial class GameplayCapabilityPolicy
                         values.Reverse().Zip(prefix).All(pair => InlineAssignable(pair.First, pair.Second));
                 var op = ops[i++];
                 if (op.Name == "nop") continue;
+                if (op.Name == "dup" && values.TryPeek(out var nullReceiver) && IsInlineReference(nullReceiver) &&
+                    ConsumeInlineNullBranch(ops, ref i, element, locals, arguments, targets, values)) continue;
                 if (op.Name == "stobj" || op.Name.StartsWith("stind.", StringComparison.Ordinal))
                 {
                     if (stop >= 0) return false;
@@ -437,6 +443,75 @@ public static partial class GameplayCapabilityPolicy
                 values.TryPop(out var obj) && obj.Assembly == ownIdentity && !owner.IsNil && obj.DefinitionHandle == owner;
         }
 
+        // The destination reference is below (and absent from) this value stack.
+        // Model only the compiler's forward ?? and ?. reference-value patterns;
+        // unique incoming edges and Protect still audit the entire initializer.
+        private bool ConsumeInlineNullBranch(List<LookupInstruction> ops, ref int i, Node element,
+            ImmutableArray<Node> locals, ImmutableArray<Node> arguments, Dictionary<int, int> targets, Stack<Node> values)
+        {
+            if (values.Count != 1 || i + 2 >= ops.Count || !IsInlineReference(element) ||
+                ops[i].Name is not ("brtrue" or "brtrue.s") || ops[i + 1].Name != "pop") return false;
+            var branch = ops[i];
+            int destination = branch.End + branch.Value;
+            if (destination <= branch.End || !targets.TryGetValue(destination, out int source) || source != branch.Offset) return false;
+            int target = ops.FindIndex(i + 2, op => op.Offset == destination);
+            if (target < 0) return false;
+            if (ops[target].Name == "stind.ref" && InlineAssignable(values.Peek(), element))
+            {
+                if (++inlineNullBranchDepth > 16) { inlineNullBranchDepth--; return false; }
+                bool proven;
+                try
+                {
+                    int alternative = i + 2;
+                    proven = ConsumeInlineStore(ops, ref alternative, element, locals, arguments, targets, target, [element]);
+                }
+                finally { inlineNullBranchDepth--; }
+                if (!proven) return false;
+                values.Pop(); values.Push(element);
+                targets.Remove(destination); i = target;
+                return true;
+            }
+            if (i + 4 >= ops.Count || target != i + 4 || ops[i + 2].Name != "ldnull" ||
+                ops[i + 3].Name is not ("br" or "br.s") || target + 1 >= ops.Count ||
+                ops[i + 3].End + ops[i + 3].Value != ops[target + 1].Offset ||
+                !targets.TryGetValue(ops[target + 1].Offset, out int joinSource) || joinSource != ops[i + 3].Offset ||
+                !InlineReferenceGetter(ops[target], values.Peek(), out var result)) return false;
+            values.Pop(); values.Push(result);
+            targets.Remove(destination); targets.Remove(ops[target + 1].Offset);
+            i = target + 1;
+            return true;
+        }
+
+        private bool InlineReferenceGetter(LookupInstruction op, Node receiver, out Node result)
+        {
+            result = null!;
+            if (op.Name is not ("call" or "callvirt")) return false;
+            var handle = MetadataTokens.EntityHandle(op.Value);
+            MethodShape shape; Node owner; string name;
+            if (handle.Kind == HandleKind.MethodDefinition)
+            {
+                var method = metadata.GetMethodDefinition((MethodDefinitionHandle)handle);
+                shape = EvidenceDecoder.Method(method.Signature);
+                owner = EvidenceDecoder.Type(method.GetDeclaringType()) with { SignatureKind = (byte)SignatureTypeKind.Class };
+                name = metadata.GetString(method.Name);
+            }
+            else if (handle.Kind == HandleKind.MemberReference)
+            {
+                var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+                if (member.GetKind() != MemberReferenceKind.Method) return false;
+                shape = EvidenceDecoder.Method(member.Signature); owner = EvidenceDecoder.Type(member.Parent);
+                if (owner.Kind == NodeKind.Generic) shape = shape.Substitute(owner.Children.RemoveAt(0));
+                if (owner.Kind == NodeKind.Named && ReferenceDefinition(owner) is { IsValueType: false })
+                    owner = owner with { SignatureKind = (byte)SignatureTypeKind.Class };
+                name = metadata.GetString(member.Name);
+            }
+            else return false;
+            if (!name.StartsWith("get_", StringComparison.Ordinal) || shape is not { Header: 0x20, Arity: 0, Parameters: [] } ||
+                !IsInlineReference(owner) || !InlineAssignable(receiver, owner) || !IsInlineReference(shape.Return)) return false;
+            result = shape.Return;
+            return true;
+        }
+
         private bool ConsumeInlineLocalValueCall(MethodDefinitionHandle handle, Stack<Node> values)
         {
             var method = metadata.GetMethodDefinition(handle);
@@ -693,6 +768,10 @@ public static partial class GameplayCapabilityPolicy
                     element.Name == typeof(JsonNode).FullName && VerifiedRuntimeType(element) == typeof(JsonNode);
             // The bound framework overload copies task references before registering
             // continuations. The result can retain those objects, never the input span.
+            if (op.Name == "call" && m.Header == 0 && m.Parameters.Length == 1 &&
+                metadata.StringComparer.Equals(member.Name, nameof(Task.WhenAll)) &&
+                VerifiedRuntimeType(EvidenceDecoder.Type(member.Parent)) == typeof(Task) &&
+                VerifiedRuntimeType(m.Return) == typeof(Task) && VerifiedRuntimeType(element) == typeof(Task)) return true;
             if (op.Name == "call" && m.Header == 0 && m.Parameters.Length == 1 &&
                 metadata.StringComparer.Equals(member.Name, nameof(Task.WhenAny)) &&
                 VerifiedRuntimeType(EvidenceDecoder.Type(member.Parent)) == typeof(Task) &&

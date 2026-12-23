@@ -415,6 +415,22 @@ public static partial class GameplayCapabilityPolicy
                 if (source.Kind == NodeKind.SzArray && target.Kind == NodeKind.SzArray)
                     return IsReference(source.Children[0]) && IsReference(target.Children[0]) &&
                         ReferenceConversion(source.Children[0], target.Children[0], visited, ref remaining);
+                if (source.Kind is NodeKind.SzArray or NodeKind.Array)
+                {
+                    // Only vectors have the CLR's generic collection interfaces.
+                    // The verified framework definition, not a matching type name,
+                    // identifies this array-specific managed reference conversion.
+                    if (source.Kind == NodeKind.SzArray && target is { Kind: NodeKind.Generic, Children: [var root, var item] } &&
+                        VerifiedRuntimeType(root) is { } contract &&
+                        (contract == typeof(IEnumerable<>) || contract == typeof(ICollection<>) || contract == typeof(IList<>) ||
+                         contract == typeof(IReadOnlyCollection<>) || contract == typeof(IReadOnlyList<>)))
+                        return source.Children[0].Same(item, SameRuntimeType) ||
+                            IsReference(source.Children[0]) && IsReference(item) &&
+                            ReferenceConversion(source.Children[0], item, visited, ref remaining);
+                    // Array's real base/interface metadata also covers nongeneric
+                    // interfaces and multidimensional arrays, never boxing elements.
+                    if (ReferenceConversion(RuntimeType(typeof(Array)), target, visited, ref remaining)) return true;
+                }
                 if (source.Kind == NodeKind.Generic && target.Kind == NodeKind.Generic &&
                     SameDefinition(source.Children[0], target.Children[0]) && source.Children.Length == target.Children.Length &&
                     ReferenceDefinition(source.Children[0]) is { } generic && generic.Parameters.Length == source.Children.Length - 1 &&

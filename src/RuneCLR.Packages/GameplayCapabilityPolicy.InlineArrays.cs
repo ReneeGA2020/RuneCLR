@@ -56,11 +56,12 @@ public static partial class GameplayCapabilityPolicy
                 helpers.Add(MetadataTokens.GetToken(h), kind);
             }
             if (helpers.Count == 0 || helpers.Values.Distinct().Count() != helpers.Count || owners.Count != 1) return;
-            // No friend grants or alternative references to the non-public helper class.
-            if (metadata.TypeReferences.Any(h => IsFrameworkTypeReference(h,
-                "System.Runtime.CompilerServices", "InternalsVisibleToAttribute"))) return;
             var owner = owners.Single();
             var ownerName = DefinitionTypeName(owner, 0);
+            // Friends do not make the buffer operations unsafe by themselves.
+            // They do require the complete guarded author closure to exclude
+            // external references to this otherwise internal helper type.
+            if (!ProveInlineFriendIsolation(ownerName)) return;
             foreach (var h in metadata.MemberReferences)
             {
                 var parent = metadata.GetMemberReference(h).Parent;
@@ -93,6 +94,8 @@ public static partial class GameplayCapabilityPolicy
                 if (method.RelativeVirtualAddress == 0) continue;
                 var body = pe.GetMethodBody(method.RelativeVirtualAddress);
                 var ops = DecodeLookupInstructions(body.GetILBytes()!);
+                if (ops.Any(op => op.Operand is OperandType.InlineType or OperandType.InlineTok &&
+                    op.Value == MetadataTokens.GetToken(owner))) return;
                 if (!ops.Any(i => InlineToken(i) && helpers.ContainsKey(specs.GetValueOrDefault(i.Value, i.Value)))) continue;
                 if (!CheckInlineCaller(method, body, ops, helpers, specs, outer)) return;
             }
