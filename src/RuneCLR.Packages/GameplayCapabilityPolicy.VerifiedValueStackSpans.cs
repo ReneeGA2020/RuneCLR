@@ -252,8 +252,8 @@ public static partial class GameplayCapabilityPolicy
                 }
                 if (spanLocals.TryGetValue(Slot(op, "ldloc"), out var destination) &&
                     (i + 1 >= ops.Count || !SpanLocal(Slot(ops[i + 1], "stloc")) &&
-                        !IsReadOnlyParameterCopy(i, destination)))
-                    throw Invalid("A verified value span cannot escape its local copies.");
+                        !IsReadOnlyParameterCopy(i, destination) && !IsValueConstructorCopy(i, destination) && !IsSplitDestination(i, destination)))
+                    throw Invalid($"A verified value span cannot escape its local copies at IL_{op.Offset:X4}.");
                 if (!spanLocals.TryGetValue(Slot(op, "ldloca"), out var element)) continue;
                 if (i + 1 < ops.Count && ops[i + 1].Name == "call" &&
                     verifiedValueSpanLengths.TryGetValue(ops[i + 1].Value, out var lengthType) &&
@@ -285,6 +285,36 @@ public static partial class GameplayCapabilityPolicy
                     item.Same(generic) && SpanOf(method.Return, generic, writable: true);
             }
 
+            bool IsValueConstructorCopy(int load, Node element)
+            {
+                if (load + 2 >= ops.Count || !SafeInterior(load, load + 2) ||
+                    ops[load + 1].Name != "call" || MetadataTokens.EntityHandle(ops[load + 1].Value) is not
+                        { Kind: HandleKind.MemberReference } conversionHandle) return false;
+                var conversion = metadata.GetMemberReference((MemberReferenceHandle)conversionHandle);
+                var variable = new Node(NodeKind.TypeParameter, "0", "", []);
+                var signature = EvidenceDecoder.Method(conversion.Signature);
+                return metadata.StringComparer.Equals(conversion.Name, "op_Implicit") &&
+                    SpanOf(EvidenceDecoder.Type(conversion.Parent), element, writable: true) &&
+                    signature is { Header: 0, Arity: 0, Parameters: [var source] } &&
+                    SpanOf(source, variable, writable: true) && SpanOf(signature.Return, variable) &&
+                    IsReadonlyValueSpanConstructor(ops[load + 2], element);
+            }
+
+            bool IsSplitDestination(int load, Node element)
+            {
+                if (load + 3 >= ops.Count || !SafeInterior(load, load + 3) || VerifiedRuntimeType(element) != typeof(Range) ||
+                    !TryGetInteger(ops[load + 1], out var separator) || separator is < char.MinValue or > char.MaxValue ||
+                    !TryGetInteger(ops[load + 2], out _) || ops[load + 3].Name != "call" ||
+                    MetadataTokens.EntityHandle(ops[load + 3].Value) is not { Kind: HandleKind.MemberReference } handle) return false;
+                var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+                if (VerifiedRuntimeType(EvidenceDecoder.Type(member.Parent)) != typeof(MemoryExtensions) ||
+                    !metadata.StringComparer.Equals(member.Name, "Split")) return false;
+                var signature = EvidenceDecoder.Method(member.Signature);
+                return signature is { Header: 0, Arity: 0, Parameters: [var source, var destination, var character, var options] } &&
+                    IsInt(signature.Return) && SpanOf(source, RuntimeType(typeof(char))) && SpanOf(destination, element, writable: true) &&
+                    character is { Kind: NodeKind.Primitive, Name: "System.Char" } && VerifiedRuntimeType(options) == typeof(StringSplitOptions);
+            }
+
             bool IsReadOnlyParameterCopy(int load, Node element)
             {
                 if (load == 0 || ops[load - 1].Name is not ("ldarga" or "ldarga.s") ||
@@ -294,6 +324,39 @@ public static partial class GameplayCapabilityPolicy
                     IsInlineCopy(ops[load + 1], element, writable: false);
             }
 
+        }
+
+        private bool IsReadonlyValueSpanConstructor(LookupInstruction call, Node element)
+        {
+            if (call.Name != "newobj" || MetadataTokens.EntityHandle(call.Value) is not { Kind: HandleKind.MethodDefinition } handle) return false;
+            var method = metadata.GetMethodDefinition((MethodDefinitionHandle)handle);
+            if (!metadata.StringComparer.Equals(method.Name, ".ctor") || method.ImplAttributes != MethodImplAttributes.IL ||
+                method.RelativeVirtualAddress == 0 || (method.Attributes & (MethodAttributes.Static | MethodAttributes.PinvokeImpl)) != 0 ||
+                ResolveValueLayout(EvidenceDecoder.Type(method.GetDeclaringType())) is null) return false;
+            var signature = EvidenceDecoder.Method(method.Signature);
+            if (signature is not { Header: 0x20, Arity: 0, Parameters: [var parameter] } || !SpanOf(parameter, element)) return false;
+            var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+            if (!body.ExceptionRegions.IsEmpty || body.Size > 2048) return false;
+            var ops = DecodeLookupInstructions(body.GetILBytes()!);
+            var locals = body.LocalSignature.IsNil ? [] : DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature));
+            for (int i = 0; i < ops.Count; i++)
+            {
+                signatureWork.Charge(0);
+                if (Slot(ops[i], "ldarg") == 1 || Slot(ops[i], "starg") == 1) return false;
+                if (Slot(ops[i], "ldarga") != 1) continue;
+                if (i + 1 < ops.Count && ops[i + 1].Name == "call" &&
+                    MetadataTokens.EntityHandle(ops[i + 1].Value) is { Kind: HandleKind.MemberReference } lengthHandle)
+                {
+                    var length = metadata.GetMemberReference((MemberReferenceHandle)lengthHandle);
+                    if (metadata.StringComparer.Equals(length.Name, "get_Length") && SpanOf(EvidenceDecoder.Type(length.Parent), element) &&
+                        EvidenceDecoder.Method(length.Signature) is { Header: 0x20, Arity: 0, Parameters: [], Return: var result } && IsInt(result)) continue;
+                }
+                int index = i;
+                // No span or element address is forwarded: the only other use
+                // copies a bounds-checked readonly element immediately by value.
+                if (!TryReadValueParameter(ops, ref index, locals, signature.Parameters.Insert(0, EvidenceDecoder.Type(method.GetDeclaringType())), out _)) return false;
+            }
+            return true;
         }
 
         // An index expression may produce only one Int32 above the receiver.
@@ -316,6 +379,8 @@ public static partial class GameplayCapabilityPolicy
         private int FindVerifiedValueStore(List<LookupInstruction> ops, int start, ImmutableArray<Node> locals,
             ImmutableArray<Node> arguments, Node element)
         {
+            int end = start;
+            if (ConsumeInlineStore(ops, ref end, element, locals, arguments, [])) return end - 1;
             var values = new List<Node>();
             for (int i = start; i < ops.Count && i - start < 64; i++)
             {

@@ -1,11 +1,26 @@
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Runtime.CompilerServices;
 
 namespace RuneCLR.Packages;
 
 /// <summary>Attaches target checking to a host-owned interpreter-required or protected JIT author context.</summary>
 public sealed class RequiredAuthorReflection : IDisposable
 {
+    private sealed class AttachedPolicies
+    {
+        internal readonly List<WeakReference<RequiredAuthorReflection>> Owners = [];
+    }
+    private static readonly ConditionalWeakTable<IApiAccessPolicy, AttachedPolicies> attachedPolicies = new();
+
+    // Evidence for admission only. Weak owners never keep an author context or
+    // its policy session alive. Disposed/missing guards provide no call-graph fact.
+    internal static bool HasActiveAdmissionGuard(IApiAccessPolicy policy)
+    {
+        if (!attachedPolicies.TryGetValue(policy, out var attached)) return false;
+        lock (attached)
+            return attached.Owners.Count(reference => reference.TryGetTarget(out var owner) && owner.context is not null && owner.session is not null) == 1;
+    }
     [ThreadStatic]
     private static PendingImage? pendingImage;
     private sealed class PendingImage(RequiredAuthorReflection owner, byte[] bytes)
@@ -104,6 +119,12 @@ public sealed class RequiredAuthorReflection : IDisposable
             using (owner.session.Activate()) { }
             if (owner.IsProtectedJit && !owner.TryEnableEnvironmentGuard())
                 throw new PlatformNotSupportedException("The protected author context requires environment guard V1.");
+            var attached = attachedPolicies.GetValue(policy, static _ => new());
+            lock (attached)
+            {
+                attached.Owners.RemoveAll(reference => !reference.TryGetTarget(out var previous) || previous.context is null || previous.session is null);
+                if (attached.Owners.Count < 64) attached.Owners.Add(new(owner));
+            }
             return owner;
         }
         catch

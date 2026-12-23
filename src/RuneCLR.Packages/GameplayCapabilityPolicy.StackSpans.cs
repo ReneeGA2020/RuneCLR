@@ -85,7 +85,8 @@ public static partial class GameplayCapabilityPolicy
                     if (fixedExtent
                         ? !TryGetInteger(instructions[i + 1], out int verifiedLength) || verifiedLength != size
                         : !TryBoundValueSpanLength(instructions, i, blocks, locals, EvidenceDecoder.Method(method.Signature),
-                            out size, out firstChecked))
+                            out size, out firstChecked) && !TryReadonlyLength(instructions, i, blocks, locals, caller, out size, out firstChecked) &&
+                            !TryPrivateSpanLength(instructions, i, blocks, locals, caller, out size, out firstChecked))
                         throw Invalid("Unproven verified value stack span length.");
                     if (size < 0 || size > remaining / element.Layout.Size)
                         throw Invalid("Stack allocation exceeds the method byte budget.");

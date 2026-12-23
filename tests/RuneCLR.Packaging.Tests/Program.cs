@@ -5,7 +5,8 @@ var cases = BoundedSignatureCases.Cases().Concat(CompilerCases.Cases()).Concat(I
     .Concat(ManagedDelegateCompatibilityCases.Cases())
     .Concat(ConstructorLookupCases.Cases()).Concat(InlineArrayCases.Cases()).Concat(CompilerLoweringCases.Cases())
     .Concat(FinalizerCapabilityCases.Cases()).Concat(AssemblyIdentityContractCases.Cases())
-    .Concat(IteratorThreadAffinityCases.Cases()).ToArray();
+    .Concat(IteratorThreadAffinityCases.Cases()).Concat(ReadonlyLengthCases.Cases()).Concat(UnmanagedConstraintCases.Cases()).Concat(ValueCopyLoweringCases.Cases()).Concat(PrivateSpanBoundCases.Cases())
+    .Where(test => args.Length == 0 || args.Any(filter => test.Item1.Contains(filter, StringComparison.OrdinalIgnoreCase))).ToArray();
 var failed = 0;
 foreach (var (name, run) in cases)
 {

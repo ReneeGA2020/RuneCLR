@@ -1,6 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
   <ItemGroup>
+    <!-- Exercise Debug as well as Release lowering using the selected SDK compiler. -->
+    <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
+    <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
     <ProjectReference Include="../../src/RuneCLR.Compiler/RuneCLR.Compiler.csproj" />
     <ProjectReference Include="../../src/RuneCLR.Runtime/RuneCLR.Runtime.csproj" />
     <ProjectReference Include="../../samples/ScoreGame.Contracts/ScoreGame.Contracts.csproj" />

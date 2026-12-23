@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Immutable;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Reflection.Metadata;
@@ -82,6 +83,10 @@ public static partial class GameplayCapabilityPolicy
             }
 
             var outer = new HashSet<int>();
+            // Caller value production can traverse ordinary managed classes.
+            // Read the same-image class definitions before checking those uses;
+            // delegate collection normally populates this table later.
+            ownedReferenceTypes = ReadReferenceTypes(metadata, EvidenceDecoder);
             foreach (var h in metadata.MethodDefinitions)
             {
                 var method = metadata.GetMethodDefinition(h);
@@ -440,19 +445,30 @@ public static partial class GameplayCapabilityPolicy
                 if (end >= ops.Count || !TryReadOnlySpanConsumer(ops[end], out var parameters)) return false;
                 int leading = parameters.Length - pushed.Count;
                 if (leading < 0 || leading > start) return false;
+                int prefixStart = start - leading;
+                if (leading > 0)
+                {
+                    bool matched = false;
+                    for (int begin = start - leading; begin >= Math.Max(0, start - 64); begin--)
+                    {
+                        int at = begin;
+                        if (!ConsumeInlineStore(ops, ref at, RuntimeType(typeof(int)), locals, arguments,
+                            new Dictionary<int, int>(targets), start, parameters.Take(leading).ToImmutableArray())) continue;
+                        prefixStart = begin; matched = true; break;
+                    }
+                    if (!matched) return false;
+                }
                 for (int j = 0; j < parameters.Length; j++)
                 {
                     if (j < leading)
                     {
-                        if (InlineLoad(ops[start - leading + j], locals, arguments) is not { } prefix ||
-                            !SameReaderValue(prefix, parameters[j])) return false;
                         continue;
                     }
                     var (value, isSpan) = pushed[j - leading];
                     if (isSpan ? !SpanOf(parameters[j], value) : !SameReaderValue(value, parameters[j]))
                         return false;
                 }
-                return Protect(start - leading, end);
+                return Protect(prefixStart, end);
             }
 
             Node? TryReadRuntimeValueLocal(int load)

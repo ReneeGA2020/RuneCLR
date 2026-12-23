@@ -1,5 +1,13 @@
 # Development handoff
 
+## Bounded value and private-span admission
+
+See [the static proof contract](bounded-value-admission.md) for readonly-field
+lengths, standard unmanaged constraint metadata, local value collection lowering
+and guarded private-span entry bounds. These add no native capability and retain
+the original API and execution-mode gates. Independent packaging fixtures and
+matching-runtime Required/ProtectedJit checks are separate from product rollout.
+
 ## Interpreter dispatch after a Required call (2026-12-16)
 
 On [runtime runeclr/dev](runtime-fork.md), use

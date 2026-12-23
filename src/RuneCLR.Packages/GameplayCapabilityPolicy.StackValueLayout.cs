@@ -59,6 +59,9 @@ public static partial class GameplayCapabilityPolicy
                 type.SignatureKind != (byte)SignatureTypeKind.ValueType && type.SignatureKind != 0) return null;
             if (type.Assembly == ownIdentity || privateDelegateDefinitions?.ContainsKey(type.Assembly) == true)
             {
+                if (type.Assembly == ownIdentity && !type.DefinitionHandle.IsNil &&
+                    EnumStorage(type.DefinitionHandle) is var storage && ElementWidth(storage) is > 0 and var enumWidth)
+                    return new(enumWidth, enumWidth);
                 var key = (type.Assembly, type.Name);
                 if (privateValueLayouts.TryGetValue(key, out var prior)) return prior;
                 privateValueLayouts[key] = null;

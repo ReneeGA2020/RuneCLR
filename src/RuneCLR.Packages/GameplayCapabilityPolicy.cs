@@ -137,7 +137,7 @@ public static partial class GameplayCapabilityPolicy
         Add("System.Collections.Generic.KeyValuePair`2", ".ctor get_Key get_Value Deconstruct ToString");
         foreach (var exception in new[] { "Exception", "SystemException", "ArgumentException", "ArgumentNullException", "ArgumentOutOfRangeException", "InvalidOperationException", "ArithmeticException", "DivideByZeroException", "OverflowException", "IndexOutOfRangeException", "NullReferenceException", "NotSupportedException" })
             Add("System." + exception, ".ctor get_Message");
-        foreach (var attribute in new[] { "CompilationRelaxationsAttribute", "NullableAttribute", "NullableContextAttribute", "RefSafetyRulesAttribute", "CompilerGeneratedAttribute", "IsReadOnlyAttribute", "IsExternalInit", "ParamCollectionAttribute" })
+        foreach (var attribute in new[] { "CompilationRelaxationsAttribute", "NullableAttribute", "NullableContextAttribute", "RefSafetyRulesAttribute", "CompilerGeneratedAttribute", "IsReadOnlyAttribute", "IsUnmanagedAttribute", "IsExternalInit", "ParamCollectionAttribute" })
             Add("System.Runtime.CompilerServices." + attribute, ".ctor");
         Add("System.Runtime.CompilerServices.RuntimeCompatibilityAttribute", ".ctor set_WrapNonExceptionThrows");
         // This single known ref-struct is supported for ordinary C# interpolation; Span and author ref-structs are not.
@@ -229,6 +229,7 @@ public static partial class GameplayCapabilityPolicy
             var ownName = metadata.GetString(definition.Name);
             if (!allowSessionAssemblyNames && Reserved(ownName)) throw Invalid($"Author assembly '{ownName}' spoofs a framework or host assembly name.");
             foreach (var handle in metadata.AssemblyReferences) ValidateAssembly(ReferenceIdentity(handle));
+            CollectUnmanagedConstraints();
             if (allowReflectionTypeTokens && resolveVerifiedRuntime is not null)
             {
                 ProveDefaultBinderLookups();
@@ -236,6 +237,7 @@ public static partial class GameplayCapabilityPolicy
             }
             foreach (var handle in metadata.TypeReferences)
             {
+                if (unmanagedConstraintMarkers.Contains(handle)) continue;
                 // The table alone cannot distinguish a readonly-byref modifier from
                 // a reference to the attribute as a type. Check its uses below.
                 if (IsFrameworkTypeReference(handle, "System.Runtime.InteropServices", "InAttribute"))
@@ -245,7 +247,11 @@ public static partial class GameplayCapabilityPolicy
             }
             ValidateFinalizerSlots();
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.TypeSpec); row++)
-                _ = GetTypeFromSpecification(metadata, null, MetadataTokens.TypeSpecificationHandle(row), 0);
+            {
+                var handle = MetadataTokens.TypeSpecificationHandle(row);
+                if (unmanagedConstraintTypes.TryGetValue(handle, out var baseType)) _ = Type(baseType);
+                else _ = GetTypeFromSpecification(metadata, null, handle, 0);
+            }
             foreach (var handle in metadata.TypeDefinitions)
             {
                 var type = metadata.GetTypeDefinition(handle);
@@ -388,7 +394,10 @@ public static partial class GameplayCapabilityPolicy
                     CheckSignature(DecodeMethod(signature.Signature));
             }
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.GenericParamConstraint); row++)
-                _ = Type(metadata.GetGenericParameterConstraint(MetadataTokens.GenericParameterConstraintHandle(row)).Type);
+            {
+                var handle = MetadataTokens.GenericParameterConstraintHandle(row);
+                if (!unmanagedConstraintUses.Contains(handle)) _ = Type(metadata.GetGenericParameterConstraint(handle).Type);
+            }
             foreach (var handle in metadata.PropertyDefinitions)
             {
                 var property = metadata.GetPropertyDefinition(handle);
@@ -849,10 +858,11 @@ public static partial class GameplayCapabilityPolicy
                     _ => throw Invalid("Unsupported IL operand encoding.")
                 };
                 if (size > bytes.Length - offset) throw Invalid($"Truncated IL operand at IL offset {offset}.");
-                if (opcode.Operand == OperandType.InlineType && readonlyByRefModifiers.Count != 0)
+                if (opcode.Operand == OperandType.InlineType && (readonlyByRefModifiers.Count != 0 || unmanagedConstraintMarkers.Count != 0))
                 {
                     var type = MetadataTokens.EntityHandle(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4)));
-                    if (type.Kind == HandleKind.TypeReference && readonlyByRefModifiers.ContainsKey((TypeReferenceHandle)type))
+                    if (type.Kind == HandleKind.TypeReference && (readonlyByRefModifiers.ContainsKey((TypeReferenceHandle)type) ||
+                        unmanagedConstraintMarkers.Contains((TypeReferenceHandle)type)))
                         _ = Type(type);
                 }
                 int? delegateCallerArity = null;

@@ -540,7 +540,10 @@ public sealed class TrustedDelegateProvider
             if (required && m.Kind == NodeKind.Named && m.Name == "System.Runtime.InteropServices.InAttribute" &&
                 HasFrameworkIdentity(m.Assembly) && t.Kind == NodeKind.ByRef)
                 return new(NodeKind.Modified, "modreq", "", [m, t]);
-            throw Error("Unsupported delegate signature modifier; only the framework readonly managed-reference modifier is supported.");
+            if (required && m.Kind == NodeKind.Named && m.Name == "System.Runtime.CompilerServices.IsExternalInit" &&
+                HasFrameworkIdentity(m.Assembly) && t is { Kind: NodeKind.Primitive, Name: "System.Void" })
+                return new(NodeKind.Modified, "modreq", "", [m, t]);
+            throw Error("Unsupported delegate signature modifier; only framework readonly managed-reference and init-return modifiers are supported.");
         }
         public Node GetPinnedType(Node t) => throw Error("Pinned delegate signatures are unsupported.");
         public Node GetPointerType(Node t) => throw Error("Pointer delegate signatures are unsupported.");

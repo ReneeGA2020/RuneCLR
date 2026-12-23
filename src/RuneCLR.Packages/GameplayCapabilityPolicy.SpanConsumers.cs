@@ -42,8 +42,11 @@ public static partial class GameplayCapabilityPolicy
         private bool TryReadOnlySpanConsumer(LookupInstruction call, out ImmutableArray<Node> parameters)
         {
             parameters = default;
-            if (call.Name != "call") return false;
+            if (call.Name is not ("call" or "callvirt")) return false;
             var handle = MetadataTokens.EntityHandle(call.Value);
+            if (call.Name == "callvirt" && (handle.Kind != HandleKind.MethodDefinition ||
+                (metadata.GetMethodDefinition((MethodDefinitionHandle)handle).Attributes &
+                    (MethodAttributes.Static | MethodAttributes.Virtual | MethodAttributes.Abstract)) != 0)) return false;
             if (!readOnlySpanConsumers.TryGetValue(handle, out parameters))
             {
                 parameters = handle.Kind switch
@@ -126,6 +129,8 @@ public static partial class GameplayCapabilityPolicy
                     TryReadElementField(metadata, EvidenceDecoder, element,
                         MetadataTokens.EntityHandle(ops[i + 3].Value), out _))
                     i += 3;
+                else if (i + 3 < ops.Count && InlineLoad(ops[i + 1], locals, arguments) is { } subscript && IsInt(subscript) &&
+                    TryIndex(ops[i + 2], element) && IsElementValueGetter(ops[i + 3], element)) i += 3;
                 else return default;
                 for (int j = start + 1; j <= i; j++)
                     if (entries.Contains(ops[j].Offset)) return default;
@@ -134,9 +139,10 @@ public static partial class GameplayCapabilityPolicy
 
             bool IsLength(LookupInstruction op, Node element) =>
                 SpanMember(op, element) is { } member &&
-                metadata.StringComparer.Equals(member.Name, "get_Length") &&
+                (metadata.StringComparer.Equals(member.Name, "get_Length") || metadata.StringComparer.Equals(member.Name, "get_IsEmpty")) &&
                 EvidenceDecoder.Method(member.Signature) is { Header: 0x20, Arity: 0, Parameters: [] } length &&
-                IsInt(length.Return);
+                (metadata.StringComparer.Equals(member.Name, "get_IsEmpty")
+                    ? length.Return is { Kind: NodeKind.Primitive, Name: "System.Boolean" } : IsInt(length.Return));
 
             bool TryIndex(LookupInstruction op, Node element) =>
                 SpanMember(op, element) is { } member &&
@@ -150,6 +156,25 @@ public static partial class GameplayCapabilityPolicy
                 return member.GetKind() == MemberReferenceKind.Method &&
                     SpanOf(EvidenceDecoder.Type(member.Parent), element) ? member : null;
             }
+        }
+
+        private bool IsElementValueGetter(LookupInstruction call, Node element)
+        {
+            if (call.Name != "call" || MetadataTokens.EntityHandle(call.Value) is not { Kind: HandleKind.MethodDefinition } handle) return false;
+            var method = metadata.GetMethodDefinition((MethodDefinitionHandle)handle);
+            if ((method.Attributes & (MethodAttributes.Static | MethodAttributes.Virtual | MethodAttributes.Abstract | MethodAttributes.PinvokeImpl)) != 0 ||
+                method.RelativeVirtualAddress == 0 || method.ImplAttributes != MethodImplAttributes.IL ||
+                !SameElement(method.GetDeclaringType(), element)) return false;
+            var signature = EvidenceDecoder.Method(method.Signature);
+            if (signature is not { Header: 0x20, Arity: 0, Parameters: [] } || ResolveValueLayout(signature.Return) is null) return false;
+            var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+            if (!body.ExceptionRegions.IsEmpty || body.Size > 64) return false;
+            var ops = DecodeLookupInstructions(body.GetILBytes()!).Where(op => op.Name != "nop").ToArray();
+            if (ops is not [{ Name: "ldarg.0" }, { Name: "ldfld", Value: var field }, { Name: "ret" }] ||
+                MetadataTokens.EntityHandle(field) is not { Kind: HandleKind.FieldDefinition } fieldHandle) return false;
+            var definition = metadata.GetFieldDefinition((FieldDefinitionHandle)fieldHandle);
+            return definition.GetDeclaringType() == method.GetDeclaringType() && (definition.Attributes & FieldAttributes.Static) == 0 &&
+                SameStackValue(definition.DecodeSignature(EvidenceDecoder, null), signature.Return);
         }
 
         private ImmutableArray<Node> CheckSpecializedSpanConsumer(MethodSpecificationHandle handle)

@@ -50,7 +50,10 @@ public static partial class GameplayCapabilityPolicy
         private bool IsInlineReference(Node type) => type is { Kind: NodeKind.Primitive, Name: "System.Object" or "System.String" } ||
             type.Kind is NodeKind.SzArray or NodeKind.Array ||
             type is { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.Class } &&
-            ReferenceDefinition(type) is { IsValueType: false };
+            ReferenceDefinition(type) is { IsValueType: false } ||
+            type is { Kind: NodeKind.Generic, Children: [var root, ..] } &&
+            root.SignatureKind == (byte)SignatureTypeKind.Class &&
+            ReferenceDefinition(root) is { IsValueType: false } definition && definition.Parameters.Length == type.Children.Length - 1;
 
         // A typed class reference is used only as a value. Its managed reference
         // store has the same width and write-barrier requirements as string.
@@ -118,7 +121,8 @@ public static partial class GameplayCapabilityPolicy
         // Model only the values above the destination. There is no instruction that
         // can take that reference as input except the final, type-matched store.
         private bool ConsumeInlineStore(List<LookupInstruction> ops, ref int i, Node element,
-            ImmutableArray<Node> locals, ImmutableArray<Node> arguments, Dictionary<int, int> targets)
+            ImmutableArray<Node> locals, ImmutableArray<Node> arguments, Dictionary<int, int> targets,
+            int stop = -1, ImmutableArray<Node> prefix = default)
         {
             var values = new Stack<Node>();
             if (i < ops.Count && ops[i].Name == "initobj" && ResolveValueLayout(element) is not null &&
@@ -131,9 +135,15 @@ public static partial class GameplayCapabilityPolicy
             int alternative = -1, join = -1;
             while (i < ops.Count && i - begin < 128)
             {
+                signatureWork.Charge(0);
+                if (i == stop)
+                    return !prefix.IsDefault && values.Count == prefix.Length &&
+                        values.Reverse().Zip(prefix).All(pair => InlineAssignable(pair.First, pair.Second));
                 var op = ops[i++];
+                if (op.Name == "nop") continue;
                 if (op.Name == "stobj" || op.Name.StartsWith("stind.", StringComparison.Ordinal))
                 {
+                    if (stop >= 0) return false;
                     if (alternative >= 0 && op.Offset != join) return false;
                     if (values.Count != 1 || !InlineAssignable(values.Pop(), element)) return false;
                     return InlineStore(element) is { } store ? op.Name == store :
@@ -274,6 +284,15 @@ public static partial class GameplayCapabilityPolicy
                             i++;
                             continue;
                         }
+                        // A separate managed value local may be updated before
+                        // its copy is stored in the span. The destination span
+                        // reference is still absent from this modeled stack.
+                        if (ResolveValueLayout(receiver) is not null && receiver.Assembly == ownIdentity &&
+                            receiver.Kind == NodeKind.Named && !receiver.DefinitionHandle.IsNil)
+                        {
+                            values.Push(new(NodeKind.ByRef, "", "", [receiver]));
+                            continue;
+                        }
                     }
                     if (i < ops.Count && ops[i].Name == "call" && MetadataTokens.EntityHandle(ops[i].Value) is
                         { Kind: HandleKind.MethodDefinition } getterHandle &&
@@ -349,42 +368,46 @@ public static partial class GameplayCapabilityPolicy
                 }
                 if (op.Name == "newobj")
                 {
-                    if (!ConsumeInlineValueConstructor(op, element, values)) return false;
-                    values.Push(element);
+                    var constructor = MetadataTokens.EntityHandle(op.Value);
+                    var constructed = constructor.Kind switch
+                    {
+                        HandleKind.MethodDefinition => EvidenceDecoder.Type(metadata.GetMethodDefinition((MethodDefinitionHandle)constructor).GetDeclaringType())
+                            with { SignatureKind = (byte)SignatureTypeKind.ValueType },
+                        HandleKind.MemberReference => EvidenceDecoder.Type(metadata.GetMemberReference((MemberReferenceHandle)constructor).Parent),
+                        _ => null
+                    };
+                    if (constructed?.Kind == NodeKind.Named) constructed = constructed with { SignatureKind = (byte)SignatureTypeKind.ValueType };
+                    if (constructed is null || !ConsumeInlineValueConstructor(op, constructed, values)) return false;
+                    values.Push(constructed);
                     continue;
                 }
                 if (op.Name is not ("call" or "callvirt")) return false;
                 var handle = MetadataTokens.EntityHandle(op.Value);
+                if (op.Name == "call" && handle.Kind == HandleKind.MethodDefinition &&
+                    ConsumeInlineLocalValueCall((MethodDefinitionHandle)handle, values)) continue;
                 MethodShape method;
+                Node callOwner;
                 bool verifiedPeerResult = false;
                 if (handle.Kind == HandleKind.MethodDefinition)
                 {
                     var definition = metadata.GetMethodDefinition((MethodDefinitionHandle)handle);
                     method = EvidenceDecoder.Method(definition.Signature);
-                    if (method.Header == 0x20)
-                    {
-                        if (!method.Parameters.IsEmpty || !Receiver(definition.GetDeclaringType()))
-                            return false;
-                    }
-                    else if (method.Header != 0 || op.Name != "call") return false;
+                    callOwner = EvidenceDecoder.Type(definition.GetDeclaringType()) with { SignatureKind = (byte)SignatureTypeKind.Class };
                 }
                 else if (handle.Kind == HandleKind.MemberReference)
                 {
                     var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+                    callOwner = EvidenceDecoder.Type(member.Parent);
+                    if (callOwner.Kind == NodeKind.Named && ReferenceDefinition(callOwner) is { IsValueType: false })
+                        callOwner = callOwner with { SignatureKind = (byte)SignatureTypeKind.Class };
                     method = EvidenceDecoder.Method(member.Signature);
-                    if (method.Header == 0x20)
-                    {
-                        var owner = EvidenceDecoder.Type(member.Parent) with { SignatureKind = (byte)SignatureTypeKind.Class };
-                        if (!method.Parameters.IsEmpty || !values.TryPop(out var receiver) ||
-                            !IsInlineReference(owner) || !InlineAssignable(receiver, owner)) return false;
-                        verifiedPeerResult = method.Return.Kind == NodeKind.Named && IsReaderValue(method.Return) &&
-                            CheckByValueCall(op) is { Receiver: { } target } && InlineAssignable(receiver, target);
-                    }
-                    else if (method.Header != 0 || op.Name != "call") return false;
+                    if (callOwner.Kind == NodeKind.Generic)
+                        method = method with { Return = method.Return.Substitute(callOwner.Children.RemoveAt(0)),
+                            Parameters = method.Parameters.Select(p => p.Substitute(callOwner.Children.RemoveAt(0))).ToImmutableArray() };
                 }
                 else return false;
-                if (method.Arity != 0 || InlineAccess(method.Return) is null && !method.Return.Same(element) &&
-                    !IsInlineReference(method.Return) && !verifiedPeerResult && !IsProviderValueGetter(handle, method)) return false;
+                if (method.Header != 0x20 && (method.Header != 0 || op.Name != "call")) return false;
+                if (method.Arity != 0) return false;
                 for (int p = method.Parameters.Length - 1; p >= 0; p--)
                 {
                     var parameter = method.Parameters[p];
@@ -392,12 +415,47 @@ public static partial class GameplayCapabilityPolicy
                         !values.TryPop(out var arg) ||
                         !InlineAssignable(arg, parameter)) return false;
                 }
+                if (method.Header == 0x20)
+                {
+                    if (!values.TryPop(out var receiver) || !IsInlineReference(callOwner) || !InlineAssignable(receiver, callOwner)) return false;
+                    verifiedPeerResult = method.Return.Kind == NodeKind.Named && IsReaderValue(method.Return) &&
+                        CheckByValueCall(op) is { Receiver: { } target } && InlineAssignable(receiver, target);
+                }
+                if (InlineAccess(method.Return) is null && !method.Return.Same(element) &&
+                    !IsInlineReference(method.Return) && !(ResolveValueLayout(method.Return) is not null &&
+                        (CheckByValueCall(op) is not null || CheckRuntimeValueCall(op) is not null)) &&
+                    !verifiedPeerResult && !IsProviderValueGetter(handle, method)) return false;
                 values.Push(method.Return);
             }
             return false;
 
             bool Receiver(TypeDefinitionHandle owner) =>
                 values.TryPop(out var obj) && obj.Assembly == ownIdentity && !owner.IsNil && obj.DefinitionHandle == owner;
+        }
+
+        private bool ConsumeInlineLocalValueCall(MethodDefinitionHandle handle, Stack<Node> values)
+        {
+            var method = metadata.GetMethodDefinition(handle);
+            if ((method.Attributes & (MethodAttributes.Static | MethodAttributes.Virtual | MethodAttributes.Abstract | MethodAttributes.PinvokeImpl)) != 0 ||
+                method.ImplAttributes != MethodImplAttributes.IL || method.RelativeVirtualAddress == 0) return false;
+            var shape = EvidenceDecoder.Method(method.Signature);
+            if (shape.Header != 0x20 || shape.Arity != 0 || values.Count < shape.Parameters.Length + 1 ||
+                shape.Parameters.Any(parameter => ResolveValueLayout(parameter) is null)) return false;
+            var operands = values.ToArray();
+            var address = operands[shape.Parameters.Length];
+            if (address is not { Kind: NodeKind.ByRef, Children: [var receiver] } ||
+                receiver.Assembly != ownIdentity || receiver.DefinitionHandle != method.GetDeclaringType() ||
+                ResolveValueLayout(receiver) is null) return false;
+            for (int i = 0; i < shape.Parameters.Length; i++)
+                if (!InlineAssignable(operands[i], shape.Parameters[shape.Parameters.Length - 1 - i])) return false;
+            var result = shape.Return;
+            bool init = result is { Kind: NodeKind.Modified, Name: "modreq", Children: [var modifier, var unmodified] } &&
+                VerifiedRuntimeType(modifier) == typeof(System.Runtime.CompilerServices.IsExternalInit) &&
+                unmodified is { Kind: NodeKind.Primitive, Name: "System.Void" };
+            if (!init && ResolveValueLayout(result) is null) return false;
+            for (int i = 0; i <= shape.Parameters.Length; i++) values.Pop();
+            if (!init) values.Push(result);
+            return true;
         }
 
         private bool IsProviderValueGetter(EntityHandle handle, MethodShape shape)
