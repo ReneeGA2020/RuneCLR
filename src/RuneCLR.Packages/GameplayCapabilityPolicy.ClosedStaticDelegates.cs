@@ -38,6 +38,19 @@ public static partial class GameplayCapabilityPolicy
             var op = instructions[producer];
             var decoder = EvidenceDecoder;
             if (op.Name == "call") return VerifiedArrayCallResult(op);
+            if (op.Name == "ldsfld" && MetadataTokens.EntityHandle(op.Value) is { Kind: HandleKind.FieldDefinition } fieldToken)
+            {
+                var field = metadata.GetFieldDefinition((FieldDefinitionHandle)fieldToken);
+                if ((field.Attributes & (FieldAttributes.Static | FieldAttributes.InitOnly)) !=
+                        (FieldAttributes.Static | FieldAttributes.InitOnly) ||
+                    field.GetRelativeVirtualAddress() != 0 ||
+                    field.GetDeclaringType() == default ||
+                    field.DecodeSignature(EvidenceDecoder, null) is not { } fieldType ||
+                    !IsReference(fieldType)) return null;
+                var owner = EvidenceDecoder.Type(field.GetDeclaringType());
+                if (owner.Assembly != ownIdentity) return null;
+                return fieldType;
+            }
             if (op.Name == "ldstr")
                 return decoder.GetPrimitiveType(PrimitiveTypeCode.String);
             if (op.Name is "castclass" or "isinst")

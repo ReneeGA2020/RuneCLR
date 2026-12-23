@@ -14,6 +14,7 @@ internal static class ReviewedManagedCompatibilityCases
         yield return ("Reviewed managed inline formatting and resolver construction keep intrinsic refusals", InlineReferences);
         yield return ("Reviewed managed provider delegates bind method parameters at every caller", ProviderMethodParameters);
         yield return ("Reviewed managed arrays implement exact verified collection interfaces without boxing", ArrayInterfaceDelegates);
+        yield return ("Reviewed managed static collection receivers bind standard LINQ method groups", StaticLinqMethodGroups);
         yield return ("Reviewed managed friend declarations require a closed guarded local-helper proof", InlineFriends);
         yield return ("Reviewed managed task collections preserve null joins and struct field reads", TaskCollections);
     }
@@ -421,6 +422,36 @@ internal static class ReviewedManagedCompatibilityCases
             var assembly = guard.LoadOwnedImage(image);
             Check.Assert(assembly.GetType("Entry")!.GetMethod("Run")!.CreateDelegate<Func<int>>()() == 17, "Expected completed task collection in both null states");
             Console.WriteLine($"PASS reviewed task values actual mode={(jit ? "protected-jit" : "required")} null+nonnull=17 unproven-byref=refused");
+        });
+    }
+
+    private static void StaticLinqMethodGroups()
+    {
+        const string source = """
+            using System.Collections.Generic;
+            using System.Linq;
+            public static class Entry
+            {
+                private static readonly string[] Allowed = new[] { "a", "b" };
+                public static bool Run(List<string> values) => values.All(Allowed.Contains);
+            }
+            """;
+        var policy = new Policy();
+        var refs = new[] { typeof(object).Assembly.Location, typeof(Enumerable).Assembly.Location,
+            typeof(List<>).Assembly.Location, Assembly.Load("System.Runtime").Location };
+        var image = ReadonlyLengthCases.Compile("ReviewedStaticLinqMethodGroups", source, references: refs);
+        Validate(image, policy);
+        var mutable = ReadonlyLengthCases.Compile("ReviewedMutableStaticLinqMethodGroups",
+            source.Replace("private static readonly string[] Allowed", "private static string[] Allowed"), references: refs);
+        _ = Check.Throws<InvalidDataException>(() => Validate(mutable, policy));
+        Controlled(policy, (guard, jit) =>
+        {
+            Validate(image, policy);
+            var assembly = guard.LoadOwnedImage(image);
+            var list = new List<string> { "a", "b" };
+            Check.Assert(assembly.GetType("Entry")!.GetMethod("Run")!.CreateDelegate<Func<List<string>, bool>>()(list),
+                "Static LINQ method-group receiver result differs");
+            Console.WriteLine($"PASS reviewed static LINQ receiver actual mode={(jit ? "protected-jit" : "required")} method-group=true mutable/ambiguous receiver=refused");
         });
     }
 }
