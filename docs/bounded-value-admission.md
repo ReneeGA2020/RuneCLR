@@ -53,6 +53,11 @@ owners and never repairs or resets runtime state. It does not establish the
 Required or ProtectedJit execution mode: the host must still select and verify
 that mode through its original runtime contract.
 
+Each policy can retain at most 64 live attachments. At that limit, a new
+attachment fails and disposes its unreturned session; successful attachments
+are never omitted from the registry. Disposed or expired owners are removed
+before checking capacity, so later attachments can reuse that capacity.
+
 The exact verified framework character `Split` overload can consume a local
 `Span<Range>` destination by value. Its ordinary API decision remains independent
 of this local-lifetime proof. Arbitrary framework or author span consumers are

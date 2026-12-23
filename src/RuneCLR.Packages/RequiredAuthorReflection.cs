@@ -123,7 +123,12 @@ public sealed class RequiredAuthorReflection : IDisposable
             lock (attached)
             {
                 attached.Owners.RemoveAll(reference => !reference.TryGetTarget(out var previous) || previous.context is null || previous.session is null);
-                if (attached.Owners.Count < 64) attached.Owners.Add(new(owner));
+                // A successful but untracked owner could later make multiple
+                // live attachments look like exactly one. Fail and dispose the
+                // new session rather than omit it from the bounded registry.
+                if (attached.Owners.Count >= 64)
+                    throw new InvalidOperationException("The policy origin-guard attachment limit was reached.");
+                attached.Owners.Add(new(owner));
             }
             return owner;
         }

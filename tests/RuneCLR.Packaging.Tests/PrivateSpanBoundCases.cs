@@ -7,6 +7,7 @@ internal static class PrivateSpanBoundCases
     public static IEnumerable<(string Name, Action Run)> Cases()
     {
         yield return ("Private span entries require an actual guard and all direct callers bounded", ProveEntries);
+        yield return ("Private span guard registration refuses overflow and recovers after disposal", GuardRegistrationLimit);
     }
     private const string Source = """
         using System;
@@ -40,6 +41,81 @@ internal static class PrivateSpanBoundCases
             }
         }
         """;
+    private static void GuardRegistrationLimit()
+    {
+        var image = ReadonlyLengthCases.Compile("GuardRegistrationLimitFixture", Source);
+        var requiredFactory = typeof(AssemblyLoadContext).GetMethod("RuneCLR_CreateInterpreterRequired", BindingFlags.Static | BindingFlags.NonPublic);
+        if (requiredFactory is null)
+        {
+            Console.WriteLine("SKIP guard registration limit: matching private runtime absent");
+            return;
+        }
+        var create = requiredFactory.CreateDelegate<Func<string, Func<AssemblyLoadContext, AssemblyName, Assembly?>, AssemblyLoadContext>>();
+        foreach (var protectedJit in new[] { false, true })
+        {
+            var policy = new RuleBasedApiAccessPolicy(ApiPolicyDefault.Allow, []);
+            var contexts = new List<AssemblyLoadContext>();
+            var guards = new List<RequiredAuthorReflection>();
+            AssemblyLoadContext NewContext()
+            {
+                var name = $"guard-registration-{protectedJit}-{contexts.Count}";
+                var context = protectedJit ? RequiredAuthorReflection.TryCreateProtectedJit(name, static (_, _) => null)
+                    : create(name, static (_, _) => null);
+                Check.Assert(context is not null, "Expected matching controlled context");
+                contexts.Add(context!);
+                return context!;
+            }
+            RequiredAuthorReflection Attach(IApiAccessPolicy selectedPolicy)
+            {
+                var guard = RequiredAuthorReflection.TryAttach(NewContext(), selectedPolicy)
+                    ?? throw new InvalidOperationException("Expected actual origin guard");
+                guards.Add(guard);
+                Check.Assert(guard.TryEnableEnvironmentGuard() && guard.IsProtectedJit == protectedJit, "Actual guard mode differs");
+                return guard;
+            }
+            void Validate() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(image, [],
+                typeof(RuneCLR.IMapScript).Assembly.FullName!, policy, [], true, false,
+                name => name.Name?.StartsWith("System.", StringComparison.Ordinal) == true ? Assembly.Load(name) : null);
+            void RefuseOverflow()
+            {
+                RequiredAuthorReflection? unexpected = null;
+                try
+                {
+                    var error = Check.Throws<InvalidOperationException>(() => unexpected = RequiredAuthorReflection.TryAttach(NewContext(), policy));
+                    Check.Assert(error.Message.Contains("attachment limit", StringComparison.Ordinal), "Expected bounded-registry refusal");
+                }
+                finally { unexpected?.Dispose(); }
+            }
+            try
+            {
+                _ = Check.Throws<InvalidDataException>(Validate);
+                for (int index = 0; index < 64; index++) Attach(policy);
+                _ = Check.Throws<InvalidDataException>(Validate);
+                RefuseOverflow();
+                RefuseOverflow();
+                // A full policy must not prevent independent policy attachments.
+                Attach(new RuleBasedApiAccessPolicy(ApiPolicyDefault.Allow, []));
+                for (int index = 0; index < 63; index++) guards[index].Dispose();
+                Validate();
+                var recovered = Attach(policy);
+                _ = Check.Throws<InvalidDataException>(Validate);
+                recovered.Dispose();
+                Validate();
+                guards[63].Dispose();
+                _ = Check.Throws<InvalidDataException>(Validate);
+                var final = Attach(policy);
+                Validate();
+                final.Dispose();
+                _ = Check.Throws<InvalidDataException>(Validate);
+                Console.WriteLine($"PASS guard registry actual mode={(protectedJit ? "protected-jit" : "required")} attached=64 overflow=2-refused distinct-policy=ok single-after-disposal=ok capacity-recovered=ok zero=refused");
+            }
+            finally
+            {
+                foreach (var guard in guards) guard.Dispose();
+                foreach (var context in contexts) context.Unload();
+            }
+        }
+    }
     private static void ProveEntries()
     {
         var image = ReadonlyLengthCases.Compile("ClosedSpanEntryFixture", Source);
