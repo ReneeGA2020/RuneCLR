@@ -48,6 +48,10 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
     /// <summary>Only for static references consumed exclusively by a checked local inline-array
     /// construction. This is not authority to call the referenced member through reflection.</summary>
     public bool IsProvenInlineArrayAccess { get; internal init; }
+
+    /// <summary>Only for a complete, non-escaping own-type-token to module MVID
+    /// read proven by guarded IL admission. Grants no runtime reflection access.</summary>
+    public bool IsProvenOwnModuleIdentityRead { get; internal init; }
 }
 
 public readonly record struct ApiRuntimeMember(Guid ModuleVersionId, int MetadataToken,

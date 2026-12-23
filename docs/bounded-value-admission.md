@@ -36,6 +36,40 @@ transparent value getter must actually contain only the matching field read.
 Open virtual consumers and forwarded span/element addresses remain unproven.
 Direct author `Unsafe`/`MemoryMarshal` references retain normal policy refusal.
 
+Managed reference objects may be constructed above the inline destination using
+only ordinary managed by-value arguments. Neither the destination nor an element
+address is an input to the constructor. Exact invariant-culture scalar formatting
+and the verified `JsonTypeInfoResolver.Combine(ReadOnlySpan<IJsonTypeInfoResolver>)`
+copying overload can consume these values; their ordinary API decisions remain
+independent. Other span consumers still require their own complete proof.
+
+## Own module identifiers
+
+Guarded admission can mark only the exact framework references in a complete
+`ldtoken` of an own-image type, `Type.GetTypeFromHandle`, `Type.Module`,
+`Module.ModuleVersionId` chain. Nested and constructed generic own types retain
+the same image identity. Every use of a marked MemberRef must have that shape;
+branches or exception boundaries cannot enter or split the chain. Multiple live
+guards, missing/disposed guards, other receivers, address/token uses of getters,
+and incomplete chains provide no proof. Inspection work remains bounded.
+
+The marker is limited to the table entry and those proven member signatures.
+Fields, locals, author method signatures or other uses of `Module` receive no
+permission from it. It does not enable module resolution, enumeration, loading,
+native handles, assembly access, or a runtime reflected getter. The embedding
+policy must opt into this exact static evidence and retains its ordinary API
+rules. Author-domain reflection continues through its existing ownership guard.
+
+## Method-generic managed delegates
+
+Actual selected provider definitions use the same deferred method-variable
+binding as standard delegates. A MemberRef has no caller: concrete types are
+checked when collecting definitions, and method-variable indices are checked
+against each actual calling method's generic parameter ownership and arity.
+Constructor/Invoke signatures and handler substitution still match the verified
+provider. Missing provider evidence, malformed indices, mismatched handlers and
+raw native-integer/function-pointer use retain their original refusals.
+
 ## Private span entry bounds
 
 A private static helper does not by itself have a closed call graph. The

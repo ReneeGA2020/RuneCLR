@@ -4,6 +4,7 @@ using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
 using static RuneCLR.Packages.TrustedDelegateProvider;
 
 namespace RuneCLR.Packages;
@@ -376,8 +377,11 @@ public static partial class GameplayCapabilityPolicy
                         HandleKind.MemberReference => EvidenceDecoder.Type(metadata.GetMemberReference((MemberReferenceHandle)constructor).Parent),
                         _ => null
                     };
-                    if (constructed?.Kind == NodeKind.Named) constructed = constructed with { SignatureKind = (byte)SignatureTypeKind.ValueType };
-                    if (constructed is null || !ConsumeInlineValueConstructor(op, constructed, values)) return false;
+                    bool reference = constructed is not null && ReferenceDefinition(constructed) is { IsValueType: false };
+                    if (constructed?.Kind == NodeKind.Named) constructed = constructed with
+                        { SignatureKind = (byte)(reference ? SignatureTypeKind.Class : SignatureTypeKind.ValueType) };
+                    if (constructed is null || !(reference ? ConsumeInlineReferenceConstructor(op, constructed, values)
+                        : ConsumeInlineValueConstructor(op, constructed, values))) return false;
                     values.Push(constructed);
                     continue;
                 }
@@ -583,11 +587,46 @@ public static partial class GameplayCapabilityPolicy
             }
         }
 
+        // Managed reference constructors consume only values above the destination;
+        // neither the inline-buffer reference nor an element address is an input.
+        private bool ConsumeInlineReferenceConstructor(LookupInstruction op, Node constructed, Stack<Node> values)
+        {
+            if (!IsInlineReference(constructed)) return false;
+            var handle = MetadataTokens.EntityHandle(op.Value);
+            MethodShape shape;
+            if (handle.Kind == HandleKind.MethodDefinition)
+            {
+                var definition = metadata.GetMethodDefinition((MethodDefinitionHandle)handle);
+                if (!metadata.StringComparer.Equals(definition.Name, ".ctor") ||
+                    definition.GetDeclaringType() != constructed.DefinitionHandle ||
+                    (definition.Attributes & (MethodAttributes.Static | MethodAttributes.PinvokeImpl)) != 0 ||
+                    definition.ImplAttributes != MethodImplAttributes.IL || definition.RelativeVirtualAddress == 0) return false;
+                shape = EvidenceDecoder.Method(definition.Signature);
+            }
+            else if (handle.Kind == HandleKind.MemberReference)
+            {
+                var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+                if (member.GetKind() != MemberReferenceKind.Method || !metadata.StringComparer.Equals(member.Name, ".ctor")) return false;
+                shape = EvidenceDecoder.Method(member.Signature);
+                if (constructed.Kind == NodeKind.Generic) shape = shape.Substitute(constructed.Children.RemoveAt(0));
+            }
+            else return false;
+            if (shape is not { Header: 0x20, Arity: 0, Return: { Kind: NodeKind.Primitive, Name: "System.Void" } }) return false;
+            for (int i = shape.Parameters.Length - 1; i >= 0; i--)
+            {
+                var parameter = shape.Parameters[i];
+                if (InlineAccess(parameter) is null && !IsInlineReference(parameter) && ResolveValueLayout(parameter) is null ||
+                    !values.TryPop(out var argument) || !InlineAssignable(argument, parameter)) return false;
+            }
+            return true;
+        }
+
         private bool ConsumeInlineFormatting(List<LookupInstruction> ops, ref int i, Node receiver)
         {
             if (i >= ops.Count) return false;
             Type target;
             int parameters = 0;
+            bool invariant = false;
             string call;
             if (ops[i].Name == "constrained.")
             {
@@ -605,6 +644,16 @@ public static partial class GameplayCapabilityPolicy
                 target = scalar.Type;
                 call = "call";
                 if (ops[i].Name == "ldstr") { i++; parameters = 1; }
+                if (i < ops.Count && ops[i].Name == "call" && MetadataTokens.EntityHandle(ops[i].Value) is
+                    { Kind: HandleKind.MemberReference } cultureToken)
+                {
+                    var culture = metadata.GetMemberReference((MemberReferenceHandle)cultureToken);
+                    if (metadata.StringComparer.Equals(culture.Name, "get_InvariantCulture") &&
+                        IsRuntimeType(culture.Parent, typeof(System.Globalization.CultureInfo)) &&
+                        EvidenceDecoder.Method(culture.Signature) is { Header: 0, Arity: 0, Parameters: [], Return: var result } &&
+                        IsRuntimeType(result, typeof(System.Globalization.CultureInfo)))
+                    { invariant = true; parameters++; i++; }
+                }
             }
             if (i >= ops.Count || ops[i].Name != call ||
                 MetadataTokens.EntityHandle(ops[i++].Value) is not { Kind: HandleKind.MemberReference } token) return false;
@@ -613,7 +662,8 @@ public static partial class GameplayCapabilityPolicy
             var signature = EvidenceDecoder.Method(member.Signature);
             return signature is { Header: 0x20, Arity: 0, Return: { Kind: NodeKind.Primitive, Name: "System.String" } } &&
                 signature.Parameters.Length == parameters &&
-                (parameters == 0 || signature.Parameters[0] is { Kind: NodeKind.Primitive, Name: "System.String" });
+                (parameters == 0 || (!invariant || IsRuntimeType(signature.Parameters[^1], typeof(IFormatProvider))) &&
+                    (parameters == (invariant ? 1 : 0) || signature.Parameters[0] is { Kind: NodeKind.Primitive, Name: "System.String" }));
         }
 
         private bool ConsumeInlineCondition(string name, Stack<Node> values)
@@ -660,6 +710,11 @@ public static partial class GameplayCapabilityPolicy
                 return true;
             }
             if (op.Name == "callvirt") return false;
+            if (op.Name == "call" && m is { Header: 0, Parameters.Length: 1 } &&
+                metadata.StringComparer.Equals(member.Name, nameof(JsonTypeInfoResolver.Combine)) &&
+                VerifiedRuntimeType(EvidenceDecoder.Type(member.Parent)) == typeof(JsonTypeInfoResolver) &&
+                VerifiedRuntimeType(element) == typeof(IJsonTypeInfoResolver) &&
+                VerifiedRuntimeType(m.Return) == typeof(IJsonTypeInfoResolver)) return true;
             if (!IsRuntimeType(member.Parent, typeof(string))) return false;
             if (op.Name == "call" && m.Header == 0 &&
                 element is { Kind: NodeKind.Primitive, Name: "System.Object" } &&

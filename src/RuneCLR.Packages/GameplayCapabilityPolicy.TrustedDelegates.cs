@@ -176,11 +176,15 @@ public static partial class GameplayCapabilityPolicy
 
         private bool CollectTrustedDelegateConstructor(MemberReferenceHandle handle, MemberReference member)
         {
-            if (!TrustedDefinition(member.Parent, out var definition, out var arguments)) return false;
+            bool methodGeneric = ContainsMethodParameter(EvidenceDecoder.Type(member.Parent));
+            int? deferred = methodGeneric ? DeferredDelegateArity : null;
+            if (!TrustedDefinition(member.Parent, out var definition, out var arguments, deferred)) return false;
             var actual = EvidenceDecoder.Method(member.Signature);
             if (!definition.Methods[".ctor"].Same(actual)) throw Invalid("Trusted delegate constructor signature does not match its provider definition.");
             var invoke = definition.Methods["Invoke"].Substitute(arguments);
-            foreach (var part in invoke.Types) DemandEvidenceType(part);
+            foreach (var part in invoke.Types) DemandEvidenceType(part, deferred);
+            if (methodGeneric)
+                methodGenericStandardMembers[MetadataTokens.GetToken(handle)] = invoke.Types.Concat(arguments).ToImmutableArray();
             trustedConstructors.Add(MetadataTokens.GetToken(handle), invoke);
             return true;
         }
@@ -213,9 +217,11 @@ public static partial class GameplayCapabilityPolicy
 
         private void CollectMethodGenericStandardMember(MemberReferenceHandle handle, MemberReference member)
         {
-            if (member.Parent.Kind != HandleKind.TypeSpecification || !IsTrustedStandardDelegate(member.Parent)) return;
+            if (member.Parent.Kind != HandleKind.TypeSpecification) return;
             var parent = EvidenceDecoder.Type(member.Parent);
             if (!ContainsMethodParameter(parent)) return;
+            if (!IsTrustedStandardDelegate(member.Parent) &&
+                !TrustedDefinition(member.Parent, out _, out _, DeferredDelegateArity)) return;
             var arguments = parent.Children.RemoveAt(0);
             foreach (var argument in arguments) DemandEvidenceType(argument, DeferredDelegateArity);
             methodGenericStandardMembers.Add(MetadataTokens.GetToken(handle), arguments);

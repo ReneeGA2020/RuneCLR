@@ -234,6 +234,7 @@ public static partial class GameplayCapabilityPolicy
             {
                 ProveDefaultBinderLookups();
                 ProveInlineArrays();
+                ProveOwnModuleIdentityReads();
             }
             foreach (var handle in metadata.TypeReferences)
             {
@@ -243,7 +244,7 @@ public static partial class GameplayCapabilityPolicy
                 if (IsFrameworkTypeReference(handle, "System.Runtime.InteropServices", "InAttribute"))
                     readonlyByRefModifiers.Add(handle, false);
                 else
-                    _ = ResolveTypeReference(metadata, handle, inlineTypes.Contains(handle));
+                    _ = ResolveTypeReference(metadata, handle, inlineTypes.Contains(handle), provenModuleIdentityTypes.Contains(handle));
             }
             ValidateFinalizerSlots();
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.TypeSpec); row++)
@@ -322,8 +323,11 @@ public static partial class GameplayCapabilityPolicy
             {
                 var member = metadata.GetMemberReference(handle);
                 var provenInline = inlineMembers.Contains(handle);
+                var provenModuleIdentity = provenModuleIdentityMembers.Contains(handle);
                 var declaring = provenInline
                     ? ResolveTypeReference(metadata, (TypeReferenceHandle)member.Parent, true)
+                    : provenModuleIdentity && member.Parent.Kind == HandleKind.TypeReference
+                    ? ResolveTypeReference(metadata, (TypeReferenceHandle)member.Parent, moduleIdentity: true)
                     : Type(member.Parent);
                 var name = Identifier(member.Name);
                 ValidateTrustedMember(handle, member, name);
@@ -332,13 +336,14 @@ public static partial class GameplayCapabilityPolicy
                 {
                     decodingDelegateConstructor = delegateConstructorTokens.Contains(MetadataTokens.GetToken(handle));
                     decodingStaticByteSpanConstructor = provenStaticByteSpanConstructors.Contains(MetadataTokens.GetToken(handle));
+                    decodingModuleIdentity = provenModuleIdentity;
                     MethodSignature<Shape> signature;
                     try { signature = DecodeMethod(member.Signature); }
                     catch (InvalidDataException error)
                     {
                         throw Invalid($"{error.Message} MemberRef 0x{MetadataTokens.GetToken(handle):X8} {LogName(declaring.SignatureName)}::{LogName(name)}");
                     }
-                    finally { decodingDelegateConstructor = false; decodingStaticByteSpanConstructor = false; }
+                    finally { decodingDelegateConstructor = false; decodingStaticByteSpanConstructor = false; decodingModuleIdentity = false; }
                     CheckSignature(signature);
                     methodShape = new(signature.ReturnType.SignatureName,
                         signature.ParameterTypes.Select(type => type.SignatureName).ToImmutableArray(),
@@ -372,6 +377,7 @@ public static partial class GameplayCapabilityPolicy
                         IsProvenStaticSpanInitializer = provenStaticSpanInitializers.Contains(handle),
                         IsProvenDefaultBinderLookup = provenBinderReferences.Contains(handle),
                         IsProvenInlineArrayAccess = provenInline,
+                        IsProvenOwnModuleIdentityRead = provenModuleIdentity,
                         HasValidatedMetadataSignature = methodShape is not null
                     });
                 }
@@ -522,7 +528,7 @@ public static partial class GameplayCapabilityPolicy
             return ResolveTypeReference(reader, handle);
         }
 
-        private Shape ResolveTypeReference(MetadataReader reader, TypeReferenceHandle handle, bool inline = false)
+        private Shape ResolveTypeReference(MetadataReader reader, TypeReferenceHandle handle, bool inline = false, bool moduleIdentity = false)
         {
             if (++depth > 64) throw Invalid("Type nesting exceeds the profile limit.");
             try
@@ -551,7 +557,8 @@ public static partial class GameplayCapabilityPolicy
                 Demand(new(identity, ApiTargetKind.Type, name)
                 {
                     IsProvenDefaultBinderLookup = provenBinderSignatureTypes.Contains(handle),
-                    IsProvenInlineArrayAccess = inline
+                    IsProvenInlineArrayAccess = inline,
+                    IsProvenOwnModuleIdentityRead = (moduleIdentity || decodingModuleIdentity) && provenModuleIdentityTypes.Contains(handle)
                 });
                 return new(name, identity, privateIdentities.Contains(identity));
             }
