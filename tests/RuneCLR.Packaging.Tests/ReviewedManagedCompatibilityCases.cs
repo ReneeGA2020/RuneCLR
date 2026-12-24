@@ -3,6 +3,7 @@ using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.Loader;
+using System.Text;
 using System.Text.Json.Serialization.Metadata;
 using RuneCLR.Packages;
 
@@ -17,6 +18,8 @@ internal static class ReviewedManagedCompatibilityCases
         yield return ("Reviewed managed static collection receivers bind standard LINQ method groups", StaticLinqMethodGroups);
         yield return ("Reviewed managed friend declarations require a closed guarded local-helper proof", InlineFriends);
         yield return ("Reviewed managed task collections preserve null joins and struct field reads", TaskCollections);
+        yield return ("Reviewed managed ParameterInfo exposes only read-only metadata", ParameterInfoMetadata);
+        yield return ("Reviewed managed own embedded resources require manifest evidence and read-only consumption", EmbeddedResources);
     }
 
     private sealed class Policy : IApiAccessPolicy
@@ -454,4 +457,156 @@ internal static class ReviewedManagedCompatibilityCases
             Console.WriteLine($"PASS reviewed static LINQ receiver actual mode={(jit ? "protected-jit" : "required")} method-group=true mutable/ambiguous receiver=refused");
         });
     }
+
+    private static void ParameterInfoMetadata()
+    {
+        const string source = """
+            using System.Reflection;
+            public static class Entry
+            {
+                public static int Target(string value = "default") => value.Length;
+                public static int Run(MethodBase method)
+                {
+                    var parameter = method.GetParameters()[0];
+                    if (parameter.Name != "value" || parameter.Position != 0 || parameter.IsIn ||
+                        parameter.IsOut || !parameter.IsOptional || parameter.Attributes == 0 ||
+                        parameter.ParameterType is null || parameter.Member is null ||
+                        parameter.Member.Name != "Target" ||
+                        parameter.Name is null) return 0;
+                    return 17;
+                }
+            }
+            """;
+        var contract = typeof(RuneCLR.IMapScript).Assembly.FullName!;
+        var policy = GameplayCapabilityPolicy.CreateApiPolicy([], contract);
+        var image = ReadonlyLengthCases.Compile("ReviewedParameterInfo", source);
+        GameplayCapabilityPolicy.ValidateWithApiPolicy(image, [], contract, policy);
+        var deniedAttributes = ReadonlyLengthCases.Compile("RejectedParameterAttributes", source.Replace(
+            "parameter.Name is null", "parameter.GetCustomAttributes() is null"));
+        _ = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithApiPolicy(
+            deniedAttributes, [], contract, policy));
+        var deniedTypeSurface = ReadonlyLengthCases.Compile("RejectedParameterTypeSurface", source.Replace(
+            "parameter.ParameterType is null", "parameter.ParameterType.GetMethods() is null"));
+        _ = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithApiPolicy(
+            deniedTypeSurface, [], contract, policy));
+        AppContext.SetSwitch("RuneCLR.EnableReflectionPolicy", true);
+        AppContext.SetSwitch("RuneCLR.EnableReflectionPolicyOriginScan", true);
+        try
+        {
+            Controlled(policy, (guard, jit) =>
+            {
+                GameplayCapabilityPolicy.ValidateWithApiPolicy(image, [], contract, policy);
+                var assembly = guard.LoadOwnedImage(image);
+                var entry = assembly.GetType("Entry")!;
+                var run = entry.GetMethod("Run")!;
+                var target = entry.GetMethod("Target")!;
+                Check.Assert(run.CreateDelegate<Func<MethodBase, int>>()(target) == 17,
+                    "ParameterInfo metadata read differed in the guarded author context");
+                Console.WriteLine($"PASS reviewed ParameterInfo actual mode={(jit ? "protected-jit" : "required")} readonly-properties=17 GetCustomAttributes/Type.GetMethods=refused");
+            });
+        }
+        finally
+        {
+            AppContext.SetSwitch("RuneCLR.EnableReflectionPolicy", false);
+            AppContext.SetSwitch("RuneCLR.EnableReflectionPolicyOriginScan", false);
+        }
+    }
+
+    private sealed class EmbeddedResourcePolicy(IApiAccessPolicy fallback) : IApiAccessPolicy
+    {
+        public ApiDecision Evaluate(ApiTarget target, ApiOperation operation) =>
+            target.TypeName == "System.Reflection.Assembly" && target.MemberName == "GetManifestResourceStream"
+                ? target.IsProvenOwnEmbeddedResourceRead && operation == ApiOperation.Reference
+                    ? ApiDecision.Allow : ApiDecision.Deny("Unproven resource")
+                : fallback.Evaluate(target, operation);
+    }
+
+    private static void EmbeddedResources()
+    {
+        const string source = """
+            using System.IO;
+            using System.Reflection;
+            public sealed class AccountService { }
+            public static class Entry
+            {
+                public static string ReadOwn()
+                {
+                    using var reader = new StreamReader(typeof(AccountService).Assembly.GetManifestResourceStream("Own.Config.ini")!);
+                    return reader.ReadToEnd();
+                }
+            }
+            """;
+        const string escapedSource = """
+            using System.IO;
+            using System.Reflection;
+            public sealed class AccountService { }
+            public static class Entry
+            {
+                public static Stream Escape() => typeof(AccountService).Assembly.GetManifestResourceStream("Own.Config.ini")!;
+            }
+            """;
+        var contract = typeof(RuneCLR.IMapScript).Assembly.FullName!;
+        var fallback = new Policy();
+        var policy = new EmbeddedResourcePolicy(fallback);
+        var image = CompileEmbeddedResource("ReviewedEmbeddedResources", source, "Own.Config.ini", "session=17");
+        _ = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            image, [], contract, policy, [], true, false, ResolveRuntime));
+        _ = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            CompileEmbeddedResource("RejectedEscapedResource", escapedSource, "Own.Config.ini", "session=17"),
+            [], contract, policy, [], true, false, ResolveRuntime));
+        _ = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            CompileEmbeddedResource("RejectedForeignResource", source.Replace("typeof(AccountService)", "typeof(object)"), "Own.Config.ini", "session=17"),
+            [], contract, policy, [], true, false, ResolveRuntime));
+        AppContext.SetSwitch("RuneCLR.EnableReflectionPolicy", true);
+        AppContext.SetSwitch("RuneCLR.EnableReflectionPolicyOriginScan", true);
+        try
+        {
+            Controlled(policy, (guard, jit) =>
+            {
+                foreach (var rejected in new[]
+                {
+                    escapedSource,
+                    source.Replace("typeof(AccountService)", "typeof(object)"),
+                    source.Replace("Own.Config.ini", "Missing.ini"),
+                    source.Replace("return reader.ReadToEnd();", "return reader.BaseStream.ToString();")
+                })
+                {
+                    var denied = CompileEmbeddedResource("DeniedResource", rejected, "Own.Config.ini", "session=17");
+                    _ = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+                        denied, [], contract, policy, [], true, false, ResolveRuntime));
+                }
+                GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(image, [], contract, policy, [], true, false, ResolveRuntime);
+                var assembly = guard.LoadOwnedImage(image);
+                var entry = assembly.GetType("Entry")!;
+                Check.Assert((string)entry.GetMethod("ReadOwn")!.Invoke(null, null)! == "session=17",
+                    "Own embedded resource content differed");
+                Console.WriteLine($"PASS reviewed embedded resource actual mode={(jit ? "protected-jit" : "required")} own-manifest-read=session=17 stream-escape/foreign-token=refused");
+            });
+        }
+        finally
+        {
+            AppContext.SetSwitch("RuneCLR.EnableReflectionPolicy", false);
+            AppContext.SetSwitch("RuneCLR.EnableReflectionPolicyOriginScan", false);
+        }
+    }
+
+    private static byte[] CompileEmbeddedResource(string name, string source, string resourceName, string contents)
+    {
+        var references = new[] { typeof(object).Assembly.Location, typeof(StreamReader).Assembly.Location,
+            typeof(Assembly).Assembly.Location }.Distinct(StringComparer.Ordinal)
+            .Select(path => Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(path));
+        var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(name,
+            [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source)], references,
+            new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary,
+                optimizationLevel: Microsoft.CodeAnalysis.OptimizationLevel.Release));
+        using var output = new MemoryStream();
+        var data = Encoding.UTF8.GetBytes(contents);
+        var emitted = compilation.Emit(output, manifestResources:
+            [new Microsoft.CodeAnalysis.ResourceDescription(resourceName, () => new MemoryStream(data, writable: false), isPublic: false)]);
+        Check.Assert(emitted.Success, string.Join("; ", emitted.Diagnostics.Select(d => d.ToString())));
+        return output.ToArray();
+    }
+
+    private static Assembly? ResolveRuntime(AssemblyName name) => name.Name?.StartsWith("System.", StringComparison.Ordinal) == true
+        ? Assembly.Load(name) : null;
 }

@@ -145,6 +145,18 @@ public static partial class GameplayCapabilityPolicy
         Add("System.Diagnostics.DebuggableAttribute", ".ctor");
         Add("System.Diagnostics.DebuggableAttribute+DebuggingModes", "");
         Add("System.Runtime.Versioning.TargetFrameworkAttribute", ".ctor set_FrameworkDisplayName");
+        Add("System.Type", "get_Name get_FullName get_IsArray get_IsClass get_IsEnum get_IsValueType get_IsGenericType get_IsGenericTypeDefinition get_ContainsGenericParameters GetGenericArguments GetElementType IsAssignableFrom IsInstanceOfType");
+        // Parameter metadata is a read-only reflection surface. MethodBase and
+        // ParameterInfo are intentionally limited to metadata access; executable
+        // attribute materialization (GetCustomAttributes) is not included.
+        Add("System.Reflection.MemberInfo", "get_Name get_DeclaringType get_MetadataToken get_MemberType");
+        Add("System.Reflection.MethodBase", "GetParameters");
+        Add("System.Reflection.ParameterInfo", "get_Name get_Position get_IsIn get_IsOut get_IsOptional get_Attributes get_ParameterType get_Member");
+        Add("System.Reflection.ParameterAttributes", "");
+        Add("System.Reflection.MemberTypes", "");
+        Add("System.Reflection.CustomAttributeData", "get_AttributeType get_ConstructorArguments get_NamedArguments");
+        Add("System.Reflection.CustomAttributeTypedArgument", "get_ArgumentType get_Value");
+        Add("System.Reflection.CustomAttributeNamedArgument", "get_MemberInfo get_TypedValue");
         foreach (var attribute in new[] { "AssemblyCompanyAttribute", "AssemblyConfigurationAttribute", "AssemblyCopyrightAttribute", "AssemblyDescriptionAttribute", "AssemblyFileVersionAttribute", "AssemblyInformationalVersionAttribute", "AssemblyProductAttribute", "AssemblyTitleAttribute", "AssemblyVersionAttribute", "AssemblyMetadataAttribute" })
             Add("System.Reflection." + attribute, ".ctor");
         return result;
@@ -235,6 +247,7 @@ public static partial class GameplayCapabilityPolicy
                 ProveDefaultBinderLookups();
                 ProveInlineArrays();
                 ProveOwnModuleIdentityReads();
+                ProveOwnEmbeddedResourceReads();
             }
             foreach (var handle in metadata.TypeReferences)
             {
@@ -343,7 +356,12 @@ public static partial class GameplayCapabilityPolicy
                     {
                         throw Invalid($"{error.Message} MemberRef 0x{MetadataTokens.GetToken(handle):X8} {LogName(declaring.SignatureName)}::{LogName(name)}");
                     }
-                    finally { decodingDelegateConstructor = false; decodingStaticByteSpanConstructor = false; decodingModuleIdentity = false; }
+                    finally
+                    {
+                        decodingDelegateConstructor = false;
+                        decodingStaticByteSpanConstructor = false;
+                        decodingModuleIdentity = false;
+                    }
                     CheckSignature(signature);
                     methodShape = new(signature.ReturnType.SignatureName,
                         signature.ParameterTypes.Select(type => type.SignatureName).ToImmutableArray(),
@@ -378,6 +396,8 @@ public static partial class GameplayCapabilityPolicy
                         IsProvenDefaultBinderLookup = provenBinderReferences.Contains(handle),
                         IsProvenInlineArrayAccess = provenInline,
                         IsProvenOwnModuleIdentityRead = provenModuleIdentity,
+                        IsProvenOwnEmbeddedResourceRead = provenEmbeddedResourceMembers.Contains(handle),
+                        IsProvenOwnParameterRead = provenParameterReads.Contains(handle),
                         HasValidatedMetadataSignature = methodShape is not null
                     });
                 }

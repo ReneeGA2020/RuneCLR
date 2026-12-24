@@ -52,6 +52,13 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
     /// <summary>Only for a complete, non-escaping own-type-token to module MVID
     /// read proven by guarded IL admission. Grants no runtime reflection access.</summary>
     public bool IsProvenOwnModuleIdentityRead { get; internal init; }
+
+    /// <summary>Only for a guarded, non-escaping read of an embedded resource from
+    /// the current author assembly, after its PE manifest entry and owning type
+    /// token were verified. This never authorizes arbitrary Assembly or resource
+    /// APIs, external assemblies, files or resource writes.</summary>
+    public bool IsProvenOwnEmbeddedResourceRead { get; internal init; }
+    public bool IsProvenOwnParameterRead { get; internal init; }
 }
 
 public readonly record struct ApiRuntimeMember(Guid ModuleVersionId, int MetadataToken,

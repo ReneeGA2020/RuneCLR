@@ -191,9 +191,10 @@ internal static class CapabilityCases
 
     private static void ForbiddenSignatures()
     {
-        RejectSource(Script("", "public System.Type? Value;"));
-        RejectSource(Script("", "public System.Collections.Generic.List<System.Type>? Values;"));
-        RejectSource(Script("", "public static System.Type? Unused(System.Type value) => value;"));
+        // System.Type itself is a supported metadata value for ParameterInfo and
+        // other read-only reflection results. Its unrestricted discovery APIs
+        // remain outside the surface.
+        RejectSource(Script("", "public static System.Reflection.MethodInfo? Unused(System.Type value) => value.GetMethod(\"X\");"));
         RejectSource(Script("", "public static void Generic<T>(T value) { _ = value!.GetType(); }"));
     }
     private static void UnsupportedLifecycle()
@@ -838,7 +839,7 @@ internal static class CapabilityCases
             }
             """;
         var asyncError = Check.Throws<InvalidDataException>(() => Validate(Compile(asyncSource)));
-        Check.Assert(asyncError.Message.Contains("Type 'System.Type' is not approved.", StringComparison.Ordinal), asyncError.Message);
+        Check.Assert(asyncError.Message.Contains("Type 'System.Runtime.CompilerServices.AsyncStateMachineAttribute' is not approved.", StringComparison.Ordinal), asyncError.Message);
         using var temp = new TempDirectory();
         var next = Build(Path.Combine(temp.Path, "next"));
         Check.Assert(next.Succeeded, "Next package failed to compile.");
