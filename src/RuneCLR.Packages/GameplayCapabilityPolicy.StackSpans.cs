@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Reflection.Emit;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
+using static RuneCLR.Packages.TrustedDelegateProvider;
 
 namespace RuneCLR.Packages;
 
@@ -10,6 +11,7 @@ public static partial class GameplayCapabilityPolicy
 {
     private sealed partial class Inspection
     {
+        private readonly HashSet<int> floatSpanConstructors = [];
         private readonly Dictionary<int, int> stackSpanWidths = [];
         private readonly HashSet<string> authorStackTypes = new(StringComparer.Ordinal);
 
@@ -151,7 +153,8 @@ public static partial class GameplayCapabilityPolicy
                 var extent = max * scale;
                 remaining -= extent;
                 int next = i + 1;
-                if (constant) CheckStackWrites(instructions, ref next, extent, proof, body);
+                if (constant && !TryFloatStackWrites(instructions, ref next, extent, body, method))
+                    CheckStackWrites(instructions, ref next, extent, proof, body);
                 if (next + 1 >= instructions.Count || instructions[next + 1].Name != "newobj" ||
                     !stackSpanWidths.TryGetValue(instructions[next + 1].Value, out var width) ||
                     (constant ? !TryGetInteger(instructions[next], out int length) || length < 0 ||
@@ -191,6 +194,44 @@ public static partial class GameplayCapabilityPolicy
             if (op.Name.Length == operation.Length + 2 && op.Name.StartsWith(operation + ".", StringComparison.Ordinal)
                 && op.Name[^1] is >= '0' and <= '3') return op.Name[^1] - '0';
             return -1;
+        }
+
+        // Roslyn emits one dup per element, with no displacement for the first,
+        // a byte displacement for the second and a scaled index thereafter.
+        // Model only the RHS above the destination. The enclosing proof checks
+        // the budget, constructor length and every branch and EH boundary.
+        private bool TryFloatStackWrites(List<LookupInstruction> ops, ref int next, int extent,
+            MethodBodyBlock body, MethodDefinition method)
+        {
+            int i = next;
+            if (floatSpanConstructors.Count == 0 || extent == 0 || extent % sizeof(float) != 0 || i >= ops.Count || ops[i].Name != "dup") return false;
+            var locals = body.LocalSignature.IsNil ? ImmutableArray<Node>.Empty :
+                DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature));
+            var arguments = EvidenceDecoder.Method(method.Signature).Parameters;
+            if ((method.Attributes & System.Reflection.MethodAttributes.Static) == 0)
+                arguments = arguments.Insert(0, EvidenceDecoder.Type(method.GetDeclaringType()));
+            var element = RuntimeType(typeof(float));
+            for (int index = 0; index < extent / sizeof(float); index++)
+            {
+                if (i >= ops.Count || ops[i++].Name != "dup") return false;
+                if (index >= 2 && (i + 1 >= ops.Count || !TryGetInteger(ops[i++], out int slot) ||
+                    slot != index || ops[i++].Name != "conv.i")) return false;
+                if (index > 0 && (i + 2 >= ops.Count || !TryGetInteger(ops[i++], out int width) ||
+                    width != sizeof(float) || index >= 2 && ops[i++].Name != "mul" || ops[i++].Name != "add")) return false;
+                int end = i;
+                while (end < ops.Count && ops[end].Name != "stind.r4")
+                {
+                    var op = ops[end++];
+                    if (op.Name is not ("ldc.r4" or "add" or "sub" or "mul" or "div" or "conv.r4" or
+                        "call" or "callvirt" or "ldloca" or "ldloca.s" or "ldarga" or "ldarga.s") &&
+                        !TryGetInteger(op, out _) && Slot(op, "ldloc") < 0 && Slot(op, "ldarg") < 0) return false;
+                }
+                if (end == ops.Count || !ConsumeInlineStore(ops, ref i, element, locals, arguments, []) || i != end + 1)
+                    return false;
+            }
+            if (i + 1 >= ops.Count || !floatSpanConstructors.Contains(ops[i + 1].Value)) return false;
+            next = i;
+            return true;
         }
 
         private void CheckStackWrites(List<LookupInstruction> ops, ref int next, int extent,

@@ -35,7 +35,10 @@ public static partial class GameplayCapabilityPolicy
                     staticByteSpanConstructors.Add(token, element);
                 // The writable constructor is never accepted for static RVA data.
                 if (trustedDelegateProviders is not null && ElementWidth(element) is > 0 and var width)
+                {
                     stackSpanWidths.Add(token, width);
+                    if (element == SignatureTypeCode.Single && !readOnly) floatSpanConstructors.Add(token);
+                }
             }
         }
 

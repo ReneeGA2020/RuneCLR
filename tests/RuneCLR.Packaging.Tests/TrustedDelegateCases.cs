@@ -43,6 +43,7 @@ internal static class TrustedDelegateCases
 
     public static IEnumerable<(string Name, Action Run)> Cases()
     {
+        yield return ("Fixed float stack initializers require exact stores and bounded lengths", FloatStackInitializers);
         yield return ("Trusted provider definitions admit generic Task<bool> delegates without loading provider or author", GenericTaskDelegate);
         yield return ("Trusted metadata supports closed generic methods and instance managed handlers", GenericAndInstanceHandlers);
         yield return ("Compiler zero-based rectangular array signatures are admitted", RectangularArrayDelegateMetadata);
@@ -103,6 +104,48 @@ internal static class TrustedDelegateCases
         var error = Check.Throws<InvalidDataException>(action);
         Check.Assert(error.Message.Contains(contains, StringComparison.OrdinalIgnoreCase), error.Message);
     }
+    private static void FloatStackInitializers()
+    {
+        static byte[] Make(string body) => Compile("FloatStorage", $$"""
+            using System;
+            public static class Entry
+            {
+                public static float Read(float x, int count) { {{body}} }
+            }
+            """, [CoreLib]);
+        static void Inspect(byte[] image) => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            image, [], Contract, Allow, [], true, true, name => name.Name == typeof(object).Assembly.GetName().Name
+                ? typeof(object).Assembly : null);
+        const string init = "Span<float> a = stackalloc float[] { 0, x, x - 2, x * x };";
+        var image = Make(init + "return a[2];");
+        Inspect(image);
+        Inspect(Make("Span<float> a = stackalloc float[] { x, x + x, 3 }; return a[0];"));
+        Inspect(Make(init + "Span<float> b = stackalloc float[1020]; return a[1] + b[0];"));
+        Reject(() => Inspect(Make(init + "Span<float> b = stackalloc float[1021]; return a[1] + b[0];")), "budget");
+        Reject(() => Inspect(Make("Span<float> a = stackalloc float[count]; return a.Length;")), "Unbounded");
+        Reject(() => Inspect(Make("Span<float> a = stackalloc float[] { x, count > 0 ? x : 0 }; return a[1];")));
+
+        using var pe = new PEReader(new MemoryStream(image));
+        var reader = pe.GetMetadataReader();
+        int rva = reader.GetMethodDefinition(reader.MethodDefinitions.Single(h =>
+            reader.GetString(reader.GetMethodDefinition(h).Name) == "Read")).RelativeVirtualAddress;
+        var il = pe.GetMethodBody(rva).GetILBytes()!;
+        int start = image.AsSpan().IndexOf(il);
+        void RejectChange(byte[] pattern, int position, byte replacement)
+        {
+            int offset = il.AsSpan().IndexOf(pattern);
+            Check.Assert(start >= 0 && offset >= 0, "Expected compiler stack initializer");
+            var changed = (byte[])image.Clone();
+            changed[start + offset + position] = replacement;
+            Reject(() => Inspect(changed));
+        }
+        RejectChange([0x25, 0x1a, 0x58], 1, 0x19); // misaligned second store
+        RejectChange([0x19, 0xd3, 0x1a, 0x5a, 0x58], 0, 0x1a); // past last slot
+        RejectChange([0x56, 0x1a, 0x73], 1, 0x1b); // wrong constructor length
+        RejectChange([0x56, 0x1a, 0x73], 0, 0x57); // wider store
+        RejectChange([0x25, 0x1a, 0x58], 0, 0x00); // missing destination duplicate
+    }
+
     private static void StandardDelegateMethodParameters()
     {
         var author = Compile("GenericStandardDelegateAuthor", """
