@@ -39,6 +39,46 @@ public static partial class GameplayCapabilityPolicy
         private enum ReaderKind { Integer, Float, SpanAddress, ElementAddress, Value, ValueAddress }
         private readonly record struct ReaderValue(ReaderKind Kind, int Argument = -1, Node? Type = null);
 
+        // Straight-line integer arithmetic above the receiver. The checked indexer
+        // consumes exactly one index and its managed address must be read immediately.
+        private bool TryIndexedRead(List<LookupInstruction> ops, int start, ImmutableArray<Node> locals,
+            ImmutableArray<Node> arguments, Node element, bool writable, out int last)
+        {
+            last = start;
+            int depth = 0;
+            for (int j = start + 1; j < ops.Count - 1 && j - start <= 16; j++)
+            {
+                var op = ops[j];
+                if (InlineLoad(op, locals, arguments) is { } value && IsInt(value)) depth++;
+                else if (op.Name is "add" or "sub" or "mul" && depth >= 2) depth--;
+                else if (op.Name == "dup" && j == start + 1 && Member(ops[j + 1]) is { } length &&
+                    metadata.StringComparer.Equals(length.Name, "get_Length") && EvidenceDecoder.Method(length.Signature) is
+                        { Header: 0x20, Arity: 0, Parameters: [], Return: var result } && IsInt(result))
+                {
+                    j++;
+                    depth++;
+                }
+                else
+                {
+                    last = j + 1;
+                    return depth == 1 && Member(op) is { } item &&
+                        IsInlineItem(item, EvidenceDecoder.Method(item.Signature), writable) &&
+                        (InlineAccess(element) is { } access ? ops[last].Name == access.Load :
+                            ops[last].Name == "ldobj" && SameElement(MetadataTokens.EntityHandle(ops[last].Value), element));
+                }
+            }
+            return false;
+
+            MemberReference? Member(LookupInstruction op)
+            {
+                if (op.Name != "call" || MetadataTokens.EntityHandle(op.Value) is not
+                    { Kind: HandleKind.MemberReference } token) return null;
+                var member = metadata.GetMemberReference((MemberReferenceHandle)token);
+                return member.GetKind() == MemberReferenceKind.Method &&
+                    SpanOf(EvidenceDecoder.Type(member.Parent), element, writable) ? member : null;
+            }
+        }
+
         private bool TryReadOnlySpanConsumer(LookupInstruction call, out ImmutableArray<Node> parameters)
         {
             parameters = default;
@@ -89,7 +129,7 @@ public static partial class GameplayCapabilityPolicy
             var spans = new Dictionary<int, Node>();
             for (int i = 1; i < arguments.Length; ++i)
             {
-                if (IsReaderValue(arguments[i])) continue;
+                if (IsReaderValue(arguments[i]) || IsRuntimeStruct(arguments[i])) continue;
                 if (arguments[i] is not { Kind: NodeKind.Generic, Children: [_, var element] } span ||
                     !SpanOf(span, element) || ResolveValueLayout(element) is null) return default;
                 spans.Add(i, element);
@@ -123,7 +163,7 @@ public static partial class GameplayCapabilityPolicy
                     (uint)local < locals.Length && SpanOf(locals[local], element, writable: true) &&
                     IsInlineCopy(ops[i + 2], element, writable: false))
                     i += 2;
-                else if (TryReadValueParameter(ops, ref i, locals, arguments, out _)) { }
+                else if (TryIndexedRead(ops, i, locals, arguments, element, false, out int last)) i = last;
                 else if (i + 3 < ops.Count && InlineLoad(ops[i + 1], locals, arguments) is { } index && IsInt(index) &&
                     TryIndex(ops[i + 2], element) && ops[i + 3].Name == "ldfld" &&
                     TryReadElementField(metadata, EvidenceDecoder, element,

@@ -213,8 +213,65 @@ internal static class InlineArrayCases
         Check.Assert(denied.Message.Contains("restricted intrinsic", StringComparison.Ordinal), denied.Message);
     }
 
+    private static void IndexedCollections()
+    {
+        const string plot = """
+        public readonly struct Point(float x) { public float X => x; }
+        public sealed class Plot
+        {
+            float sum;
+            System.Numerics.Vector4 tint = new(1);
+            static Color Make(uint bits) => Color.FromArgb((int)bits);
+            void Read(ReadOnlySpan<float> v, float scale, Color c)
+            {
+                for (int j = 0; j < v.Length / 2; j++) sum += v[2 * j + 1] * scale;
+                sum += c.B;
+            }
+            public bool Check(Point p, float scale, int i)
+            {
+                var c = Make(1);
+                var json = new JsonArray(c.B, tint.X, JsonValue.Create(scale), p.X);
+                ReadOnlySpan<float> a = [p.X, scale, scale, p.X];
+                Span<float> b = [scale, p.X, scale, p.X];
+                Read(b, 2 * scale, Make(1));
+                return sum == 9 && a[i + 1] == a[^1] && json.Count == 4;
+            }
+        }
+        public static string Run() => new Plot().Check(new Point(2), 1, 2) ? "session=17" : "bad";
+        """;
+        const string format = """
+        static string Render(int x) => string.Format("{0}{1}{2}{3}", "session", "=", x, 7);
+        public static string Run() => Render(1);
+        """;
+        var assemblies = new[] { typeof(object).Assembly, typeof(System.Drawing.Color).Assembly,
+            typeof(System.Text.Json.Nodes.JsonNode).Assembly, Assembly.Load("System.Runtime"), Assembly.Load("System.Numerics.Vectors") };
+        void Validate(string body)
+        {
+            string source = "using System; using System.Drawing; using System.Text.Json.Nodes; public static class Entry {" + body + "}";
+            var result = SourceCompiler.Compile("InlinePlot", [new("Entry.cs", source)], assemblies.Select(a => a.Location).ToArray());
+            Check.Assert(result.Succeeded, string.Join(", ", result.Diagnostics.Select(d => d.Message)));
+            var policy = new Policy();
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(result.Assembly!, [],
+                typeof(RuneCLR.IMapScript).Assembly.FullName!, policy, [], true, true,
+                name => assemblies.FirstOrDefault(a => a.FullName == name.FullName));
+            Check.Assert(policy.Proven > 0, "Expected compiler-generated inline storage");
+        }
+        Validate(plot);
+        Validate(format);
+        Validate(plot.Replace("2 * j + 1", "j + j + 1").Replace("a[^1]", "a[3]"));
+        foreach (var bad in new[] {
+            plot.Replace("sum += c.B;", "Forward(v);").Replace("float sum;", "float sum; void Forward(ReadOnlySpan<float> v) => sum += v.Length;"),
+            plot + "public static int Direct(ref int x) => System.Runtime.CompilerServices.Unsafe.Add(ref x, 0);",
+            format + "public static int Direct(Span<int> x) => System.Runtime.InteropServices.MemoryMarshal.GetReference(x);" })
+        {
+            var error = Check.Throws<InvalidDataException>(() => Validate(bad));
+            Check.Assert(error.Message.Contains("restricted intrinsic"), error.Message);
+        }
+    }
+
     public static IEnumerable<(string, Action)> Cases()
     {
+        yield return ("Inline collection values, checked indexing and readonly conversion stay scoped", IndexedCollections);
         yield return ("Scoped Span conversion and captured value reads preserve borrow boundaries", ScopedSpanAndFieldBorrows);
         yield return ("Verified provider getters can supply inline elements without open dispatch", ProviderValueGetters);
         yield return ("Private author fields compose with same-batch value getters", PrivateFieldValueFlow);

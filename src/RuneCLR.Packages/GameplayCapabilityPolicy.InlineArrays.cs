@@ -430,6 +430,17 @@ public static partial class GameplayCapabilityPolicy
                     }
                     else if (InlineLoad(ops[end], locals, arguments) is { } value && IsReaderValue(value))
                         pushed.Add((value, false));
+                    else if (ops[end].Name is "mul" or "add" or "sub" && pushed.Count >= 2 &&
+                        !pushed[^1].Span && !pushed[^2].Span && InlineNumber(pushed[^1].Type) is { } number &&
+                        number == InlineNumber(pushed[^2].Type))
+                        pushed.RemoveAt(pushed.Count - 1);
+                    else if (ops[end].Name == "call" && pushed.Count > 0 && !pushed[^1].Span &&
+                        MetadataTokens.EntityHandle(ops[end].Value) is { Kind: HandleKind.MethodDefinition } target &&
+                        metadata.GetMethodDefinition((MethodDefinitionHandle)target) is var factory &&
+                        (factory.Attributes & MethodAttributes.Static) != 0 && EvidenceDecoder.Method(factory.Signature) is
+                            { Header: 0, Arity: 0, Parameters: [var input], Return: var output } &&
+                        InlineNumber(input) is { } kind && kind == InlineNumber(pushed[^1].Type) && IsRuntimeStruct(output))
+                        pushed[^1] = (output, false);
                     else if (TryReadRuntimeValueLocal(end) is { } localValue)
                     {
                         pushed.Add((localValue, false));
@@ -468,7 +479,8 @@ public static partial class GameplayCapabilityPolicy
                         continue;
                     }
                     var (value, isSpan) = pushed[j - leading];
-                    if (isSpan ? !SpanOf(parameters[j], value) : !SameReaderValue(value, parameters[j]))
+                    if (isSpan ? !SpanOf(parameters[j], value) : !(SameReaderValue(value, parameters[j]) ||
+                        IsRuntimeStruct(value) && value.Same(parameters[j])))
                         return false;
                 }
                 return Protect(prefixStart, end);
@@ -502,7 +514,8 @@ public static partial class GameplayCapabilityPolicy
                 if (EvidenceDecoder.Method(conversion.Signature) is not
                         { Header: 0, Arity: 0, Parameters: [var source], Return: var result } ||
                     !SpanOf(source, variable, writable: true) || !SpanOf(result, variable) ||
-                    !VerifyStackSpanLocal(slot, item, layout.Size, 0)) return false;
+                    !(spans.TryGetValue(slot, out var known) && known.Writable && known.Element.Same(item) ||
+                      VerifyStackSpanLocal(slot, item, layout.Size, 0))) return false;
                 element = item;
                 return true;
             }
@@ -645,7 +658,7 @@ public static partial class GameplayCapabilityPolicy
                     }
                     else
                     {
-                        if (writable || !ProtectReaderCall(i, out var end)) return false;
+                        if (!ProtectReaderCall(i, out var end)) return false;
                         i = end;
                         continue;
                     }
@@ -665,6 +678,12 @@ public static partial class GameplayCapabilityPolicy
                 {
                     if (!Protect(i, i + 2)) return false;
                     i += 2;
+                    continue;
+                }
+                if (TryIndexedRead(ops, i, locals, arguments, element, writable, out int last))
+                {
+                    if (!Protect(i, last)) return false;
+                    i = last;
                     continue;
                 }
                 int j = i + 1;

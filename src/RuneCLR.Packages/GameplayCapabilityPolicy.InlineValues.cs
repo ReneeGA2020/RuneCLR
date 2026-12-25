@@ -123,6 +123,29 @@ public static partial class GameplayCapabilityPolicy
             return IsReaderValue(value) || IsInlineReference(value) ? value : null;
         }
 
+        private bool IsInlineNullable(Node type) => type is { Kind: NodeKind.Generic, Children: [var root, var item] } &&
+            IsRuntimeType(root, typeof(Nullable<>)) && (InlineNumber(item) is not null || IsRuntimeStruct(item));
+
+        private bool IsRuntimeStruct(Node value) => value.SignatureKind == (byte)SignatureTypeKind.ValueType &&
+            VerifiedRuntimeType(value) is { IsValueType: true, IsByRefLike: false, IsGenericType: false };
+
+        private Node? InlineScalarMember(LookupInstruction op, Node receiver)
+        {
+            if (op.Name is not ("call" or "ldfld") || !IsRuntimeStruct(receiver) ||
+                MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.MemberReference } token) return null;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)token);
+            if (op.Name == "ldfld")
+                return TryReadElementField(metadata, EvidenceDecoder, receiver, token, out _) ? EvidenceDecoder.Field(member) : null;
+            if (member.GetKind() != MemberReferenceKind.Method || VerifiedRuntimeType(receiver) is not { } owner ||
+                VerifiedRuntimeType(EvidenceDecoder.Type(member.Parent)) != owner ||
+                EvidenceDecoder.Method(member.Signature) is not { Header: 0x20, Arity: 0, Parameters: [], Return: var result } ||
+                InlineNumber(result) is null) return null;
+            var name = metadata.GetString(member.Name);
+            return owner.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+                .Any(p => p.GetMethod is { IsPublic: true } getter && getter.Name == name &&
+                    getter.GetParameters().Length == 0 && RuntimeType(getter.ReturnType).Same(result)) ? result : null;
+        }
+
         // Model only the values above the destination. There is no instruction that
         // can take that reference as input except the final, type-matched store.
         private bool ConsumeInlineStore(List<LookupInstruction> ops, ref int i, Node element,
@@ -188,6 +211,13 @@ public static partial class GameplayCapabilityPolicy
                         i++;
                         continue;
                     }
+                    if (i < ops.Count && ops[i].Name == "ldflda" && value.Assembly == ownIdentity &&
+                        !value.DefinitionHandle.IsNil &&
+                        IsRuntimeType(metadata.GetTypeDefinition(value.DefinitionHandle).BaseType, typeof(ValueType)))
+                    {
+                        values.Push(value);
+                        continue;
+                    }
                     if (InlineAccess(value) is null && !value.Same(element) && !IsInlineReference(value) && !IsInlineTuple(value) &&
                         ResolveValueLayout(value) is null && !(value.Kind == NodeKind.Named && !value.DefinitionHandle.IsNil &&
                           IsRuntimeType(metadata.GetTypeDefinition(value.DefinitionHandle).BaseType, typeof(object))))
@@ -237,12 +267,18 @@ public static partial class GameplayCapabilityPolicy
                         !values.TryPop(out var temp) || !InlineAssignable(temp, locals[slot])) return false;
                     continue;
                 }
-                // Consume addresses only as immediate formatting receivers. The
+                // Consume addresses only as immediate value receivers. The
                 // inline-buffer destination is never on the modeled value stack.
-                if (op.Name is "ldloca.s" or "ldloca" or "ldflda")
+                if (op.Name is "ldloca.s" or "ldloca" or "ldflda" or "ldarga" or "ldarga.s")
                 {
                     Node receiver;
-                    if (op.Name == "ldflda")
+                    if (op.Name is "ldarga" or "ldarga.s")
+                    {
+                        if ((uint)op.Value >= arguments.Length || arguments[op.Value] is not
+                            { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType } argument) return false;
+                        receiver = argument;
+                    }
+                    else if (op.Name == "ldflda")
                     {
                         if (MetadataTokens.EntityHandle(op.Value) is not { Kind: HandleKind.FieldDefinition } fieldToken) return false;
                         var field = metadata.GetFieldDefinition((FieldDefinitionHandle)fieldToken);
@@ -254,6 +290,14 @@ public static partial class GameplayCapabilityPolicy
                     {
                         if ((uint)op.Value >= locals.Length) return false;
                         receiver = locals[op.Value];
+                        // A default nullable argument is zeroed and immediately copied by value.
+                        if (i + 1 < ops.Count && ops[i].Name == "initobj" && Slot(ops[i + 1], "ldloc") == op.Value &&
+                            IsInlineNullable(receiver) && receiver.Same(EvidenceDecoder.Type(MetadataTokens.EntityHandle(ops[i].Value))))
+                        {
+                            values.Push(receiver);
+                            i += 2;
+                            continue;
+                        }
                         if (i < ops.Count && CheckInlineFieldReader(ops[i], receiver) is { } reader)
                         {
                             for (int p = reader.Parameters.Length - 2; p >= 0; p--)
@@ -300,6 +344,12 @@ public static partial class GameplayCapabilityPolicy
                             values.Push(new(NodeKind.ByRef, "", "", [receiver]));
                             continue;
                         }
+                    }
+                    if (i < ops.Count && InlineScalarMember(ops[i], receiver) is { } scalar)
+                    {
+                        values.Push(scalar);
+                        i++;
+                        continue;
                     }
                     if (i < ops.Count && ops[i].Name == "call" && MetadataTokens.EntityHandle(ops[i].Value) is
                         { Kind: HandleKind.MethodDefinition } getterHandle &&
@@ -421,7 +471,7 @@ public static partial class GameplayCapabilityPolicy
                 for (int p = method.Parameters.Length - 1; p >= 0; p--)
                 {
                     var parameter = method.Parameters[p];
-                    if (InlineAccess(parameter) is null && !IsInlineReference(parameter) && ResolveValueLayout(parameter) is null ||
+                    if (InlineAccess(parameter) is null && !IsInlineReference(parameter) && !IsInlineNullable(parameter) && ResolveValueLayout(parameter) is null ||
                         !values.TryPop(out var arg) ||
                         !InlineAssignable(arg, parameter)) return false;
                 }
