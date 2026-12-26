@@ -15,6 +15,8 @@ internal static class ExternalHostAdmissionCases
     {
         yield return ("Reference denials identify bounded metadata without changing rule reasons", ReferenceDiagnostics);
         yield return ("Trusted host supports scoped readers and bounded stack spans", StackSpans);
+        yield return ("Stack spans admit safe non-escaping byref parameters and report method diagnostics", StackSpanSafeByRefParametersAndDiagnostics);
+        yield return ("Stack spans admit signed dual bounds, Math.Clamp, non-constant scalar initializers and try-finally outside handlers", StackSpanUgcPatterns);
         yield return ("Wide methods preserve bounds and inspect late parameters", WideMethods);
         yield return ("External public admission accepts method groups, closures and virtual BCL delegates", ManagedDelegates);
         yield return ("External delegate opt-in does not implicitly allow type tokens or reserved assembly names", IndependentOptions);
@@ -115,6 +117,270 @@ internal static class ExternalHostAdmissionCases
         Check.Assert(site >= 0, "Expected a byte span allocation.");
         wrongLength[site + 4] = 0x1d;
         Check.Throws<InvalidDataException>(() => Admit(wrongLength));
+    }
+
+    private static void StackSpanSafeByRefParametersAndDiagnostics()
+    {
+        Assembly? Resolve(AssemblyName name) =>
+            AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(
+                a => string.Equals(a.FullName, name.FullName, StringComparison.Ordinal))
+            ?? (name.Name is "System.Runtime" or "System.Private.CoreLib" ? typeof(object).Assembly : null);
+
+        void Admit(byte[] bytes) => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            bytes, [], Contract, AllowAll, [], allowReflectionTypeTokens: true, allowSessionAssemblyNames: false,
+            resolveVerifiedRuntime: Resolve);
+
+        var allowed = Compile("SafeStackByRef", """
+            using System;
+            using System.Collections.Generic;
+            namespace Author;
+            public enum Mode { A, B }
+            public struct Pair { public int X; public float Y; }
+            public sealed class Box { public int Value; }
+            public static class TabletLike
+            {
+                public static bool Lit(int i, out int touches, ref int counter, in int limit,
+                    out bool ok, out byte b, out char ch, out short s, out long l, out float f, out double d)
+                {
+                    Span<int> counts = stackalloc int[12];
+                    counts.Clear();
+                    counts[i & 7] = limit;
+                    touches = counts[0];
+                    counter += touches;
+                    ok = touches >= 0;
+                    b = 1; ch = 'x'; s = 2; l = 3L; f = 1.5f; d = 2.5;
+                    return ok;
+                }
+
+                public static int EnumsStructsAndRefs(out Mode mode, ref Mode modeRef, in Mode modeIn,
+                    out DayOfWeek day, out Pair pair, ref Pair pairRef, in Pair pairIn,
+                    out DateTime when, out decimal dec, out int? maybe,
+                    out string text, ref string textRef, out object obj, out int[] arr, out Box box, ref List<int> list)
+                {
+                    Span<long> longs = stackalloc long[] { 1L, 2L };
+                    Span<double> doubles = stackalloc double[] { 1.5, 2.5 };
+                    mode = Mode.A; modeRef = Mode.B; day = DayOfWeek.Monday;
+                    pair = new Pair { X = (int)longs[0], Y = (float)doubles[1] };
+                    pairRef = pairIn;
+                    when = DateTime.UnixEpoch; dec = 1m; maybe = 42;
+                    text = "ok"; textRef = text; obj = text; arr = [1]; box = new Box { Value = 1 }; list = [1];
+                    return modeIn == Mode.A ? pair.X : 0;
+                }
+            }
+            """);
+        Admit(allowed);
+
+        void RejectWithMethod(string assemblyName, string typeName, string methodName, string source, string expectedMessage)
+        {
+            var bytes = Compile(assemblyName, source);
+            var error = Check.Throws<InvalidDataException>(() => Admit(bytes));
+            Check.Assert(error.Message.Contains(expectedMessage, StringComparison.Ordinal), error.Message);
+            Check.Assert(error.Message.Contains($"[source={assemblyName} type={typeName} method={methodName} methodDef=0x", StringComparison.Ordinal), error.Message);
+            var prefix = "Capability profile 'managed-il-gameplay-v1': ";
+            Check.Assert(error.Message.IndexOf(prefix, StringComparison.Ordinal) == error.Message.LastIndexOf(prefix, StringComparison.Ordinal),
+                "Duplicate profile prefix: " + error.Message);
+        }
+
+        RejectWithMethod("EscapeOutSpan", "Author.Bad", "OutSpan", """
+            using System;
+            namespace Author;
+            public static class Bad
+            {
+                public static void OutSpan(out Span<int> s) { Span<int> local = stackalloc int[4]; s = default; _ = local.Length; }
+            }
+            """, "Unsupported localloc lifetime");
+
+        RejectWithMethod("EscapeRefSpan", "Author.Bad", "RefSpan", """
+            using System;
+            namespace Author;
+            public static class Bad
+            {
+                public static void RefSpan(ref Span<byte> s) { Span<byte> local = stackalloc byte[4]; s = default; _ = local.Length; }
+            }
+            """, "Unsupported localloc lifetime");
+
+        RejectWithMethod("EscapeInRoSpan", "Author.Bad", "InSpan", """
+            using System;
+            namespace Author;
+            public static class Bad
+            {
+                public static int InSpan(in ReadOnlySpan<byte> s) { Span<byte> local = stackalloc byte[4]; return local.Length + s.Length; }
+            }
+            """, "Unsupported localloc lifetime");
+
+        RejectWithMethod("EscapeRefStruct", "Author.Bad", "RefAuthorStruct", """
+            using System;
+            namespace Author;
+            public ref struct Holder { public Span<byte> Data; }
+            public static class Bad
+            {
+                public static void RefAuthorStruct(ref Holder h) { Span<byte> local = stackalloc byte[4]; h = default; _ = local.Length; }
+            }
+            """, "Unsupported localloc lifetime");
+
+        RejectWithMethod("EscapeGenericByRef", "Author.Bad", "GenericOut", """
+            using System;
+            namespace Author;
+            public static class Bad
+            {
+                public static int GenericOut<T>(out T value) { Span<byte> local = stackalloc byte[4]; value = default!; return local.Length; }
+            }
+            """, "Unsupported localloc lifetime");
+
+        RejectWithMethod("OverBudgetDiag", "Author.Oversize", "TooBig", """
+            using System;
+            namespace Author;
+            public static class Oversize
+            {
+                public static int TooBig() { Span<byte> a = stackalloc byte[4097]; return a.Length; }
+            }
+            """, "byte budget");
+
+        var refField = Compile("RefFieldDiag", "namespace Author; public ref struct BadHolder { public ref int Value; }");
+        var refFieldError = Check.Throws<InvalidDataException>(() => Admit(refField));
+        Check.Assert(refFieldError.Message.Contains("[source=RefFieldDiag type=Author.BadHolder typeDef=0x", StringComparison.Ordinal),
+            refFieldError.Message);
+    }
+
+    private static void StackSpanUgcPatterns()
+    {
+        var vectors = typeof(System.Numerics.Vector3).Assembly;
+        var core = typeof(object).Assembly;
+        var vectorRefs = new[] { core.Location, vectors.Location }.Distinct().ToArray();
+        Assembly? Resolve(AssemblyName name) =>
+            AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(
+                a => string.Equals(a.FullName, name.FullName, StringComparison.Ordinal))
+            ?? (string.Equals(name.FullName, vectors.FullName, StringComparison.Ordinal) ? vectors : null)
+            ?? (name.Name is "System.Runtime" or "System.Private.CoreLib" ? core : null);
+
+        void Admit(byte[] bytes) => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            bytes, [], Contract, AllowAll, [], allowReflectionTypeTokens: true, allowSessionAssemblyNames: false,
+            resolveVerifiedRuntime: Resolve);
+
+        var valid = Compile("UgcStackPatterns", """
+            using System;
+            namespace Author;
+            public static class Patterns
+            {
+                public static int GuardGeLe(int n)
+                {
+                    Span<byte> a = n >= 0 && n <= 256 ? stackalloc byte[n] : new byte[1];
+                    return a.Length;
+                }
+                public static int GuardGtLt(int n)
+                {
+                    Span<int> a = n > 0 && n < 64 ? stackalloc int[n] : new int[1];
+                    return a.Length;
+                }
+                public static int GuardReversed(int n)
+                {
+                    Span<byte> a = n <= 128 && n >= 0 ? stackalloc byte[n] : new byte[1];
+                    return a.Length;
+                }
+                public static int GuardIf(int n)
+                {
+                    if (n >= 0 && n <= 128)
+                    {
+                        Span<byte> a = stackalloc byte[n];
+                        return a.Length;
+                    }
+                    return 0;
+                }
+                public static int GuardClamp(int n)
+                {
+                    Span<int> a = stackalloc int[Math.Clamp(n, 0, 32)];
+                    return a.Length;
+                }
+                public static int NonConstInt(int x, int y)
+                {
+                    Span<int> a = stackalloc int[] { 0, x, y + 1, x * y };
+                    ReadOnlySpan<int> b = stackalloc int[] { x, y };
+                    return a[2] + b[0];
+                }
+                public static long NonConstLong(long x, long y)
+                {
+                    Span<long> a = stackalloc long[] { 0L, x, y + 1L };
+                    return a[2];
+                }
+                public static double NonConstDouble(double x, double y)
+                {
+                    Span<double> a = stackalloc double[] { 0.0, x, y + 1.0, x * y };
+                    return a[2];
+                }
+                public static int NonConstSmall(byte bx, byte by, short sx, short sy)
+                {
+                    Span<byte> a = stackalloc byte[] { 1, bx, by };
+                    Span<short> b = stackalloc short[] { 1, sx, sy };
+                    return a[1] + b[1];
+                }
+            }
+            """, vectorRefs);
+        Admit(valid);
+
+        void Reject(string name, string body, string expected)
+        {
+            var bytes = Compile(name, "using System; using System.Numerics; namespace Author; public static class Bad { " + body + " }", vectorRefs);
+            var error = Check.Throws<InvalidDataException>(() => Admit(bytes));
+            Check.Assert(error.Message.Contains(expected, StringComparison.OrdinalIgnoreCase), error.Message);
+        }
+
+        Reject("NegLowerBound", "public static int F(int n) { Span<byte> a = n >= -1 && n <= 256 ? stackalloc byte[n] : new byte[1]; return a.Length; }", "Unbounded");
+        Reject("OverBudgetDual", "public static int F(int n) { Span<byte> a = n >= 0 && n <= 4097 ? stackalloc byte[n] : new byte[1]; return a.Length; }", "budget");
+        Reject("NegClampMin", "public static int F(int n) { Span<int> a = stackalloc int[Math.Clamp(n, -1, 32)]; return a.Length; }", "Unbounded");
+        Reject("OverBudgetClamp", "public static int F(int n) { Span<int> a = stackalloc int[Math.Clamp(n, 0, 2000)]; return a.Length; }", "budget");
+        Reject("BranchInIntInit", "public static int F(int x, int y) { Span<int> a = stackalloc int[] { x, y > 0 ? x : 0 }; return a[1]; }", "initializer");
+
+        bool verifiedAbi = OperatingSystem.IsAndroid()
+            ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+            : (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
+              System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64;
+        if (verifiedAbi)
+        {
+            var withTryFinally = Compile("ValueStackWithTryFinally", """
+                using System;
+                using System.Numerics;
+                namespace Author;
+                public static class WithEh
+                {
+                    public static float Run(int n)
+                    {
+                        int touched = 0;
+                        Span<Vector3> a = stackalloc Vector3[2];
+                        try
+                        {
+                            a[0] = new Vector3(1f, 2f, 3f);
+                            Span<Vector3> b = stackalloc Vector3[2];
+                            Vector3 v = a[0];
+                            b[1] = v;
+                            Vector3 r = b[1];
+                            return r.X + touched;
+                        }
+                        finally
+                        {
+                            touched = n;
+                        }
+                    }
+                }
+                """, vectorRefs);
+            Admit(withTryFinally);
+
+            Reject("ValueStackInLoopWithTry", """
+                public static float Run(int n)
+                {
+                    float r = 0f;
+                    try
+                    {
+                        for (int i = 0; i < n; i++)
+                        {
+                            Span<Vector3> a = stackalloc Vector3[2];
+                            r += a.Length;
+                        }
+                        return r;
+                    }
+                    finally { r += 1f; }
+                }
+                """, "handler localloc");
+        }
     }
 
     private static void WideMethods()

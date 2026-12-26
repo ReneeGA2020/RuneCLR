@@ -268,6 +268,8 @@ public static partial class GameplayCapabilityPolicy
             }
             foreach (var handle in metadata.TypeDefinitions)
             {
+                try
+                {
                 var type = metadata.GetTypeDefinition(handle);
                 _ = Identifier(type.Name);
                 _ = Identifier(type.Namespace);
@@ -290,6 +292,7 @@ public static partial class GameplayCapabilityPolicy
                         !metadata.GetBlobBytes(marker.Signature).AsSpan().SequenceEqual(new byte[] { 0x20, 0, 1 }))
                         throw Invalid("Unsupported author byref-like type or marker.");
                     authorStackTypes.Add(DefinitionTypeName(handle, 0));
+                    authorStackTypeHandles.Add(handle);
                     foreach (var fieldHandle in type.GetFields())
                     {
                         var field = metadata.GetFieldDefinition(fieldHandle);
@@ -297,6 +300,11 @@ public static partial class GameplayCapabilityPolicy
                         if (field.DecodeSignature(this, null).IsByRef)
                             throw Invalid("Author byref-like types cannot store raw references.");
                     }
+                }
+                }
+                catch (InvalidDataException error) when (!HasDiagnosticSource(error.Message))
+                {
+                    throw WithTypeContext(error, handle);
                 }
             }
             // Opt-in routes: identify metadata-proven managed delegate constructors before any body scan.
@@ -313,23 +321,30 @@ public static partial class GameplayCapabilityPolicy
             }
             foreach (var handle in metadata.MethodDefinitions)
             {
-                var method = metadata.GetMethodDefinition(handle);
-                decodingDelegateConstructor = ownedDelegateConstructors.Contains(handle);
-                try { CheckSignature(DecodeMethod(method.Signature)); }
-                finally { decodingDelegateConstructor = false; }
-                if (metadata.GetString(metadata.GetTypeDefinition(method.GetDeclaringType()).Name) == "<Module>")
-                    throw Invalid("Module initializers and global module methods are unsupported.");
-                if (method.RelativeVirtualAddress == 0) continue;
-                var body = pe.GetMethodBody(method.RelativeVirtualAddress);
-                ImmutableArray<Shape> localTypes = [];
-                if (!body.LocalSignature.IsNil)
+                try
                 {
-                    var locals = metadata.GetStandaloneSignature(body.LocalSignature);
-                    localTypes = CheckLocalSignature(locals);
+                    var method = metadata.GetMethodDefinition(handle);
+                    decodingDelegateConstructor = ownedDelegateConstructors.Contains(handle);
+                    try { CheckSignature(DecodeMethod(method.Signature)); }
+                    finally { decodingDelegateConstructor = false; }
+                    if (metadata.GetString(metadata.GetTypeDefinition(method.GetDeclaringType()).Name) == "<Module>")
+                        throw Invalid("Module initializers and global module methods are unsupported.");
+                    if (method.RelativeVirtualAddress == 0) continue;
+                    var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+                    ImmutableArray<Shape> localTypes = [];
+                    if (!body.LocalSignature.IsNil)
+                    {
+                        var locals = metadata.GetStandaloneSignature(body.LocalSignature);
+                        localTypes = CheckLocalSignature(locals);
+                    }
+                    foreach (var region in body.ExceptionRegions)
+                        if (region.Kind == ExceptionRegionKind.Catch) _ = Type(region.CatchType);
+                    CheckInstructions(body.GetILBytes()!, delegateConstructorTokens, body.ExceptionRegions, localTypes, handle);
                 }
-                foreach (var region in body.ExceptionRegions)
-                    if (region.Kind == ExceptionRegionKind.Catch) _ = Type(region.CatchType);
-                CheckInstructions(body.GetILBytes()!, delegateConstructorTokens, body.ExceptionRegions, localTypes, handle);
+                catch (InvalidDataException error) when (!HasDiagnosticSource(error.Message))
+                {
+                    throw WithMethodContext(error, handle);
+                }
             }
             var iteratorThreadIds = IteratorThreadAffinity.SafeGetterTokens(pe, metadata);
             foreach (var handle in metadata.MemberReferences)
@@ -488,6 +503,55 @@ public static partial class GameplayCapabilityPolicy
                 if (target.MemberName is not null) detail += " member=" + LogName(target.MemberName);
                 throw Invalid($"{LogText(reason, 512, identifier: false)} [{detail}]");
             }
+        }
+
+        private static bool HasDiagnosticSource(string message) =>
+            message.Contains("[source=", StringComparison.Ordinal);
+
+        private InvalidDataException WithTypeContext(InvalidDataException error, TypeDefinitionHandle handle)
+        {
+            string? detail = null;
+            try
+            {
+                var source = LogName(new AssemblyName(ownIdentity).Name);
+                var type = LogName(DefinitionTypeName(handle, 0));
+                detail = $"[source={source} type={type} typeDef=0x{MetadataTokens.GetToken(handle):X8}]";
+            }
+            catch
+            {
+                // Preserve the original admission error if metadata names are malformed.
+            }
+            return detail is null ? error : AppendDiagnosticContext(error, detail);
+        }
+
+        private InvalidDataException WithMethodContext(InvalidDataException error, MethodDefinitionHandle handle)
+        {
+            string? detail = null;
+            try
+            {
+                var method = metadata.GetMethodDefinition(handle);
+                var source = LogName(new AssemblyName(ownIdentity).Name);
+                var type = LogName(DefinitionTypeName(method.GetDeclaringType(), 0));
+                var name = LogName(metadata.GetString(method.Name));
+                detail = $"[source={source} type={type} method={name} methodDef=0x{MetadataTokens.GetToken(handle):X8}]";
+            }
+            catch
+            {
+                // Preserve the original admission error if metadata names are malformed.
+            }
+            return detail is null ? error : AppendDiagnosticContext(error, detail);
+        }
+
+        private static InvalidDataException AppendDiagnosticContext(InvalidDataException error, string detail)
+        {
+            var prefix = $"Capability profile '{Profile}': ";
+            var message = error.Message.StartsWith(prefix, StringComparison.Ordinal)
+                ? error.Message[prefix.Length..]
+                : error.Message;
+            var enriched = Invalid($"{message} {detail}", error.InnerException);
+            foreach (System.Collections.DictionaryEntry entry in error.Data)
+                enriched.Data[entry.Key] = entry.Value;
+            return enriched;
         }
 
         private static string LogName(string? name)

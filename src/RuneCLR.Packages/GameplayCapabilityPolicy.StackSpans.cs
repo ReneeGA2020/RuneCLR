@@ -11,9 +11,10 @@ public static partial class GameplayCapabilityPolicy
 {
     private sealed partial class Inspection
     {
-        private readonly HashSet<int> floatSpanConstructors = [];
+        private readonly Dictionary<int, SignatureTypeCode> scalarSpanConstructors = [];
         private readonly Dictionary<int, int> stackSpanWidths = [];
         private readonly HashSet<string> authorStackTypes = new(StringComparer.Ordinal);
+        private readonly HashSet<TypeDefinitionHandle> authorStackTypeHandles = [];
 
         private static int ElementWidth(SignatureTypeCode code) => code switch
         {
@@ -35,9 +36,9 @@ public static partial class GameplayCapabilityPolicy
             var body = pe.GetMethodBody(method.RelativeVirtualAddress);
             var signature = DecodeMethod(method.Signature);
             if (!body.LocalVariablesInitialized || authorStackTypes.Contains(signature.ReturnType.Name) ||
-                signature.ReturnType.IsByRef || signature.ReturnType.Name is "System.Span`1" or "System.ReadOnlySpan`1")
+                signature.ReturnType.IsByRef || signature.ReturnType.Name is "System.Span`1" or "System.ReadOnlySpan`1" ||
+                signature.ParameterTypes.Any(p => p.IsByRef) && !HasSafeStackSpanByRefParameters(method))
                 throw Invalid("Unsupported localloc lifetime or uninitialized frame.");
-            bool hasByRefParameters = signature.ParameterTypes.Any(p => p.IsByRef);
             var verifiedConstructors = new HashSet<int>();
             Dictionary<int, TrustedDelegateProvider.Node>? spanLocals = null;
             var proof = new HashSet<int>();
@@ -72,9 +73,9 @@ public static partial class GameplayCapabilityPolicy
                 if (verifiedValueSpanConstructors.Count != 0 && i >= 4 && instructions[i - 2].Name == "sizeof" &&
                     instructions[i - 1].Name == "mul.ovf.un" && DescribeStackValue(instructions[i - 2].Value) is { } element)
                 {
-                    if (hasByRefParameters && !HasVerifiedValueOutputs(method))
-                        throw Invalid("Unsupported localloc lifetime or uninitialized frame.");
-                    if (!regions.IsEmpty || loops.Any(l => l.Start <= op.Offset && op.Offset <= l.End))
+                    if (loops.Any(l => l.Start <= op.Offset && op.Offset <= l.End) ||
+                        regions.Any(r => op.Offset >= (r.Kind == ExceptionRegionKind.Filter ? r.FilterOffset : r.HandlerOffset)
+                            && op.Offset < r.HandlerOffset + r.HandlerLength))
                         throw Invalid("Repeated or handler localloc is unsupported.");
                     if (instructions[i - 3].Name != "conv.u" || i + 3 >= instructions.Count ||
                         instructions[i + 2].Name != "newobj" ||
@@ -108,8 +109,6 @@ public static partial class GameplayCapabilityPolicy
                     i += 2;
                     continue;
                 }
-                if (hasByRefParameters)
-                    throw Invalid("Unsupported localloc lifetime or uninitialized frame.");
                 if (loops.Any(l => l.Start <= op.Offset && op.Offset <= l.End) ||
                     regions.Any(r => op.Offset >= (r.Kind == ExceptionRegionKind.Filter ? r.FilterOffset : r.HandlerOffset)
                         && op.Offset < r.HandlerOffset + r.HandlerLength))
@@ -147,13 +146,24 @@ public static partial class GameplayCapabilityPolicy
                             max = max > 0 ? max - 1 : -1;
                         first -= 3;
                     }
+                    else if (TrySignedDualBounds(instructions, first, locals, signature, out max))
+                    {
+                        // Both a nonnegative lower bound and a constant upper bound were
+                        // checked on the same int32 variable immediately before reload.
+                        first -= 6;
+                    }
+                    else if (TryMathClampBound(instructions, first, out max))
+                    {
+                        // Math.Clamp(value, min, max) with 0 <= min <= max bounds the result.
+                        first -= 2;
+                    }
                     else if (!TryGetInteger(instructions[first], out max)) throw Invalid("Unbounded localloc length.");
                 }
                 if (max < 0 || max > remaining / scale) throw Invalid("Stack allocation exceeds the method byte budget.");
                 var extent = max * scale;
                 remaining -= extent;
                 int next = i + 1;
-                if (constant && !TryFloatStackWrites(instructions, ref next, extent, body, method))
+                if (constant && !TryScalarStackWrites(instructions, ref next, extent, body, method))
                     CheckStackWrites(instructions, ref next, extent, proof, body);
                 if (next + 1 >= instructions.Count || instructions[next + 1].Name != "newobj" ||
                     !stackSpanWidths.TryGetValue(instructions[next + 1].Value, out var width) ||
@@ -173,6 +183,115 @@ public static partial class GameplayCapabilityPolicy
                     DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature)),
                     EvidenceDecoder.Method(method.Signature), method.GetDeclaringType());
             return proof;
+        }
+
+        // A localloc-backed Span can only escape through a ByRef parameter if that
+        // parameter's element type can itself hold a ref struct / managed pointer
+        // (e.g. ref Span<T>, out MyRefStruct, or an unconstrained generic ref T).
+        // Scalars, enums, heap reference types, and proven non-byref-like structs
+        // cannot carry stack references across the return boundary.
+        private bool HasSafeStackSpanByRefParameters(MethodDefinition method)
+        {
+            var shape = EvidenceDecoder.Method(method.Signature);
+            for (int i = 0; i < shape.Parameters.Length; i++)
+            {
+                var node = shape.Parameters[i].Unmodified;
+                if (node.Kind == NodeKind.ByRef && !IsSafeNonEscapingByRefTarget(node.Children[0].Unmodified))
+                    return false;
+            }
+            return true;
+        }
+
+        private bool IsSafeNonEscapingByRefTarget(Node target)
+        {
+            if (target.Kind == NodeKind.Primitive)
+                return ScalarLayout(target.Name) is not null || target.Name is "System.String" or "System.Object";
+            if (target.Kind is NodeKind.SzArray or NodeKind.Array)
+                return true;
+            if (target.Kind == NodeKind.Named && target.SignatureKind == (byte)SignatureTypeKind.Class)
+                return true;
+            if (target.Kind == NodeKind.Generic && target.Children.Length > 0 &&
+                target.Children[0] is { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.Class })
+                return true;
+            if (ResolveValueLayout(target) is not null)
+                return true;
+            if (target.Kind == NodeKind.Named && target.Assembly == ownIdentity && !target.DefinitionHandle.IsNil &&
+                IsOwnNonByRefValueType(target.DefinitionHandle))
+                return true;
+            if (target.Kind == NodeKind.Generic && target.Children.Length > 0 &&
+                target.Children[0] is { Kind: NodeKind.Named, DefinitionHandle.IsNil: false } ownGeneric &&
+                ownGeneric.Assembly == ownIdentity && IsOwnNonByRefValueType(ownGeneric.DefinitionHandle))
+                return true;
+            if (target.Kind == NodeKind.Named &&
+                VerifiedRuntimeType(target) is { IsValueType: true, IsByRefLike: false, IsPointer: false, IsFunctionPointer: false } runtimeType &&
+                runtimeType != typeof(IntPtr) && runtimeType != typeof(UIntPtr) && runtimeType != typeof(TypedReference))
+                return true;
+            if (target.Kind == NodeKind.Generic && target.Children.Length > 0 &&
+                VerifiedRuntimeType(target.Children[0]) is { IsValueType: true, IsByRefLike: false })
+                return true;
+            return false;
+        }
+
+        private bool IsOwnNonByRefValueType(TypeDefinitionHandle handle)
+        {
+            if (authorStackTypeHandles.Contains(handle)) return false;
+            var type = metadata.GetTypeDefinition(handle);
+            if (type.BaseType.IsNil) return false;
+            return IsFrameworkTypeReference(type.BaseType, "System", "ValueType") ||
+                IsFrameworkTypeReference(type.BaseType, "System", "Enum");
+        }
+
+        // Matches adjacent signed lower+upper (or upper+lower) range checks on the same int32:
+        // e.g. n >= 0 && n <= 256, n > 0 && n < 64, or n <= 256 && n >= 0.
+        private static bool TrySignedDualBounds(List<LookupInstruction> ops, int reload,
+            ImmutableArray<Shape> locals, MethodSignature<Shape> method, out int max)
+        {
+            max = -1;
+            if (reload < 6) return false;
+            var checkA = ops[reload - 4].Name;
+            var checkB = ops[reload - 1].Name;
+            if (!TryGetInteger(ops[reload - 5], out int boundA) ||
+                !TryGetInteger(ops[reload - 2], out int boundB) ||
+                !SameIntLoad(ops[reload - 6], ops[reload], locals, method) ||
+                !SameIntLoad(ops[reload - 3], ops[reload], locals, method))
+                return false;
+
+            static bool IsNonNegativeLower(string op, int bound) => op switch
+            {
+                "blt" or "blt.s" => bound >= 0,  // fall-through: value >= bound >= 0
+                "ble" or "ble.s" => bound >= -1, // fall-through: value > bound >= 0
+                _ => false
+            };
+
+            static bool TryUpper(string op, int bound, out int upper)
+            {
+                if (op is "bgt" or "bgt.s") { upper = bound; return bound >= 0; }
+                if (op is "bge" or "bge.s") { upper = bound - 1; return bound > 0; }
+                upper = -1;
+                return false;
+            }
+
+            if (IsNonNegativeLower(checkA, boundA) && TryUpper(checkB, boundB, out max)) return true;
+            if (TryUpper(checkA, boundA, out max) && IsNonNegativeLower(checkB, boundB)) return true;
+            return false;
+        }
+
+        private bool TryMathClampBound(List<LookupInstruction> ops, int callIndex, out int max)
+        {
+            max = -1;
+            if (callIndex < 2 || ops[callIndex].Name != "call" ||
+                !TryGetInteger(ops[callIndex - 2], out int min) || min < 0 ||
+                !TryGetInteger(ops[callIndex - 1], out int upper) || upper < min ||
+                MetadataTokens.EntityHandle(ops[callIndex].Value) is not { Kind: HandleKind.MemberReference } handle)
+                return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+            if (member.GetKind() != MemberReferenceKind.Method ||
+                !metadata.StringComparer.Equals(member.Name, "Clamp") ||
+                !IsFrameworkTypeReference(member.Parent, "System", "Math") ||
+                !metadata.GetBlobBytes(member.Signature).AsSpan().SequenceEqual(new byte[] { 0x00, 0x03, 0x08, 0x08, 0x08, 0x08 }))
+                return false;
+            max = upper;
+            return true;
         }
 
         private static bool SameIntLoad(LookupInstruction left, LookupInstruction right,
@@ -196,43 +315,107 @@ public static partial class GameplayCapabilityPolicy
             return -1;
         }
 
+        private static string? ScalarStoreOpcode(SignatureTypeCode code) => code switch
+        {
+            SignatureTypeCode.Byte or SignatureTypeCode.SByte or SignatureTypeCode.Boolean => "stind.i1",
+            SignatureTypeCode.Int16 or SignatureTypeCode.UInt16 or SignatureTypeCode.Char => "stind.i2",
+            SignatureTypeCode.Int32 or SignatureTypeCode.UInt32 => "stind.i4",
+            SignatureTypeCode.Int64 or SignatureTypeCode.UInt64 => "stind.i8",
+            SignatureTypeCode.Single => "stind.r4",
+            SignatureTypeCode.Double => "stind.r8",
+            _ => null
+        };
+
+        private static Node? ScalarRuntimeNode(string storeOpcode) => storeOpcode switch
+        {
+            "stind.i1" => RuntimeType(typeof(byte)),
+            "stind.i2" => RuntimeType(typeof(short)),
+            "stind.i4" => RuntimeType(typeof(int)),
+            "stind.i8" => RuntimeType(typeof(long)),
+            "stind.r4" => RuntimeType(typeof(float)),
+            "stind.r8" => RuntimeType(typeof(double)),
+            _ => null
+        };
+
         // Roslyn emits one dup per element, with no displacement for the first,
-        // a byte displacement for the second and a scaled index thereafter.
-        // Model only the RHS above the destination. The enclosing proof checks
-        // the budget, constructor length and every branch and EH boundary.
-        private bool TryFloatStackWrites(List<LookupInstruction> ops, ref int next, int extent,
+        // a byte displacement for the second and (for widths > 1) a scaled index
+        // thereafter. Model only the non-branching RHS above the destination.
+        // The enclosing proof checks the budget, constructor length and every
+        // branch and EH boundary.
+        private bool TryScalarStackWrites(List<LookupInstruction> ops, ref int next, int extent,
             MethodBodyBlock body, MethodDefinition method)
         {
             int i = next;
-            if (floatSpanConstructors.Count == 0 || extent == 0 || extent % sizeof(float) != 0 || i >= ops.Count || ops[i].Name != "dup") return false;
+            if (scalarSpanConstructors.Count == 0 || extent == 0 || i >= ops.Count || ops[i].Name != "dup") return false;
+            // Identify the scalar store opcode from element 0 (between the first dup and its stind.*).
+            int probe = i + 1;
+            string? storeOp = null;
+            while (probe < ops.Count)
+            {
+                var name = ops[probe].Name;
+                if (name is "stind.i1" or "stind.i2" or "stind.i4" or "stind.i8" or "stind.r4" or "stind.r8")
+                {
+                    storeOp = name;
+                    break;
+                }
+                if (!IsAllowedScalarInitRhsOp(ops[probe])) return false;
+                probe++;
+            }
+            if (storeOp is null) return false;
+            int elementWidth = storeOp switch
+            {
+                "stind.i1" => 1, "stind.i2" => 2, "stind.i4" or "stind.r4" => 4, "stind.i8" or "stind.r8" => 8, _ => 0
+            };
+            if (elementWidth == 0 || extent % elementWidth != 0 || ScalarRuntimeNode(storeOp) is not { } element) return false;
+
             var locals = body.LocalSignature.IsNil ? ImmutableArray<Node>.Empty :
                 DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature));
             var arguments = EvidenceDecoder.Method(method.Signature).Parameters;
             if ((method.Attributes & System.Reflection.MethodAttributes.Static) == 0)
                 arguments = arguments.Insert(0, EvidenceDecoder.Type(method.GetDeclaringType()));
-            var element = RuntimeType(typeof(float));
-            for (int index = 0; index < extent / sizeof(float); index++)
+
+            int count = extent / elementWidth;
+            for (int index = 0; index < count; index++)
             {
                 if (i >= ops.Count || ops[i++].Name != "dup") return false;
-                if (index >= 2 && (i + 1 >= ops.Count || !TryGetInteger(ops[i++], out int slot) ||
-                    slot != index || ops[i++].Name != "conv.i")) return false;
-                if (index > 0 && (i + 2 >= ops.Count || !TryGetInteger(ops[i++], out int width) ||
-                    width != sizeof(float) || index >= 2 && ops[i++].Name != "mul" || ops[i++].Name != "add")) return false;
-                int end = i;
-                while (end < ops.Count && ops[end].Name != "stind.r4")
+                if (index > 0)
                 {
-                    var op = ops[end++];
-                    if (op.Name is not ("ldc.r4" or "add" or "sub" or "mul" or "div" or "conv.r4" or
-                        "call" or "callvirt" or "ldloca" or "ldloca.s" or "ldarga" or "ldarga.s") &&
-                        !TryGetInteger(op, out _) && Slot(op, "ldloc") < 0 && Slot(op, "ldarg") < 0) return false;
+                    if (elementWidth == 1)
+                    {
+                        if (i + 1 >= ops.Count || !TryGetInteger(ops[i++], out int disp) || disp != index ||
+                            ops[i++].Name != "add") return false;
+                    }
+                    else
+                    {
+                        if (index >= 2 && (i + 1 >= ops.Count || !TryGetInteger(ops[i++], out int slot) ||
+                            slot != index || ops[i++].Name != "conv.i")) return false;
+                        if (i + 2 >= ops.Count || !TryGetInteger(ops[i++], out int width) ||
+                            width != elementWidth || index >= 2 && ops[i++].Name != "mul" || ops[i++].Name != "add") return false;
+                    }
+                }
+                int end = i;
+                while (end < ops.Count && ops[end].Name != storeOp)
+                {
+                    if (!IsAllowedScalarInitRhsOp(ops[end++])) return false;
                 }
                 if (end == ops.Count || !ConsumeInlineStore(ops, ref i, element, locals, arguments, []) || i != end + 1)
                     return false;
             }
-            if (i + 1 >= ops.Count || !floatSpanConstructors.Contains(ops[i + 1].Value)) return false;
+            if (i + 1 >= ops.Count || ops[i + 1].Name != "newobj" ||
+                !scalarSpanConstructors.TryGetValue(ops[i + 1].Value, out var spanCode) ||
+                ScalarStoreOpcode(spanCode) != storeOp || ElementWidth(spanCode) != elementWidth)
+                return false;
             next = i;
             return true;
         }
+
+        private static bool IsAllowedScalarInitRhsOp(LookupInstruction op) =>
+            op.Name is "ldc.i4.m1" or "ldc.i8" or "ldc.r4" or "ldc.r8" or
+                "add" or "sub" or "mul" or "div" or "rem" or "and" or "or" or "xor" or "neg" or "not" or
+                "conv.i1" or "conv.u1" or "conv.i2" or "conv.u2" or "conv.i4" or "conv.u4" or
+                "conv.i8" or "conv.u8" or "conv.r4" or "conv.r8" or
+                "call" or "callvirt" or "ldfld" or "ldsfld" or "ldloca" or "ldloca.s" or "ldarga" or "ldarga.s" ||
+            TryGetInteger(op, out _) || Slot(op, "ldloc") >= 0 || Slot(op, "ldarg") >= 0;
 
         private void CheckStackWrites(List<LookupInstruction> ops, ref int next, int extent,
             HashSet<int> proof, MethodBodyBlock body)
@@ -269,12 +452,42 @@ public static partial class GameplayCapabilityPolicy
                 var offset = 0;
                 if (next + 1 < ops.Count && ops[next + 1].Name == "add" && TryGetInteger(ops[next], out offset))
                     next += 2;
-                if (next + 1 >= ops.Count || !TryGetInteger(ops[next], out _))
+                int width = 0;
+                int consumed = 0;
+                if (next + 1 < ops.Count)
+                {
+                    if (TryGetInteger(ops[next], out _))
+                    {
+                        width = ops[next + 1].Name switch { "stind.i1" => 1, "stind.i2" => 2, "stind.i4" => 4, _ => 0 };
+                        consumed = 2;
+                        if (width == 0 && next + 2 < ops.Count && ops[next + 1].Name is "conv.i8" or "conv.u8" &&
+                            ops[next + 2].Name == "stind.i8")
+                        {
+                            width = 8;
+                            consumed = 3;
+                        }
+                    }
+                    else if (ops[next].Name == "ldc.i8" && ops[next + 1].Name == "stind.i8")
+                    {
+                        width = 8;
+                        consumed = 2;
+                    }
+                    else if (ops[next].Name == "ldc.r4" && ops[next + 1].Name == "stind.r4")
+                    {
+                        width = 4;
+                        consumed = 2;
+                    }
+                    else if (ops[next].Name == "ldc.r8" && ops[next + 1].Name == "stind.r8")
+                    {
+                        width = 8;
+                        consumed = 2;
+                    }
+                }
+                if (width == 0)
                     throw Invalid("Unsupported stack initializer.");
-                int width = ops[next + 1].Name switch { "stind.i1" => 1, "stind.i2" => 2, "stind.i4" => 4, _ => 0 };
-                if (width == 0 || offset < 0 || offset > extent - width || offset % width != 0)
+                if (offset < 0 || offset > extent - width || offset % width != 0)
                     throw Invalid("Stack initializer outside the allocated range.");
-                next += 2;
+                next += consumed;
             }
         }
 

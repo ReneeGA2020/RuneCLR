@@ -249,7 +249,7 @@ public static partial class GameplayCapabilityPolicy
                         op.Name is "and" or "or" or "xor" && kind is not ("i4" or "i8")) return false;
                     continue;
                 }
-                if (op.Name is "conv.i8" or "conv.u8" or "conv.i4" or "conv.u4" or "conv.r4" or "conv.r8")
+                if (op.Name is "conv.i1" or "conv.u1" or "conv.i2" or "conv.u2" or "conv.i8" or "conv.u8" or "conv.i4" or "conv.u4" or "conv.r4" or "conv.r8")
                 {
                     if (!values.TryPop(out var number) || InlineNumber(number) is null) return false;
                     values.Push(RuntimeType(op.Name switch

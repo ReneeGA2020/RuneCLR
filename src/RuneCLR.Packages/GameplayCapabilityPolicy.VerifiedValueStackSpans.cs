@@ -110,25 +110,6 @@ public static partial class GameplayCapabilityPolicy
             }
         }
 
-        private bool HasVerifiedValueOutputs(MethodDefinition method)
-        {
-            var shape = EvidenceDecoder.Method(method.Signature);
-            var outputIndices = method.GetParameters()
-                .Select(h => metadata.GetParameter(h))
-                .Where(p => p.SequenceNumber > 0 &&
-                    (p.Attributes & (ParameterAttributes.In | ParameterAttributes.Out)) == ParameterAttributes.Out)
-                .Select(p => (int)p.SequenceNumber - 1).ToHashSet();
-            for (int i = 0; i < shape.Parameters.Length; i++)
-            {
-                var node = shape.Parameters[i].Unmodified;
-                if (node.Kind == NodeKind.ByRef && (!outputIndices.Contains(i) ||
-                    node.Children[0].SignatureKind != (byte)SignatureTypeKind.ValueType ||
-                    ResolveValueLayout(node.Children[0]) is null))
-                    return false;
-            }
-            return true;
-        }
-
         private Dictionary<int, Node> VerifiedSpanLocals(MethodBodyBlock body)
         {
             if (body.LocalSignature.IsNil) return [];
