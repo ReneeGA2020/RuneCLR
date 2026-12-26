@@ -23,7 +23,11 @@ static class PrototypeReflectionPolicy
     private static readonly Lazy<Func<Action<MemberInfo, object?, object?[]?, int>, IDisposable>> Entry = new(Bind);
     private delegate IDisposable CreateSession(Action<MemberInfo, object?, object?[]?, int> check,
         AssemblyLoadContext context, Action<byte[], string?> admit, out Func<IDisposable> activate);
+    private delegate IDisposable CreateSessionFixed(Action<MemberInfo, object?, object?[]?, int> check,
+        Action<MemberInfo, object?, int, object?, object?, object?, object?, int> checkFixed,
+        AssemblyLoadContext context, Action<byte[], string?> admit, out Func<IDisposable> activate);
     private static readonly Lazy<CreateSession> SessionEntry = new(BindSession);
+    private static readonly Lazy<CreateSessionFixed?> SessionFixedEntry = new(TryBindSessionFixed);
     private static readonly Lazy<Func<int>> OriginScanCapability = new(BindOriginScan);
 
     public static IDisposable Enter(IApiAccessPolicy policy)
@@ -79,39 +83,108 @@ static class PrototypeReflectionPolicy
     internal static ReflectionPolicySession Create(IApiAccessPolicy policy, AssemblyLoadContext context, Action<byte[], string?> admit)
     {
         ArgumentNullException.ThrowIfNull(policy);
-        var session = SessionEntry.Value(Checker(policy, context), context, admit, out var activate);
+        var probe = CreateProbe(policy, context);
+        var arrayCheck = WrapArrayCheck(probe);
+        IDisposable session;
+        Func<IDisposable> activate;
+        if (SessionFixedEntry.Value is { } createFixed)
+            session = createFixed(arrayCheck, WrapFixedCheck(probe), context, admit, out activate);
+        else
+            session = SessionEntry.Value(arrayCheck, context, admit, out activate);
         AuthorContexts.GetValue(context, static _ => new object());
         return new ReflectionPolicySession(session, activate);
     }
 
-    private static Action<MemberInfo, object?, object?[]?, int> Checker(IApiAccessPolicy policy, AssemblyLoadContext? context = null)
+    private static ReflectionAccessProbe CreateProbe(IApiAccessPolicy policy, AssemblyLoadContext? context)
     {
+        if (context is null) return new ReflectionAccessProbe(policy);
         bool Owns(Assembly assembly)
         {
+            if (ReferenceEquals(assembly, typeof(object).Assembly)) return false;
             var owner = AssemblyLoadContext.GetLoadContext(assembly);
             if (ReferenceEquals(owner, context)) return true;
             if (owner is { IsCollectible: true } && AuthorContexts.TryGetValue(owner, out _))
                 throw new InvalidOperationException("Reflection access: target belongs to another author context.");
             return false;
         }
+        return new ReflectionAccessProbe(policy, Owns);
+    }
 
-        var probe = context is null ? new ReflectionAccessProbe(policy) : new ReflectionAccessProbe(policy, Owns);
-        return (member, receiver, arguments, operation) =>
+    private static Action<MemberInfo, object?, object?[]?, int> Checker(IApiAccessPolicy policy, AssemblyLoadContext? context = null)
+        => WrapArrayCheck(CreateProbe(policy, context));
+
+    private static Action<MemberInfo, object?, object?[]?, int> WrapArrayCheck(ReflectionAccessProbe probe) =>
+        (member, receiver, arguments, operation) =>
         {
             // Wire IDs are independent of the public ApiOperation enum's ordinal values.
-            switch (operation, member)
+            if (operation == 0 && member is MethodInfo method)
             {
-                case (0, MethodInfo method): probe.DemandInvocation(method, receiver, arguments, runtimeDispatch: true); break;
-                case (4, MethodInfo method) when method.IsVirtual && !method.IsStatic:
-                    probe.DemandInvocation(method, receiver, arguments, runtimeDispatch: true, declaration: true); break;
-                case (1, ConstructorInfo constructor): probe.DemandConstruction(constructor, receiver, arguments); break;
-                case (2, FieldInfo field) when arguments is null: probe.DemandFieldRead(field, receiver); break;
-                case (3, FieldInfo field) when arguments is { Length: 1 }: probe.DemandFieldWrite(field, receiver, arguments[0]); break;
-                case (5, Type type) when receiver is null && arguments is null: probe.DemandDefaultConstruction(type); break;
-                default: throw new InvalidOperationException("Unsupported reflection-policy operation or metadata shape.");
+                probe.DemandInvocation(method, receiver, arguments, runtimeDispatch: true);
+                return;
             }
+            if (operation == 1 && member is ConstructorInfo constructor)
+            {
+                probe.DemandConstruction(constructor, receiver, arguments);
+                return;
+            }
+            if (operation == 4 && member is MethodInfo virtualMethod && virtualMethod.IsVirtual && !virtualMethod.IsStatic)
+            {
+                probe.DemandInvocation(virtualMethod, receiver, arguments, runtimeDispatch: true, declaration: true);
+                return;
+            }
+            if (operation == 2 && member is FieldInfo readField && arguments is null)
+            {
+                probe.DemandFieldRead(readField, receiver);
+                return;
+            }
+            if (operation == 3 && member is FieldInfo writeField && arguments is { Length: 1 })
+            {
+                probe.DemandFieldWrite(writeField, receiver, arguments[0]);
+                return;
+            }
+            if (operation == 5 && member is Type type && receiver is null && arguments is null)
+            {
+                probe.DemandDefaultConstruction(type);
+                return;
+            }
+            throw new InvalidOperationException("Unsupported reflection-policy operation or metadata shape.");
         };
-    }
+
+    private static Action<MemberInfo, object?, int, object?, object?, object?, object?, int> WrapFixedCheck(ReflectionAccessProbe probe) =>
+        (member, receiver, argCount, arg1, arg2, arg3, arg4, operation) =>
+        {
+            if (operation == 0 && member is MethodInfo method)
+            {
+                probe.DemandInvocationFixed(method, receiver, argCount, arg1, arg2, arg3, arg4, runtimeDispatch: true);
+                return;
+            }
+            if (operation == 1 && member is ConstructorInfo constructor)
+            {
+                probe.DemandConstructionFixed(constructor, receiver, argCount, arg1, arg2, arg3, arg4);
+                return;
+            }
+            if (operation == 4 && member is MethodInfo virtualMethod && virtualMethod.IsVirtual && !virtualMethod.IsStatic)
+            {
+                probe.DemandInvocationFixed(virtualMethod, receiver, argCount, arg1, arg2, arg3, arg4, runtimeDispatch: true, declaration: true);
+                return;
+            }
+            if (operation == 2 && member is FieldInfo readField && argCount == 0)
+            {
+                probe.DemandFieldRead(readField, receiver);
+                return;
+            }
+            if (operation == 3 && member is FieldInfo writeField && argCount == 1)
+            {
+                probe.DemandFieldWrite(writeField, receiver, arg1);
+                return;
+            }
+            if (operation == 5 && member is Type type && receiver is null && argCount == 0)
+            {
+                probe.DemandDefaultConstruction(type);
+                return;
+            }
+            throw new InvalidOperationException("Unsupported reflection-policy operation or metadata shape.");
+        };
 
     private static Func<Action<MemberInfo, object?, object?[]?, int>, IDisposable> Bind()
     {
@@ -145,6 +218,33 @@ static class PrototypeReflectionPolicy
             "RuneCLR_CreateReflectionPolicySession", true, typeof(IDisposable),
             typeof(Action<MemberInfo, object?, object?[]?, int>), typeof(AssemblyLoadContext), typeof(Action<byte[], string?>),
             typeof(Func<IDisposable>).MakeByRefType()).CreateDelegate<CreateSession>();
+    }
+
+    private static CreateSessionFixed? TryBindSessionFixed()
+    {
+        try
+        {
+            _ = Entry.Value;
+            var type = typeof(MethodInfo).Assembly.GetType("System.Reflection.RuneCLRReflectionPolicy", false);
+            if (type is null) return null;
+            var flags = BindingFlags.NonPublic | BindingFlags.DeclaredOnly | BindingFlags.Static;
+            var parameters = new[]
+            {
+                typeof(Action<MemberInfo, object?, object?[]?, int>),
+                typeof(Action<MemberInfo, object?, int, object?, object?, object?, object?, int>),
+                typeof(AssemblyLoadContext),
+                typeof(Action<byte[], string?>),
+                typeof(Func<IDisposable>).MakeByRefType()
+            };
+            var method = type.GetMethod("RuneCLR_CreateReflectionPolicySessionFixed", flags, binder: null, types: parameters, modifiers: null);
+            if (method is null || !method.IsPrivate || !method.IsStatic || method.ReturnType != typeof(IDisposable) || method.IsGenericMethod)
+                return null;
+            return method.CreateDelegate<CreateSessionFixed>();
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static MethodInfo Method(Type type, string name, bool isStatic, Type result, params Type[] parameters)

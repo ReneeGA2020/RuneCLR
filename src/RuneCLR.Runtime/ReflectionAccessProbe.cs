@@ -18,11 +18,57 @@ public
 #endif
 sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
 {
+    private const int InvokeBit = 1 << (int)ApiOperation.Invoke;
+    private const int DeclarationInvokeBit = 1 << 16;
+    private const int ConstructBit = 1 << (int)ApiOperation.Construct;
+    private const int ReadFieldBit = 1 << (int)ApiOperation.ReadField;
+    private const int WriteFieldBit = 1 << (int)ApiOperation.WriteField;
+    private const int ReferenceBit = 1 << (int)ApiOperation.Reference;
+
+    private const int PrimString = 1 << 0;
+    private const int PrimInt32 = 1 << 1;
+    private const int PrimBoolean = 1 << 2;
+    private const int PrimDouble = 1 << 3;
+    private const int PrimSingle = 1 << 4;
+    private const int PrimInt64 = 1 << 5;
+    private const int PrimUInt32 = 1 << 6;
+    private const int PrimByte = 1 << 7;
+    private const int PrimInt16 = 1 << 8;
+    private const int PrimUInt16 = 1 << 9;
+    private const int PrimUInt64 = 1 << 10;
+    private const int PrimSByte = 1 << 11;
+    private const int PrimChar = 1 << 12;
+    private const int PrimDecimal = 1 << 13;
+
+    private static readonly Type TypeVoid = typeof(void);
+    private static readonly Type TypeString = typeof(string);
+    private static readonly Type TypeInt32 = typeof(int);
+    private static readonly Type TypeBoolean = typeof(bool);
+    private static readonly Type TypeDouble = typeof(double);
+    private static readonly Type TypeSingle = typeof(float);
+    private static readonly Type TypeInt64 = typeof(long);
+    private static readonly Type TypeUInt32 = typeof(uint);
+    private static readonly Type TypeByte = typeof(byte);
+    private static readonly Type TypeInt16 = typeof(short);
+    private static readonly Type TypeUInt16 = typeof(ushort);
+    private static readonly Type TypeUInt64 = typeof(ulong);
+    private static readonly Type TypeSByte = typeof(sbyte);
+    private static readonly Type TypeChar = typeof(char);
+    private static readonly Type TypeDecimal = typeof(decimal);
+    private static readonly Type TypeIntPtr = typeof(IntPtr);
+    private static readonly Type TypeUIntPtr = typeof(UIntPtr);
+    private static readonly Type TypeTypedReference = typeof(TypedReference);
+
     private readonly IApiAccessPolicy policy = policy ?? throw new ArgumentNullException(nameof(policy));
     private readonly Func<Assembly, bool>? sessionOwns;
+    private readonly IStableAuthorReflectionPolicy? stablePolicy;
+    private int approvedPrimitives;
 
     internal ReflectionAccessProbe(IApiAccessPolicy policy, Func<Assembly, bool> sessionOwns) : this(policy)
-        => this.sessionOwns = sessionOwns;
+    {
+        this.sessionOwns = sessionOwns;
+        stablePolicy = policy as IStableAuthorReflectionPolicy;
+    }
 
     public object? Invoke(MethodInfo method, object? instance, params object?[]? arguments)
     {
@@ -34,8 +80,77 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
         bool runtimeDispatch = false, bool declaration = false)
     {
         ArgumentNullException.ThrowIfNull(method);
+        var reuse = CanReuse;
+        if (reuse && approvals.TryGetValue(method, out var entry))
+        {
+            var bit = declaration ? DeclarationInvokeBit : InvokeBit;
+            if ((Volatile.Read(ref entry.Mask) & bit) != 0)
+            {
+                if (entry.IsStatic)
+                {
+                    if (arguments is { Length: > 0 }) DemandArguments(arguments, reuse: true);
+                    return;
+                }
+                if (instance is null)
+                    throw Refuse("The invocation requires a compatible receiver.");
+                if (ReferenceEquals(instance.GetType(), entry.DeclaringType))
+                {
+                    if (arguments is { Length: > 0 }) DemandArguments(arguments, reuse: true);
+                    return;
+                }
+            }
+        }
         DemandMethod(method, ApiOperation.Invoke, instance, runtimeDispatch, declaration);
-        DemandArguments(arguments);
+        if (arguments is { Length: > 0 }) DemandArguments(arguments, reuse);
+    }
+
+    internal void DemandInvocationFixed(MethodInfo method, object? instance, int argCount,
+        object? arg1, object? arg2, object? arg3, object? arg4,
+        bool runtimeDispatch = false, bool declaration = false)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        var reuse = stablePolicy is { EnableAuthorReflectionCache: true };
+        if (reuse && approvals.TryGetValue(method, out var entry))
+        {
+            var bit = declaration ? DeclarationInvokeBit : InvokeBit;
+            if ((Volatile.Read(ref entry.Mask) & bit) != 0)
+            {
+                bool receiverOk;
+                if (entry.IsStatic)
+                {
+                    receiverOk = true;
+                }
+                else
+                {
+                    if (instance is null)
+                        throw Refuse("The invocation requires a compatible receiver.");
+                    receiverOk = ReferenceEquals(instance.GetType(), entry.DeclaringType);
+                }
+                if (receiverOk)
+                {
+                    if (argCount == 0) return;
+                    if (argCount == 1)
+                    {
+                        if (arg1 is null) return;
+                        var t = arg1.GetType();
+                        var mask = Volatile.Read(ref approvedPrimitives);
+                        if (ReferenceEquals(t, TypeInt32)) { if ((mask & PrimInt32) != 0) return; }
+                        else if (ReferenceEquals(t, TypeString)) { if ((mask & PrimString) != 0) return; }
+                        else if (ReferenceEquals(t, TypeBoolean)) { if ((mask & PrimBoolean) != 0) return; }
+                        else if (ReferenceEquals(t, TypeSingle)) { if ((mask & PrimSingle) != 0) return; }
+                        else if (ReferenceEquals(t, TypeDouble)) { if ((mask & PrimDouble) != 0) return; }
+                        else if (ReferenceEquals(t, TypeInt64)) { if ((mask & PrimInt64) != 0) return; }
+                        else if (approvals.TryGetValue(t, out var te) && (Volatile.Read(ref te.Mask) & ReferenceBit) != 0) return;
+                        DemandType(t);
+                        return;
+                    }
+                    DemandFixedArguments(argCount, arg1, arg2, arg3, arg4, reuse: true);
+                    return;
+                }
+            }
+        }
+        DemandMethod(method, ApiOperation.Invoke, instance, runtimeDispatch, declaration);
+        if (argCount > 0) DemandFixedArguments(argCount, arg1, arg2, arg3, arg4, reuse);
     }
 
     public object Construct(ConstructorInfo constructor, params object?[]? arguments)
@@ -47,6 +162,13 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
     internal void DemandConstruction(ConstructorInfo constructor, object? instance, object?[]? arguments)
     {
         ArgumentNullException.ThrowIfNull(constructor);
+        var reuse = CanReuse;
+        if (reuse && instance is null && approvals.TryGetValue(constructor, out var entry)
+            && (Volatile.Read(ref entry.Mask) & ConstructBit) != 0)
+        {
+            if (arguments is { Length: > 0 }) DemandArguments(arguments, reuse: true);
+            return;
+        }
         DemandMethod(constructor, ApiOperation.Construct, instance);
         if (instance is not null)
         {
@@ -54,7 +176,29 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
                 throw Refuse("The constructor requires a compatible existing receiver.");
             DemandType(instance.GetType());
         }
-        DemandArguments(arguments);
+        if (arguments is { Length: > 0 }) DemandArguments(arguments, reuse);
+    }
+
+    internal void DemandConstructionFixed(ConstructorInfo constructor, object? instance, int argCount,
+        object? arg1, object? arg2, object? arg3, object? arg4)
+    {
+        ArgumentNullException.ThrowIfNull(constructor);
+        var reuse = stablePolicy is { EnableAuthorReflectionCache: true };
+        if (reuse && instance is null && approvals.TryGetValue(constructor, out var entry)
+            && (Volatile.Read(ref entry.Mask) & ConstructBit) != 0)
+        {
+            if (argCount == 0) return;
+            DemandFixedArguments(argCount, arg1, arg2, arg3, arg4, reuse: true);
+            return;
+        }
+        DemandMethod(constructor, ApiOperation.Construct, instance);
+        if (instance is not null)
+        {
+            if (!constructor.DeclaringType!.IsInstanceOfType(instance))
+                throw Refuse("The constructor requires a compatible existing receiver.");
+            DemandType(instance.GetType());
+        }
+        if (argCount > 0) DemandFixedArguments(argCount, arg1, arg2, arg3, arg4, reuse);
     }
 
     internal void DemandDefaultConstruction(Type type)
@@ -77,13 +221,41 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
         field.SetValue(instance, value);
     }
 
-    internal void DemandFieldRead(FieldInfo field, object? instance) => DemandField(field, ApiOperation.ReadField, instance);
+    internal void DemandFieldRead(FieldInfo field, object? instance)
+    {
+        ArgumentNullException.ThrowIfNull(field);
+        if (CanReuse && approvals.TryGetValue(field, out var entry)
+            && (Volatile.Read(ref entry.Mask) & ReadFieldBit) != 0)
+        {
+            if (entry.IsStatic) return;
+            if (instance is null) throw Refuse("The field requires a compatible receiver.");
+            if (ReferenceEquals(instance.GetType(), entry.DeclaringType)) return;
+        }
+        DemandField(field, ApiOperation.ReadField, instance);
+    }
 
     internal void DemandFieldWrite(FieldInfo field, object? instance, object? value)
     {
+        ArgumentNullException.ThrowIfNull(field);
+        var reuse = CanReuse;
+        if (reuse && approvals.TryGetValue(field, out var entry)
+            && (Volatile.Read(ref entry.Mask) & WriteFieldBit) != 0)
+        {
+            if (entry.IsStatic)
+            {
+                if (value is not null) DemandArgType(value.GetType(), reuse: true);
+                return;
+            }
+            if (instance is null) throw Refuse("The field requires a compatible receiver.");
+            if (ReferenceEquals(instance.GetType(), entry.DeclaringType))
+            {
+                if (value is not null) DemandArgType(value.GetType(), reuse: true);
+                return;
+            }
+        }
         DemandField(field, ApiOperation.WriteField, instance);
         if (field.IsInitOnly || field.IsLiteral) throw Refuse("Writing readonly or literal fields is unsupported by this probe.");
-        if (value is not null) DemandType(value.GetType());
+        if (value is not null) DemandArgType(value.GetType(), reuse);
     }
 
     public object? Read(PropertyInfo property, object? instance)
@@ -127,8 +299,10 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
         RequireRuntimeMetadata(method);
         if (method.ContainsGenericParameters || method.IsAbstract && !declaration || method.IsStatic && method is ConstructorInfo)
             throw Refuse("Open, abstract or static-constructor invocation is unsupported by this probe.");
-        var owned = IsOwnedAccess(method, method.IsStatic, instance);
-        if (!owned || !IsApproved(method, operation))
+        var isStatic = method.IsStatic;
+        var owned = IsOwnedAccess(method, isStatic, instance);
+        var approvalBit = declaration && operation == ApiOperation.Invoke ? DeclarationInvokeBit : 1 << (int)operation;
+        if (!owned || !IsApprovedBit(method, approvalBit))
         {
             var target = Describe(method);
             if (operation == ApiOperation.Construct && method is ConstructorInfo constructor && instance is null
@@ -141,15 +315,17 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
                 target = target with { IsSessionOwnedPropertyAccess = true };
             Demand(owned ? target with { IsAuthorOwnedAccess = true } : target, operation);
             DemandSignature(method);
-            if (owned && CanReuseSignature(method)) Remember(method, operation);
+            if (owned && CanReuseSignature(method))
+                RememberMember(method, method.DeclaringType, isStatic, approvalBit);
         }
-        if (!method.IsStatic && method is not ConstructorInfo)
+        if (!isStatic && method is not ConstructorInfo)
         {
             if (instance is null || !method.DeclaringType!.IsInstanceOfType(instance))
                 throw Refuse("The invocation requires a compatible receiver.");
-            if (!owned || !CanReuse || instance.GetType() != method.DeclaringType) DemandType(instance.GetType());
+            var receiverType = instance.GetType();
+            if (!owned || !CanReuse || !ReferenceEquals(receiverType, method.DeclaringType)) DemandType(receiverType);
             // A runtime bridge must resolve actual dispatch. Do not check a base method then execute an unchecked override.
-            if (!runtimeDispatch && method.IsVirtual && !method.IsFinal && instance.GetType() != method.DeclaringType)
+            if (!runtimeDispatch && method.IsVirtual && !method.IsFinal && !ReferenceEquals(receiverType, method.DeclaringType))
                 throw Refuse("Polymorphic reflection dispatch is unsupported by this probe.");
         }
     }
@@ -184,65 +360,158 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(field);
         RequireRuntimeMetadata(field);
-        var owned = IsOwnedAccess(field, field.IsStatic, instance);
-        if (!owned || !IsApproved(field, operation))
+        var isStatic = field.IsStatic;
+        var owned = IsOwnedAccess(field, isStatic, instance);
+        var approvalBit = 1 << (int)operation;
+        if (!owned || !IsApprovedBit(field, approvalBit))
         {
             var target = Describe(field);
             Demand(owned ? target with { IsAuthorOwnedAccess = true } : target, operation);
             DemandType(field.DeclaringType!);
             DemandType(field.FieldType);
-            if (owned && CanReuse && IsDataType(field.DeclaringType!) && IsDataType(field.FieldType))
-                Remember(field, operation);
+            if (owned && CanReuse
+                && (operation != ApiOperation.WriteField || (!field.IsInitOnly && !field.IsLiteral))
+                && IsDataType(field.DeclaringType!) && IsDataType(field.FieldType))
+                RememberMember(field, field.DeclaringType, isStatic, approvalBit);
         }
-        if (!field.IsStatic)
+        if (!isStatic)
         {
             if (instance is null || !field.DeclaringType!.IsInstanceOfType(instance))
                 throw Refuse("The field requires a compatible receiver.");
-            if (!owned || !CanReuse || instance.GetType() != field.DeclaringType) DemandType(instance.GetType());
+            var receiverType = instance.GetType();
+            if (!owned || !CanReuse || !ReferenceEquals(receiverType, field.DeclaringType)) DemandType(receiverType);
         }
     }
 
-    private void DemandArguments(object?[]? arguments)
+    private void DemandArguments(object?[] arguments, bool reuse)
     {
-        if (arguments is null) return;
-        foreach (var value in arguments)
-            if (value is not null) DemandType(value.GetType());
+        for (int i = 0; i < arguments.Length; i++)
+        {
+            if (arguments[i] is { } value)
+                DemandArgType(value.GetType(), reuse);
+        }
+    }
+
+    private void DemandFixedArguments(int count, object? arg1, object? arg2, object? arg3, object? arg4, bool reuse)
+    {
+        if (arg1 is not null) DemandArgType(arg1.GetType(), reuse);
+        if (count > 1)
+        {
+            if (arg2 is not null) DemandArgType(arg2.GetType(), reuse);
+            if (count > 2)
+            {
+                if (arg3 is not null) DemandArgType(arg3.GetType(), reuse);
+                if (count > 3 && arg4 is not null) DemandArgType(arg4.GetType(), reuse);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void DemandArgType(Type type, bool reuse)
+    {
+        if (reuse)
+        {
+            var mask = Volatile.Read(ref approvedPrimitives);
+            if (mask != 0)
+            {
+                if (ReferenceEquals(type, TypeInt32)) { if ((mask & PrimInt32) != 0) return; }
+                else if (ReferenceEquals(type, TypeString)) { if ((mask & PrimString) != 0) return; }
+                else if (ReferenceEquals(type, TypeBoolean)) { if ((mask & PrimBoolean) != 0) return; }
+                else if (ReferenceEquals(type, TypeSingle)) { if ((mask & PrimSingle) != 0) return; }
+                else if (ReferenceEquals(type, TypeDouble)) { if ((mask & PrimDouble) != 0) return; }
+                else if (ReferenceEquals(type, TypeInt64)) { if ((mask & PrimInt64) != 0) return; }
+                else
+                {
+                    var primBit = PrimitiveBitRest(type);
+                    if (primBit != 0 && (mask & primBit) != 0) return;
+                }
+            }
+            if (approvals.TryGetValue(type, out var entry)
+                && (Volatile.Read(ref entry.Mask) & ReferenceBit) != 0)
+                return;
+        }
+        DemandType(type);
+    }
+
+    private static int PrimitiveBit(Type type)
+    {
+        if (ReferenceEquals(type, TypeInt32)) return PrimInt32;
+        if (ReferenceEquals(type, TypeString)) return PrimString;
+        if (ReferenceEquals(type, TypeBoolean)) return PrimBoolean;
+        if (ReferenceEquals(type, TypeSingle)) return PrimSingle;
+        if (ReferenceEquals(type, TypeDouble)) return PrimDouble;
+        if (ReferenceEquals(type, TypeInt64)) return PrimInt64;
+        return PrimitiveBitRest(type);
+    }
+
+    private static int PrimitiveBitRest(Type type)
+    {
+        if (ReferenceEquals(type, TypeUInt32)) return PrimUInt32;
+        if (ReferenceEquals(type, TypeByte)) return PrimByte;
+        if (ReferenceEquals(type, TypeInt16)) return PrimInt16;
+        if (ReferenceEquals(type, TypeUInt16)) return PrimUInt16;
+        if (ReferenceEquals(type, TypeUInt64)) return PrimUInt64;
+        if (ReferenceEquals(type, TypeSByte)) return PrimSByte;
+        if (ReferenceEquals(type, TypeChar)) return PrimChar;
+        if (ReferenceEquals(type, TypeDecimal)) return PrimDecimal;
+        return 0;
     }
 
     private void DemandType(Type type)
     {
-        if (type == typeof(void)) return;
+        if (ReferenceEquals(type, TypeVoid)) return;
+        var reuse = CanReuse;
+        if (reuse)
+        {
+            var primBit = PrimitiveBit(type);
+            if (primBit != 0 && (Volatile.Read(ref approvedPrimitives) & primBit) != 0) return;
+            if (approvals.TryGetValue(type, out var entry)
+                && (Volatile.Read(ref entry.Mask) & ReferenceBit) != 0)
+                return;
+        }
         if (type.IsGenericParameter) return;
         if (type.IsByRef || type.IsPointer || type.IsFunctionPointer || type.IsByRefLike ||
-            type == typeof(IntPtr) || type == typeof(UIntPtr) || type == typeof(TypedReference))
+            ReferenceEquals(type, TypeIntPtr) || ReferenceEquals(type, TypeUIntPtr) || ReferenceEquals(type, TypeTypedReference))
             throw Refuse("Byref, native and byref-like types are unsupported by this probe.");
         if (type.IsArray)
         {
             DemandType(type.GetElementType()!);
+            if (reuse && IsDataType(type))
+                RememberMember(type, declaringType: null, isStatic: false, ReferenceBit);
             return;
         }
-        if (IsApproved(type, ApiOperation.Reference)) return;
         Demand(Describe(type), ApiOperation.Reference);
         if (type.IsGenericType)
             foreach (var argument in type.GetGenericArguments()) DemandType(argument);
-        if (CanReuse && IsDataType(type)) Remember(type, ApiOperation.Reference);
+        if (reuse && IsDataType(type))
+        {
+            var primBit = PrimitiveBit(type);
+            if (primBit != 0) Interlocked.Or(ref approvedPrimitives, primBit);
+            RememberMember(type, declaringType: null, isStatic: false, ReferenceBit);
+        }
     }
 
     // Weak keys are the exact closed runtime members, never names or tokens. The table
     // lives only in this attachment. The bridge still checks origin and dispatch on every call.
-    private sealed class Approvals { internal int Mask; }
-    private readonly ConditionalWeakTable<MemberInfo, Approvals> approvals = new();
-    private bool CanReuse => sessionOwns is not null
-        && policy is IStableAuthorReflectionPolicy { EnableAuthorReflectionCache: true };
-
-    private bool IsApproved(MemberInfo member, ApiOperation operation) =>
-        CanReuse && approvals.TryGetValue(member, out var entry)
-        && (Volatile.Read(ref entry.Mask) & (1 << (int)operation)) != 0;
-
-    private void Remember(MemberInfo member, ApiOperation operation)
+    private sealed class Approvals(Type? declaringType, bool isStatic)
     {
-        if (CanReuse)
-            Interlocked.Or(ref approvals.GetValue(member, static _ => new Approvals()).Mask, 1 << (int)operation);
+        internal readonly Type? DeclaringType = declaringType;
+        internal readonly bool IsStatic = isStatic;
+        internal int Mask;
+    }
+    private readonly ConditionalWeakTable<MemberInfo, Approvals> approvals = new();
+    private bool CanReuse => stablePolicy is { EnableAuthorReflectionCache: true };
+
+    private bool IsApprovedBit(MemberInfo member, int bit) =>
+        CanReuse && approvals.TryGetValue(member, out var entry)
+        && (Volatile.Read(ref entry.Mask) & bit) != 0;
+
+    private void RememberMember(MemberInfo member, Type? declaringType, bool isStatic, int bit)
+    {
+        if (!CanReuse) return;
+        if (!approvals.TryGetValue(member, out var entry))
+            entry = approvals.GetValue(member, _ => new Approvals(declaringType, isStatic));
+        Interlocked.Or(ref entry.Mask, bit);
     }
 
     private bool IsAuthorDataCollectionConstructor(ConstructorInfo constructor)
@@ -278,12 +547,18 @@ sealed class ReflectionAccessProbe(IApiAccessPolicy policy)
             type.Assembly.IsDynamic || !sessionOwns(type.Assembly))
             return false;
         if (isStatic || member is ConstructorInfo && receiver is null) return true;
-        return receiver is not null && type.IsInstanceOfType(receiver) && sessionOwns(receiver.GetType().Assembly);
+        if (receiver is null) return false;
+        var receiverType = receiver.GetType();
+        if (ReferenceEquals(receiverType, type)) return true;
+        return type.IsInstanceOfType(receiver) && sessionOwns(receiverType.Assembly);
     }
 
     private bool IsDataType(Type type)
     {
-        if (type == typeof(void) || type == typeof(string) || type.IsPrimitive) return true;
+        if (ReferenceEquals(type, typeof(void)) || ReferenceEquals(type, typeof(string)) ||
+            (type.IsPrimitive && !ReferenceEquals(type, typeof(IntPtr)) && !ReferenceEquals(type, typeof(UIntPtr))) ||
+            ReferenceEquals(type, typeof(decimal)))
+            return true;
         if (type.IsArray) return IsDataType(type.GetElementType()!);
         if (type.Assembly.IsDynamic || typeof(Delegate).IsAssignableFrom(type)) return false;
         if (sessionOwns?.Invoke(type.Assembly) != true)
