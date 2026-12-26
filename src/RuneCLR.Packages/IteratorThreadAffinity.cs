@@ -28,16 +28,42 @@ internal static class IteratorThreadAffinity
 
     internal static HashSet<int> SafeGetterTokens(PEReader pe, MetadataReader metadata)
     {
+        // Fast metadata pre-check: collect only Environment::get_CurrentManagedThreadId MemberRef tokens
+        // and compiler-generated <>l__initialThreadId FieldDef tokens.
+        var threadIdTokens = new HashSet<int>();
+        foreach (var handle in metadata.MemberReferences)
+        {
+            var token = MetadataTokens.GetToken(handle);
+            if (IsThreadIdCall(metadata, token))
+                threadIdTokens.Add(token);
+        }
+        if (threadIdTokens.Count == 0) return [];
+
+        var initialFieldTokens = new HashSet<int>();
+        foreach (var handle in metadata.TypeDefinitions)
+        {
+            var type = metadata.GetTypeDefinition(handle);
+            if (IsCompilerGenerated(metadata, type) && FindField(metadata, type, InitialThreadIdField) is { } field)
+                initialFieldTokens.Add(MetadataTokens.GetToken(field));
+        }
+        if (initialFieldTokens.Count == 0) return [];
+
+        // Verify every body is decodable (fail-closed), but only materialize Instruction arrays
+        // for the tiny fraction of methods that actually reference threadIdTokens or initialFieldTokens.
         var bodies = new Dictionary<int, MethodBody>();
         var decodeFailed = false;
         foreach (var handle in metadata.MethodDefinitions)
         {
             var method = metadata.GetMethodDefinition(handle);
             if (method.RelativeVirtualAddress == 0) continue;
+            var status = ScanMethod(pe, method, threadIdTokens, initialFieldTokens, out var relevant);
+            if (!status) { decodeFailed = true; continue; }
+            if (!relevant) continue;
             var decoded = Decode(pe, method);
             if (decoded is null) { decodeFailed = true; continue; }
-            bodies[MetadataTokens.GetToken(handle)] = new MethodBody(method.GetDeclaringType(),
-                metadata.GetString(method.Name), MetadataTokens.GetToken(handle), decoded.Value);
+            var methodToken = MetadataTokens.GetToken(handle);
+            bodies[methodToken] = new MethodBody(method.GetDeclaringType(),
+                metadata.GetString(method.Name), methodToken, decoded.Value);
         }
 
         // An undecodable body could carry an unseen direct getter call. Stay fail-closed for the
@@ -49,8 +75,7 @@ internal static class IteratorThreadAffinity
             for (var i = 0; i < body.Instructions.Length; i++)
             {
                 var instruction = body.Instructions[i];
-                if (instruction.Token == 0) continue;
-                if (MetadataTokens.EntityHandle(instruction.Token).Kind != HandleKind.FieldDefinition) continue;
+                if (instruction.Token == 0 || !initialFieldTokens.Contains(instruction.Token)) continue;
                 if (!fieldUses.TryGetValue(instruction.Token, out var uses))
                     fieldUses[instruction.Token] = uses = [];
                 uses.Add(new FieldUse(body.Token, body.Type, body.Name, i, instruction.Code));
@@ -163,6 +188,46 @@ internal static class IteratorThreadAffinity
         return metadata.GetString(type.Namespace) == "System" && metadata.GetString(type.Name) == "Environment";
     }
 
+    private static bool ScanMethod(PEReader pe, MethodDefinition method, HashSet<int> threadIdTokens,
+        HashSet<int> initialFieldTokens, out bool relevant)
+    {
+        relevant = false;
+        var reader = pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader();
+        while (reader.RemainingBytes > 0)
+        {
+            ushort value = reader.ReadByte();
+            if (value == 0xfe)
+            {
+                if (reader.RemainingBytes == 0) return false;
+                value = (ushort)(0xfe00 | reader.ReadByte());
+            }
+            if (!GameplayCapabilityOpcodes.TryGet(value, out var opcode)) return false;
+            int size;
+            if (opcode.Operand == System.Reflection.Emit.OperandType.InlineSwitch)
+            {
+                if (reader.RemainingBytes < 4) return false;
+                var count = reader.ReadInt32();
+                if (count < 0 || count > reader.RemainingBytes / 4) return false;
+                reader.Offset += count * 4;
+                continue;
+            }
+            size = OperandSize(opcode.Operand);
+            if (size < 0 || size > reader.RemainingBytes) return false;
+            if (size == 4 && (opcode.Operand is System.Reflection.Emit.OperandType.InlineMethod or
+                System.Reflection.Emit.OperandType.InlineField or System.Reflection.Emit.OperandType.InlineTok))
+            {
+                var token = reader.ReadInt32();
+                if (threadIdTokens.Contains(token) || initialFieldTokens.Contains(token))
+                    relevant = true;
+            }
+            else if (size > 0)
+            {
+                reader.Offset += size;
+            }
+        }
+        return true;
+    }
+
     private static ImmutableArray<Instruction>? Decode(PEReader pe, MethodDefinition method)
     {
         if (method.RelativeVirtualAddress == 0) return null;
@@ -178,7 +243,7 @@ internal static class IteratorThreadAffinity
                 if (scan >= bytes.Length) return null;
                 value = (ushort)(0xfe00 | bytes[scan++]);
             }
-            if (!GameplayCapabilityOpcodes.ByValue.TryGetValue(value, out var opcode)) return null;
+            if (!GameplayCapabilityOpcodes.TryGet(value, out var opcode)) return null;
             var size = opcode.Operand == System.Reflection.Emit.OperandType.InlineSwitch
                 ? SwitchSize(bytes, scan) : OperandSize(opcode.Operand);
             if (size < 0 || size > bytes.Length - scan) return null;

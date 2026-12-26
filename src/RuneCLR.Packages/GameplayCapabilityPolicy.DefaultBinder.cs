@@ -51,6 +51,7 @@ public static partial class GameplayCapabilityPolicy
                 var method = metadata.GetMethodDefinition(handle);
                 if (method.RelativeVirtualAddress == 0) continue;
                 var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+                if (!ContainsLookupToken(body.GetILReader(), tokens)) continue;
                 var instructions = DecodeLookupInstructions(body.GetILBytes()!);
                 var uses = instructions.Where(i => i.Operand is OperandType.InlineMethod or OperandType.InlineTok
                     && tokens.Contains(i.Value)).ToArray();
@@ -124,6 +125,49 @@ public static partial class GameplayCapabilityPolicy
         private bool IsDefaultBinderSignature(MethodShape signature) =>
             signature.Header == 0 && signature.Arity == 0 && signature.Parameters.IsEmpty && IsRuntimeType(signature.Return, typeof(Binder));
 
+        private bool ContainsLookupToken(BlobReader reader, HashSet<int> tokens)
+        {
+            while (reader.RemainingBytes > 0)
+            {
+                ushort code = reader.ReadByte();
+                if (code == 0xfe && reader.RemainingBytes > 0) code = (ushort)(0xfe00 | reader.ReadByte());
+                if (!GameplayCapabilityOpcodes.TryGet(code, out var opcode))
+                    throw Invalid("Invalid IL while checking a default-binder call.");
+                if (opcode.Operand == OperandType.InlineSwitch)
+                {
+                    if (reader.RemainingBytes < 4)
+                        throw Invalid("Invalid IL while checking a default-binder call.");
+                    var count = reader.ReadInt32();
+                    if (count < 0 || count > reader.RemainingBytes / 4)
+                        throw Invalid("Invalid IL while checking a default-binder call.");
+                    reader.Offset += count * 4;
+                    continue;
+                }
+                var size = opcode.Operand switch
+                {
+                    OperandType.InlineNone => 0,
+                    OperandType.ShortInlineBrTarget or OperandType.ShortInlineI or OperandType.ShortInlineVar => 1,
+                    OperandType.InlineVar => 2,
+                    OperandType.InlineI8 or OperandType.InlineR => 8,
+                    OperandType.InlineBrTarget or OperandType.InlineField or OperandType.InlineI or OperandType.InlineMethod or
+                        OperandType.InlineSig or OperandType.InlineString or OperandType.InlineTok or OperandType.InlineType or OperandType.ShortInlineR => 4,
+                    _ => -1
+                };
+                if (size < 0 || size > reader.RemainingBytes)
+                    throw Invalid("Invalid IL while checking a default-binder call.");
+                if (size == 4 && opcode.Operand is OperandType.InlineMethod or OperandType.InlineTok)
+                {
+                    if (tokens.Contains(reader.ReadInt32()))
+                        return true;
+                }
+                else if (size > 0)
+                {
+                    reader.Offset += size;
+                }
+            }
+            return false;
+        }
+
         private List<LookupInstruction> DecodeLookupInstructions(byte[] bytes)
         {
             var result = new List<LookupInstruction>();
@@ -132,7 +176,7 @@ public static partial class GameplayCapabilityPolicy
                 var start = offset;
                 ushort code = bytes[offset++];
                 if (code == 0xfe && offset < bytes.Length) code = (ushort)(0xfe00 | bytes[offset++]);
-                if (!GameplayCapabilityOpcodes.ByValue.TryGetValue(code, out var opcode) ||
+                if (!GameplayCapabilityOpcodes.TryGet(code, out var opcode) ||
                     !TryInstructionSize(code, bytes, offset, out var size) || size > bytes.Length - offset)
                     throw Invalid("Invalid IL while checking a default-binder call.");
                 var value = size switch

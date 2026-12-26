@@ -10,6 +10,36 @@ internal static class GameplayCapabilityOpcodes
     internal static readonly System.Collections.Frozen.FrozenDictionary<ushort, (string Name, System.Reflection.Emit.OperandType Operand)> ByValue =
         System.Collections.Frozen.FrozenDictionary.ToFrozenDictionary(Table());
 
+    private static readonly (string Name, System.Reflection.Emit.OperandType Operand)[] SingleByte = BuildPage(0x0000);
+    private static readonly (string Name, System.Reflection.Emit.OperandType Operand)[] TwoByte = BuildPage(0xFE00);
+
+    private static (string Name, System.Reflection.Emit.OperandType Operand)[] BuildPage(ushort pageBase)
+    {
+        var page = new (string Name, System.Reflection.Emit.OperandType Operand)[256];
+        foreach (var pair in ByValue)
+        {
+            if ((pair.Key & 0xFF00) == pageBase)
+                page[pair.Key & 0xFF] = pair.Value;
+        }
+        return page;
+    }
+
+    internal static bool TryGet(ushort value, out (string Name, System.Reflection.Emit.OperandType Operand) opcode)
+    {
+        if (value < 256)
+        {
+            opcode = SingleByte[value];
+            return opcode.Name is not null;
+        }
+        if ((value & 0xFF00) == 0xFE00)
+        {
+            opcode = TwoByte[value & 0xFF];
+            return opcode.Name is not null;
+        }
+        opcode = default;
+        return false;
+    }
+
     private static System.Collections.Generic.Dictionary<ushort, (string Name, System.Reflection.Emit.OperandType Operand)> Table() => new()
     {
         [0x0000] = ("nop", System.Reflection.Emit.OperandType.InlineNone),

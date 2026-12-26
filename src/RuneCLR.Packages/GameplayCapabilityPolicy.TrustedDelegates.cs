@@ -86,8 +86,11 @@ public static partial class GameplayCapabilityPolicy
         private readonly Dictionary<TypeDefinitionHandle, Definition> ownedDelegates = new();
         private readonly HashSet<MethodDefinitionHandle> ownedDelegateConstructors = new();
         private readonly Func<AssemblyName, Assembly?>? resolveVerifiedRuntime;
-        private readonly Dictionary<string, Definition> runtimeDelegates = new(StringComparer.Ordinal);
-        private Decoder EvidenceDecoder => new(metadata, ownIdentity, signatureWork);
+        private readonly Dictionary<string, Definition?> runtimeDelegates = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Type?> verifiedRuntimeTypes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Assembly?> verifiedRuntimeAssemblies = new(StringComparer.Ordinal);
+        private readonly Decoder evidenceDecoder;
+        private Decoder EvidenceDecoder => evidenceDecoder;
 
         private ImmutableArray<Node> DecodeEvidenceLocals(StandaloneSignature signature)
         {
@@ -142,35 +145,89 @@ public static partial class GameplayCapabilityPolicy
             return true;
         }
 
+        private Assembly? ResolveVerifiedRuntimeCached(string assemblyIdentity)
+        {
+            if (verifiedRuntimeAssemblies.TryGetValue(assemblyIdentity, out var cached)) return cached;
+            var request = new AssemblyName(assemblyIdentity);
+            if (request.Version is null || string.IsNullOrEmpty(request.Name))
+            {
+                verifiedRuntimeAssemblies[assemblyIdentity] = null;
+                return null;
+            }
+            var assembly = resolveVerifiedRuntime!(request);
+            if (assembly is null || AssemblyLoadContext.GetLoadContext(assembly) != AssemblyLoadContext.Default)
+            {
+                verifiedRuntimeAssemblies[assemblyIdentity] = null;
+                return null;
+            }
+            var actual = assembly.GetName();
+            if (!StringComparer.Ordinal.Equals(request.Name, actual.Name) || actual.Version < request.Version || request.CultureName != actual.CultureName ||
+                !(actual.GetPublicKeyToken() ?? []).AsSpan().SequenceEqual(request.GetPublicKeyToken()))
+            {
+                verifiedRuntimeAssemblies[assemblyIdentity] = null;
+                return null;
+            }
+            verifiedRuntimeAssemblies[assemblyIdentity] = assembly;
+            return assembly;
+        }
+
+        private bool VerifyForwardedAssembly(Assembly target)
+        {
+            var fullName = target.FullName;
+            if (string.IsNullOrEmpty(fullName)) return false;
+            if (verifiedRuntimeAssemblies.TryGetValue(fullName, out var cached))
+                return ReferenceEquals(cached, target);
+            var resolved = resolveVerifiedRuntime!(target.GetName());
+            var ok = ReferenceEquals(resolved, target);
+            verifiedRuntimeAssemblies[fullName] = ok ? target : null;
+            return ok;
+        }
+
         private Type? VerifiedRuntimeType(Node node)
         {
             if (resolveVerifiedRuntime is null || node.Kind != NodeKind.Named ||
                 node.Name.IndexOfAny(['[', ']', ',', '&', '*', '\\']) >= 0) return null;
-            var request = new AssemblyName(node.Assembly);
-            if (request.Version is null || string.IsNullOrEmpty(request.Name)) return null;
-            var assembly = resolveVerifiedRuntime(request);
-            if (assembly is null || AssemblyLoadContext.GetLoadContext(assembly) != AssemblyLoadContext.Default) return null;
-            var actual = assembly.GetName();
-            if (request.Name != actual.Name || actual.Version < request.Version || request.CultureName != actual.CultureName ||
-                !(actual.GetPublicKeyToken() ?? []).AsSpan().SequenceEqual(request.GetPublicKeyToken())) return null;
+            var key = node.Assembly + "/" + node.Name;
+            if (verifiedRuntimeTypes.TryGetValue(key, out var cached)) return cached;
+            var assembly = ResolveVerifiedRuntimeCached(node.Assembly);
+            if (assembly is null)
+            {
+                verifiedRuntimeTypes[key] = null;
+                return null;
+            }
             var type = assembly.GetType(node.Name, throwOnError: false);
             if (type is not { IsVisible: true } || type.FullName != node.Name ||
-                AssemblyLoadContext.GetLoadContext(type.Assembly) != AssemblyLoadContext.Default) return null;
+                AssemblyLoadContext.GetLoadContext(type.Assembly) != AssemblyLoadContext.Default)
+            {
+                verifiedRuntimeTypes[key] = null;
+                return null;
+            }
             // A forwarded definition must be backed by the same verified binding contract too.
-            return type.Assembly == assembly || ReferenceEquals(resolveVerifiedRuntime(type.Assembly.GetName()), type.Assembly) ? type : null;
+            var verified = type.Assembly == assembly || VerifyForwardedAssembly(type.Assembly) ? type : null;
+            verifiedRuntimeTypes[key] = verified;
+            return verified;
         }
 
         private bool TryRuntimeDelegate(Node root, out Definition definition)
         {
             var key = root.Assembly + "/" + root.Name;
-            if (runtimeDelegates.TryGetValue(key, out definition!)) return true;
+            if (runtimeDelegates.TryGetValue(key, out var cached))
+            {
+                definition = cached!;
+                return cached is not null;
+            }
             var type = VerifiedRuntimeType(root);
-            if (type is null || !type.IsSealed || type.BaseType != typeof(MulticastDelegate)) return false;
+            if (type is null || !type.IsSealed || type.BaseType != typeof(MulticastDelegate))
+            {
+                runtimeDelegates[key] = null;
+                definition = null!;
+                return false;
+            }
             var constructor = new MethodShape(0x20, 0, new(NodeKind.Primitive, "System.Void", "", []),
                 [new(NodeKind.Primitive, "System.Object", "", []), new(NodeKind.Primitive, "System.IntPtr", "", [])]);
             definition = new(type.GetGenericArguments().Length,
                 ImmutableDictionary<string, MethodShape>.Empty.Add(".ctor", constructor).Add("Invoke", RuntimeInvoke(type)));
-            runtimeDelegates.Add(key, definition);
+            runtimeDelegates[key] = definition;
             return true;
         }
 
@@ -523,14 +580,8 @@ public static partial class GameplayCapabilityPolicy
 
         private bool ResolvesRuntimeType(string identity, Type definition)
         {
-            var requested = new AssemblyName(identity);
-            var assembly = resolveVerifiedRuntime!(requested);
-            if (assembly is null || AssemblyLoadContext.GetLoadContext(assembly) != AssemblyLoadContext.Default) return false;
-            var actual = assembly.GetName();
-            return StringComparer.Ordinal.Equals(requested.Name, actual.Name) &&
-                actual.Version >= requested.Version && requested.CultureName == actual.CultureName &&
-                (actual.GetPublicKeyToken() ?? []).AsSpan().SequenceEqual(requested.GetPublicKeyToken()) &&
-                assembly.GetType(definition.FullName!, throwOnError: false) == definition;
+            var assembly = ResolveVerifiedRuntimeCached(identity);
+            return assembly is not null && assembly.GetType(definition.FullName!, throwOnError: false) == definition;
         }
 
         private string TypeDifference(Node expected, Node actual)

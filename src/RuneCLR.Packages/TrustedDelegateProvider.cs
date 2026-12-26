@@ -62,7 +62,7 @@ public sealed class TrustedDelegateProvider
         var snapshot = providerImage.ToArray();
         try
         {
-            using var pe = new PEReader(ImmutableArray.CreateRange(snapshot));
+            using var pe = ManagedAssemblyInspector.OpenOwnedPEReader(snapshot);
             if (!pe.HasMetadata) throw Error("Provider has no managed metadata.");
             var reader = pe.GetMetadataReader(MetadataReaderOptions.None);
             if (!reader.IsAssembly) throw Error("Provider must be an assembly.");
@@ -135,7 +135,7 @@ public sealed class TrustedDelegateProvider
         // actual role, restrictions and content before publishing the author closure.
         if (!ManagedAssemblyInspector.TryReadIdentity(bytes, out _, out _))
             throw Error("Private delegate evidence requires a bounded managed assembly.");
-        using var pe = new PEReader(ImmutableArray.CreateRange(bytes));
+        using var pe = ManagedAssemblyInspector.OpenOwnedPEReader(bytes);
         var reader = pe.GetMetadataReader();
         var identity = Identity(reader);
         var decoder = new Decoder(reader, identity);
@@ -442,7 +442,25 @@ public sealed class TrustedDelegateProvider
     {
         private int depth;
         private int activeSpecificationBytes;
+        private string?[]? assemblyRefCache;
+        private string?[]? typeDefNameCache;
+        private Node?[]? typeRefCache;
         private static Node Leaf(NodeKind kind, string name, string assembly = "") => new(kind, name, assembly, []);
+
+        private string CachedReference(MetadataReader r, AssemblyReferenceHandle handle)
+        {
+            if (r != reader) return Reference(r, handle);
+            var row = MetadataTokens.GetRowNumber(handle);
+            assemblyRefCache ??= new string?[r.GetTableRowCount(TableIndex.AssemblyRef) + 1];
+            if ((uint)row < (uint)assemblyRefCache.Length)
+            {
+                if (assemblyRefCache[row] is { } cached) return cached;
+                var computed = Reference(r, handle);
+                assemblyRefCache[row] = computed;
+                return computed;
+            }
+            return Reference(r, handle);
+        }
         internal Node Type(EntityHandle handle)
         {
             if (++depth > 64) throw Error("Type nesting exceeds 64.");
@@ -483,28 +501,93 @@ public sealed class TrustedDelegateProvider
             return member.DecodeFieldSignature(this, null);
         }
 
-        public Node GetPrimitiveType(PrimitiveTypeCode code) => Leaf(NodeKind.Primitive, "System." + code);
+        private static readonly Node?[] PrimitiveNodes = BuildPrimitiveNodes();
+        private static Node?[] BuildPrimitiveNodes()
+        {
+            var table = new Node?[32];
+            foreach (var code in Enum.GetValues<PrimitiveTypeCode>())
+            {
+                var idx = (int)code;
+                if ((uint)idx < (uint)table.Length)
+                    table[idx] = Leaf(NodeKind.Primitive, "System." + code);
+            }
+            return table;
+        }
+        public Node GetPrimitiveType(PrimitiveTypeCode code)
+        {
+            var idx = (int)code;
+            return (uint)idx < (uint)PrimitiveNodes.Length && PrimitiveNodes[idx] is { } cached
+                ? cached : Leaf(NodeKind.Primitive, "System." + code);
+        }
         public Node GetTypeFromDefinition(MetadataReader r, TypeDefinitionHandle h, byte kind)
         {
-            var t = r.GetTypeDefinition(h);
-            var outer = t.GetDeclaringType();
-            var name = r.GetString(t.Name);
-            if (!outer.IsNil) name = Type(outer).Name + "+" + name;
-            else if (r.GetString(t.Namespace) is { Length: > 0 } ns) name = ns + "." + name;
+            string name;
+            if (r == reader)
+            {
+                var row = MetadataTokens.GetRowNumber(h);
+                typeDefNameCache ??= new string?[r.GetTableRowCount(TableIndex.TypeDef) + 1];
+                if ((uint)row < (uint)typeDefNameCache.Length && typeDefNameCache[row] is { } cachedName)
+                {
+                    name = cachedName;
+                }
+                else
+                {
+                    var t = r.GetTypeDefinition(h);
+                    var outer = t.GetDeclaringType();
+                    name = r.GetString(t.Name);
+                    if (!outer.IsNil) name = Type(outer).Name + "+" + name;
+                    else if (r.GetString(t.Namespace) is { Length: > 0 } ns) name = ns + "." + name;
+                    if ((uint)row < (uint)typeDefNameCache.Length) typeDefNameCache[row] = name;
+                }
+            }
+            else
+            {
+                var t = r.GetTypeDefinition(h);
+                var outer = t.GetDeclaringType();
+                name = r.GetString(t.Name);
+                if (!outer.IsNil) name = Type(outer).Name + "+" + name;
+                else if (r.GetString(t.Namespace) is { Length: > 0 } ns) name = ns + "." + name;
+            }
             return Leaf(NodeKind.Named, name, identity) with { SignatureKind = kind, DefinitionHandle = h };
         }
         public Node GetTypeFromReference(MetadataReader r, TypeReferenceHandle h, byte kind)
         {
-            var t = r.GetTypeReference(h);
-            var name = r.GetString(t.Name);
-            if (t.ResolutionScope.Kind == HandleKind.TypeReference)
+            if (r == reader)
             {
-                var outer = Type(t.ResolutionScope);
-                return Leaf(NodeKind.Named, outer.Name + "+" + name, outer.Assembly) with { SignatureKind = kind };
+                var row = MetadataTokens.GetRowNumber(h);
+                typeRefCache ??= new Node?[r.GetTableRowCount(TableIndex.TypeRef) + 1];
+                if ((uint)row < (uint)typeRefCache.Length && typeRefCache[row] is { } cached)
+                    return kind == 0 ? cached : cached with { SignatureKind = kind };
+                var t = r.GetTypeReference(h);
+                var name = r.GetString(t.Name);
+                Node node;
+                if (t.ResolutionScope.Kind == HandleKind.TypeReference)
+                {
+                    var outer = Type(t.ResolutionScope);
+                    node = Leaf(NodeKind.Named, outer.Name + "+" + name, outer.Assembly);
+                }
+                else if (t.ResolutionScope.Kind == HandleKind.AssemblyReference)
+                {
+                    if (r.GetString(t.Namespace) is { Length: > 0 } ns) name = ns + "." + name;
+                    node = Leaf(NodeKind.Named, name, CachedReference(r, (AssemblyReferenceHandle)t.ResolutionScope));
+                }
+                else throw Error("Type reference requires assembly scope.");
+                if ((uint)row < (uint)typeRefCache.Length) typeRefCache[row] = node;
+                return kind == 0 ? node : node with { SignatureKind = kind };
             }
-            if (t.ResolutionScope.Kind != HandleKind.AssemblyReference) throw Error("Type reference requires assembly scope.");
-            if (r.GetString(t.Namespace) is { Length: > 0 } ns) name = ns + "." + name;
-            return Leaf(NodeKind.Named, name, Reference(r, (AssemblyReferenceHandle)t.ResolutionScope)) with { SignatureKind = kind };
+            else
+            {
+                var t = r.GetTypeReference(h);
+                var name = r.GetString(t.Name);
+                if (t.ResolutionScope.Kind == HandleKind.TypeReference)
+                {
+                    var outer = Type(t.ResolutionScope);
+                    return Leaf(NodeKind.Named, outer.Name + "+" + name, outer.Assembly) with { SignatureKind = kind };
+                }
+                if (t.ResolutionScope.Kind != HandleKind.AssemblyReference) throw Error("Type reference requires assembly scope.");
+                if (r.GetString(t.Namespace) is { Length: > 0 } ns) name = ns + "." + name;
+                return Leaf(NodeKind.Named, name, Reference(r, (AssemblyReferenceHandle)t.ResolutionScope)) with { SignatureKind = kind };
+            }
         }
         public Node GetTypeFromSpecification(MetadataReader r, object? context, TypeSpecificationHandle h, byte kind)
         {

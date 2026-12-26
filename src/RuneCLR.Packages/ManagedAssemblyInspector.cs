@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
+using System.Runtime.InteropServices;
 
 namespace RuneCLR.Packages;
 
@@ -13,6 +14,14 @@ public sealed record ManagedAssemblyInfo(string AssemblyName, string SimpleName,
 public static class ManagedAssemblyInspector
 {
     public const int MaximumImageBytes = 32 * 1024 * 1024;
+
+    /// <summary>Opens a PEReader over an already-owned byte[] without copying twice.
+    /// Falls back to a single copy when the ReadOnlyMemory is a slice or non-array memory.</summary>
+    internal static PEReader OpenOwnedPEReader(ReadOnlyMemory<byte> image) =>
+        MemoryMarshal.TryGetArray(image, out var segment) && segment.Array is { } array
+            && segment.Offset == 0 && segment.Count == array.Length
+            ? new PEReader(ImmutableCollectionsMarshal.AsImmutableArray(array))
+            : new PEReader(ImmutableCollectionsMarshal.AsImmutableArray(image.ToArray()));
 
     private static ManagedAssemblyInfo ReadDefinition(MetadataReader metadata)
     {
@@ -47,7 +56,7 @@ public static class ManagedAssemblyInspector
         try
         {
             if (image.IsEmpty || image.Length > MaximumImageBytes) return false;
-            using var pe = new PEReader(ImmutableArray.CreateRange(image.ToArray()));
+            using var pe = OpenOwnedPEReader(image);
             if (!pe.HasMetadata) return false;
             var metadata = pe.GetMetadataReader(MetadataReaderOptions.None);
             if (!metadata.IsAssembly) return false;
@@ -88,7 +97,7 @@ public static class ManagedAssemblyInspector
             throw Invalid($"Provide a nonempty managed assembly no larger than {MaximumImageBytes} bytes.");
         try
         {
-            using var pe = new PEReader(ImmutableArray.CreateRange(image.ToArray()));
+            using var pe = OpenOwnedPEReader(image);
             ValidateImage(pe, image.Length, allowPInvoke);
             var metadata = pe.GetMetadataReader(MetadataReaderOptions.None);
             if (!metadata.IsAssembly)
@@ -224,8 +233,8 @@ public static class ManagedAssemblyInspector
             if (method.RelativeVirtualAddress <= 0)
                 throw Invalid($"Managed method '{name}' token 0x{MetadataTokens.GetToken(handle):X8} is missing its IL body.");
             var body = pe.GetMethodBody(method.RelativeVirtualAddress);
-            var code = body.GetILBytes();
-            if (code is null || code.Length == 0 ||
+            var codeLength = body.GetILReader().Length;
+            if (codeLength == 0 ||
                 pe.GetSectionData(method.RelativeVirtualAddress).Length < body.Size)
                 throw Invalid($"Method '{name}' token 0x{MetadataTokens.GetToken(handle):X8} has an empty or out-of-bounds IL body.");
             if (!body.LocalSignature.IsNil)
@@ -237,11 +246,11 @@ public static class ManagedAssemblyInspector
             foreach (var region in body.ExceptionRegions)
             {
                 if (region.TryOffset < 0 || region.TryLength <= 0 ||
-                    (long)region.TryOffset + region.TryLength > code.Length ||
+                    (long)region.TryOffset + region.TryLength > codeLength ||
                     region.HandlerOffset < 0 || region.HandlerLength <= 0 ||
-                    (long)region.HandlerOffset + region.HandlerLength > code.Length ||
+                    (long)region.HandlerOffset + region.HandlerLength > codeLength ||
                     (region.Kind == ExceptionRegionKind.Filter &&
-                        (region.FilterOffset < 0 || region.FilterOffset >= code.Length)))
+                        (region.FilterOffset < 0 || region.FilterOffset >= codeLength)))
                     throw Invalid($"Method '{name}' token 0x{MetadataTokens.GetToken(handle):X8} has an exception region outside its IL body.");
                 if (region.Kind == ExceptionRegionKind.Catch)
                     ValidateTypeHandle(metadata, region.CatchType, name);

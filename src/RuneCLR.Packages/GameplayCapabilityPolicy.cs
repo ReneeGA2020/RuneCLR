@@ -56,7 +56,7 @@ public static partial class GameplayCapabilityPolicy
             throw Invalid("Provide a nonempty assembly within the managed-IL image limit.");
         try
         {
-            using var pe = new PEReader(ImmutableArray.CreateRange(image.ToArray()));
+            using var pe = ManagedAssemblyInspector.OpenOwnedPEReader(image);
             var reader = pe.GetMetadataReader(MetadataReaderOptions.None);
             new Inspection(reader, pe, privateAssemblyIdentities, contractAssemblyIdentity, hostInterface, allowedMethods, apiPolicy,
                 allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction, trustedDelegateProviders, resolveVerifiedRuntime,
@@ -184,6 +184,15 @@ public static partial class GameplayCapabilityPolicy
         private int depth;
         private int activeSpecificationBytes;
         private readonly BoundedSignature.WorkBudget signatureWork = new();
+        private readonly string?[] assemblyReferenceIdentities;
+        private readonly string?[] definitionTypeNames;
+        private readonly int[] definitionTypeDepths;
+        private readonly Shape?[] resolvedTypeDefinitions;
+        private readonly (Shape Shape, int NestingDepth)?[] resolvedTypeReferences;
+        private readonly HashSet<string> validatedAssemblies = new(StringComparer.Ordinal);
+        private readonly HashSet<int> reusableBranchTargets = new();
+        private int[] reusableInstructionStartMarks = [];
+        private int instructionStartMarkEpoch;
 
         private void CheckEncodedSignature(BlobHandle handle, SignatureKind? kind) =>
             BoundedSignature.Check(metadata, handle, kind, budget: signatureWork);
@@ -202,6 +211,12 @@ public static partial class GameplayCapabilityPolicy
         {
             this.metadata = metadata;
             this.pe = pe;
+            assemblyReferenceIdentities = new string?[metadata.GetTableRowCount(TableIndex.AssemblyRef) + 1];
+            var typeDefCount = metadata.GetTableRowCount(TableIndex.TypeDef) + 1;
+            definitionTypeNames = new string?[typeDefCount];
+            definitionTypeDepths = new int[typeDefCount];
+            resolvedTypeDefinitions = new Shape?[typeDefCount];
+            resolvedTypeReferences = new (Shape Shape, int NestingDepth)?[metadata.GetTableRowCount(TableIndex.TypeRef) + 1];
             var definition = metadata.GetAssemblyDefinition();
             var ownName = new AssemblyName
             {
@@ -212,6 +227,7 @@ public static partial class GameplayCapabilityPolicy
             if (publicKey.Length > 0) ownName.SetPublicKey(publicKey);
             else ownName.SetPublicKeyToken([]);
             ownIdentity = ownName.FullName!;
+            evidenceDecoder = new(metadata, ownIdentity, signatureWork);
             this.trustedDelegateProviders = trustedDelegateProviders;
             this.privateDelegateDefinitions = privateDelegateDefinitions;
             this.privateConsumerImages = privateConsumerImages;
@@ -378,8 +394,16 @@ public static partial class GameplayCapabilityPolicy
                         decodingModuleIdentity = false;
                     }
                     CheckSignature(signature);
-                    methodShape = new(signature.ReturnType.SignatureName,
-                        signature.ParameterTypes.Select(type => type.SignatureName).ToImmutableArray(),
+                    ImmutableArray<string> paramNames;
+                    var paramCount = signature.ParameterTypes.Length;
+                    if (paramCount == 0) paramNames = ImmutableArray<string>.Empty;
+                    else
+                    {
+                        var builder = ImmutableArray.CreateBuilder<string>(paramCount);
+                        for (int i = 0; i < paramCount; i++) builder.Add(signature.ParameterTypes[i].SignatureName);
+                        paramNames = builder.MoveToImmutable();
+                    }
+                    methodShape = new(signature.ReturnType.SignatureName, paramNames,
                         signature.GenericParameterCount, signature.Header.IsInstance);
                 }
                 else
@@ -454,6 +478,9 @@ public static partial class GameplayCapabilityPolicy
 
         private string ReferenceIdentity(AssemblyReferenceHandle handle)
         {
+            var row = MetadataTokens.GetRowNumber(handle);
+            if ((uint)row < (uint)assemblyReferenceIdentities.Length && assemblyReferenceIdentities[row] is { } cached)
+                return cached;
             var reference = metadata.GetAssemblyReference(handle);
             var identity = new AssemblyName
             {
@@ -464,7 +491,10 @@ public static partial class GameplayCapabilityPolicy
             var key = metadata.GetBlobBytes(reference.PublicKeyOrToken);
             if ((reference.Flags & AssemblyFlags.PublicKey) != 0) identity.SetPublicKey(key);
             else identity.SetPublicKeyToken(key);
-            return identity.FullName!;
+            var full = identity.FullName!;
+            if ((uint)row < (uint)assemblyReferenceIdentities.Length)
+                assemblyReferenceIdentities[row] = full;
+            return full;
         }
 
         private bool IsEnvironmentReadV1(MemberReference member, string name)
@@ -484,7 +514,9 @@ public static partial class GameplayCapabilityPolicy
 
         private void ValidateAssembly(string full)
         {
+            if (validatedAssemblies.Contains(full)) return;
             Demand(new(full, ApiTargetKind.Assembly));
+            validatedAssemblies.Add(full);
         }
 
         private void Demand(ApiTarget target)
@@ -614,15 +646,31 @@ public static partial class GameplayCapabilityPolicy
 
         private Shape ResolveTypeReference(MetadataReader reader, TypeReferenceHandle handle, bool inline = false, bool moduleIdentity = false)
         {
+            var canCache = reader == metadata && !inline && !moduleIdentity && !decodingModuleIdentity
+                && !provenBinderSignatureTypes.Contains(handle);
+            var row = canCache ? MetadataTokens.GetRowNumber(handle) : 0;
+            if (canCache && (uint)row < (uint)resolvedTypeReferences.Length && resolvedTypeReferences[row] is { } cached)
+            {
+                if (depth + cached.NestingDepth > 64) throw Invalid("Type nesting exceeds the profile limit.");
+                return cached.Shape;
+            }
             if (++depth > 64) throw Invalid("Type nesting exceeds the profile limit.");
             try
             {
                 var type = reader.GetTypeReference(handle);
                 var name = Identifier(type.Name);
                 string identity;
+                int nestingDepth = 1;
                 if (type.ResolutionScope.Kind == HandleKind.TypeReference)
                 {
-                    var outer = ResolveTypeReference(reader, (TypeReferenceHandle)type.ResolutionScope);
+                    var outerHandle = (TypeReferenceHandle)type.ResolutionScope;
+                    var outer = ResolveTypeReference(reader, outerHandle);
+                    var outerRow = reader == metadata ? MetadataTokens.GetRowNumber(outerHandle) : 0;
+                    if (reader == metadata && (uint)outerRow < (uint)resolvedTypeReferences.Length
+                        && resolvedTypeReferences[outerRow] is { } outerCached)
+                        nestingDepth = outerCached.NestingDepth + 1;
+                    else
+                        nestingDepth = 2;
                     if (outer.Name.Length + name.Length + 1 > 1_024)
                         throw Invalid("Qualified type names cannot exceed 1024 characters.");
                     name = outer.Name + "+" + name;
@@ -644,31 +692,63 @@ public static partial class GameplayCapabilityPolicy
                     IsProvenInlineArrayAccess = inline,
                     IsProvenOwnModuleIdentityRead = (moduleIdentity || decodingModuleIdentity) && provenModuleIdentityTypes.Contains(handle)
                 });
-                return new(name, identity, privateIdentities.Contains(identity));
+                var shape = new Shape(name, identity, privateIdentities.Contains(identity));
+                if (canCache && (uint)row < (uint)resolvedTypeReferences.Length)
+                    resolvedTypeReferences[row] = (shape, nestingDepth);
+                return shape;
             }
             finally { depth--; }
         }
 
         public Shape GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind)
         {
-            var name = DefinitionTypeName(handle, 0);
-            Demand(new(ownIdentity, ApiTargetKind.Type, name));
-            return new(name, ownIdentity, true);
+            if (reader == metadata)
+            {
+                var row = MetadataTokens.GetRowNumber(handle);
+                if ((uint)row < (uint)resolvedTypeDefinitions.Length && resolvedTypeDefinitions[row] is { } cached)
+                    return cached;
+                var name = DefinitionTypeName(handle, 0);
+                Demand(new(ownIdentity, ApiTargetKind.Type, name));
+                var shape = new Shape(name, ownIdentity, true);
+                if ((uint)row < (uint)resolvedTypeDefinitions.Length)
+                    resolvedTypeDefinitions[row] = shape;
+                return shape;
+            }
+            var otherName = DefinitionTypeName(handle, 0);
+            Demand(new(ownIdentity, ApiTargetKind.Type, otherName));
+            return new(otherName, ownIdentity, true);
         }
 
         private string DefinitionTypeName(TypeDefinitionHandle handle, int nesting)
         {
             if (nesting > 64) throw Invalid("Type nesting exceeds the profile limit.");
+            var row = MetadataTokens.GetRowNumber(handle);
+            if ((uint)row < (uint)definitionTypeNames.Length && definitionTypeNames[row] is { } cached)
+            {
+                if (nesting + definitionTypeDepths[row] > 64) throw Invalid("Type nesting exceeds the profile limit.");
+                return cached;
+            }
             var type = metadata.GetTypeDefinition(handle);
             var name = Identifier(type.Name);
             var parent = type.GetDeclaringType();
-            if (!parent.IsNil) name = DefinitionTypeName(parent, nesting + 1) + "+" + name;
+            int depthFromHere = 0;
+            if (!parent.IsNil)
+            {
+                name = DefinitionTypeName(parent, nesting + 1) + "+" + name;
+                var parentRow = MetadataTokens.GetRowNumber(parent);
+                depthFromHere = (uint)parentRow < (uint)definitionTypeDepths.Length ? definitionTypeDepths[parentRow] + 1 : 1;
+            }
             else
             {
                 var ns = Identifier(type.Namespace);
                 if (ns.Length > 0) name = ns + "." + name;
             }
             if (name.Length > 1024) throw Invalid("Qualified type names cannot exceed 1024 characters.");
+            if ((uint)row < (uint)definitionTypeNames.Length)
+            {
+                definitionTypeNames[row] = name;
+                definitionTypeDepths[row] = depthFromHere;
+            }
             return name;
         }
 
@@ -707,14 +787,33 @@ public static partial class GameplayCapabilityPolicy
             return signature.DecodeLocalSignature(this, null);
         }
 
-        public Shape GetPrimitiveType(PrimitiveTypeCode code) => code switch
+        private static readonly Shape IntPtrDelegateShape = new("IntPtr", "primitive", false, "System.IntPtr");
+        private static readonly Shape?[] PrimitiveShapes = BuildPrimitiveShapes();
+
+        private static Shape?[] BuildPrimitiveShapes()
         {
-            PrimitiveTypeCode.IntPtr when decodingDelegateConstructor =>
-                new("IntPtr", "primitive", false, "System.IntPtr"),
-            PrimitiveTypeCode.IntPtr or PrimitiveTypeCode.UIntPtr or PrimitiveTypeCode.TypedReference =>
-                throw Invalid($"Unsafe/native signature type '{code}' is unsupported."),
-            _ => new(code.ToString(), "primitive", false, "System." + code)
-        };
+            var table = new Shape?[32];
+            foreach (var code in Enum.GetValues<PrimitiveTypeCode>())
+            {
+                if (code is PrimitiveTypeCode.IntPtr or PrimitiveTypeCode.UIntPtr or PrimitiveTypeCode.TypedReference) continue;
+                var idx = (int)code;
+                if ((uint)idx < (uint)table.Length)
+                    table[idx] = new(code.ToString(), "primitive", false, "System." + code);
+            }
+            return table;
+        }
+
+        public Shape GetPrimitiveType(PrimitiveTypeCode code)
+        {
+            if (code == PrimitiveTypeCode.IntPtr && decodingDelegateConstructor)
+                return IntPtrDelegateShape;
+            if (code is PrimitiveTypeCode.IntPtr or PrimitiveTypeCode.UIntPtr or PrimitiveTypeCode.TypedReference)
+                throw Invalid($"Unsafe/native signature type '{code}' is unsupported.");
+            var idx = (int)code;
+            if ((uint)idx < (uint)PrimitiveShapes.Length && PrimitiveShapes[idx] is { } cached)
+                return cached;
+            return new(code.ToString(), "primitive", false, "System." + code);
+        }
         public Shape GetArrayType(Shape elementType, ArrayShape shape) => shape.Rank is >= 1 and <= 32
             ? elementType with { EncodedName = elementType.SignatureName + "[" + new string(',', shape.Rank - 1) + "]", IsByRef = false }
             : throw Invalid("Array rank exceeds the managed array limit.");
@@ -852,7 +951,7 @@ public static partial class GameplayCapabilityPolicy
         private bool TryInstructionSize(ushort value, byte[] bytes, int operandOffset, out int size)
         {
             size = 0;
-            if (!GameplayCapabilityOpcodes.ByValue.TryGetValue(value, out var opcode)) return false;
+            if (!GameplayCapabilityOpcodes.TryGet(value, out var opcode)) return false;
             size = opcode.Operand switch
             {
                 OperandType.InlineNone => 0,
@@ -871,15 +970,24 @@ public static partial class GameplayCapabilityPolicy
             ImmutableArray<Shape> locals, MethodDefinitionHandle caller)
         {
             // Pass 1: collect branch/switch targets so a newobj can never be reached by a jump.
-            var branchTargets = new HashSet<int>();
-            var instructionStarts = new HashSet<int>();
+            var branchTargets = reusableBranchTargets;
+            branchTargets.Clear();
+            if (reusableInstructionStartMarks.Length < bytes.Length)
+                reusableInstructionStartMarks = new int[Math.Max(bytes.Length, Math.Max(256, reusableInstructionStartMarks.Length * 2))];
+            if (++instructionStartMarkEpoch == int.MaxValue)
+            {
+                Array.Clear(reusableInstructionStartMarks);
+                instructionStartMarkEpoch = 1;
+            }
+            var markEpoch = instructionStartMarkEpoch;
+            var startMarks = reusableInstructionStartMarks;
             var hasStackAllocation = false;
             {
                 var scan = 0;
                 while (scan < bytes.Length)
                 {
                     var at = scan;
-                    instructionStarts.Add(at);
+                    startMarks[at] = markEpoch;
                     ushort value = bytes[scan++];
                     if (value == 0xfe)
                     {
@@ -887,9 +995,20 @@ public static partial class GameplayCapabilityPolicy
                         value = (ushort)(0xfe00 | bytes[scan++]);
                     }
                     hasStackAllocation |= value == 0xfe0f;
-                    if (!GameplayCapabilityOpcodes.ByValue.ContainsKey(value))
+                    if (!GameplayCapabilityOpcodes.TryGet(value, out var pass1Opcode))
                         throw Invalid($"Unknown IL opcode 0x{value:X4} at IL offset {at}.");
-                    if (!TryInstructionSize(value, bytes, scan, out var step) || step < 0)
+                    var step = pass1Opcode.Operand switch
+                    {
+                        OperandType.InlineNone => 0,
+                        OperandType.ShortInlineBrTarget or OperandType.ShortInlineI or OperandType.ShortInlineVar => 1,
+                        OperandType.InlineVar => 2,
+                        OperandType.InlineI8 or OperandType.InlineR => 8,
+                        OperandType.InlineSwitch => SwitchSize(bytes, scan),
+                        OperandType.InlineBrTarget or OperandType.InlineField or OperandType.InlineI or OperandType.InlineMethod or
+                            OperandType.InlineSig or OperandType.InlineString or OperandType.InlineTok or OperandType.InlineType or OperandType.ShortInlineR => 4,
+                        _ => -1
+                    };
+                    if (step < 0)
                         throw Invalid($"Unsupported IL operand encoding at IL offset {at}.");
                     if (step > bytes.Length - scan)
                         throw Invalid($"Truncated IL operand at IL offset {scan}.");
@@ -907,10 +1026,13 @@ public static partial class GameplayCapabilityPolicy
                     }
                     scan += step;
                 }
-                foreach (var target in branchTargets)
+                if (branchTargets.Count != 0)
                 {
-                    if (target < 0 || target >= bytes.Length || !instructionStarts.Contains(target))
-                        throw Invalid($"Branch/switch target {target} is not a valid instruction start.");
+                    foreach (var target in branchTargets)
+                    {
+                        if (target < 0 || target >= bytes.Length || startMarks[target] != markEpoch)
+                            throw Invalid($"Branch/switch target {target} is not a valid instruction start.");
+                    }
                 }
             }
             var offset = 0;
@@ -930,7 +1052,7 @@ public static partial class GameplayCapabilityPolicy
                     if (offset == bytes.Length) throw Invalid($"Truncated IL opcode at IL offset {start}.");
                     value = (ushort)(0xfe00 | bytes[offset++]);
                 }
-                if (!GameplayCapabilityOpcodes.ByValue.TryGetValue(value, out var opcode)) throw Invalid($"Unknown IL opcode at IL offset {start}.");
+                if (!GameplayCapabilityOpcodes.TryGet(value, out var opcode)) throw Invalid($"Unknown IL opcode at IL offset {start}.");
                 // Values checked against the checked-in catalog; no reflection at runtime.
                 if (value == 0x0029 /* calli */ || value == 0x0027 /* jmp */ ||
                     value == 0x00D0 /* ldtoken */ && !allowReflectionTypeTokens || value == 0x00C6 /* mkrefany */ ||
