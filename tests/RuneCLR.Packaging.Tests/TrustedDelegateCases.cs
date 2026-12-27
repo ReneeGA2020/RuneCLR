@@ -705,12 +705,16 @@ internal static class TrustedDelegateCases
             Compile("FixedValueStackSpansCase",
                 template.Replace("BEFORE_LOOP", before).Replace("IN_LOOP", inside), references);
 
-        bool supported = OperatingSystem.IsAndroid()
+        bool supported = OperatingSystem.IsAndroid() || OperatingSystem.IsIOS()
             ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
               System.Runtime.InteropServices.Architecture.Arm64
-            : (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
-              System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
-              System.Runtime.InteropServices.Architecture.X64;
+            : OperatingSystem.IsMacOS()
+                ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture is
+                  System.Runtime.InteropServices.Architecture.Arm64 or
+                  System.Runtime.InteropServices.Architecture.X64
+                : (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
+                  System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
+                  System.Runtime.InteropServices.Architecture.X64;
         var valid = Make("Span<Sample> values = stackalloc Sample[2];");
         if (supported)
             Validate(valid, Resolve);

@@ -13,10 +13,12 @@ public static partial class GameplayCapabilityPolicy
     private sealed partial class Inspection
     {
         private static readonly bool s_verifiedValueStackAbi =
-            OperatingSystem.IsAndroid()
+            OperatingSystem.IsAndroid() || OperatingSystem.IsIOS()
                 ? RuntimeInformation.ProcessArchitecture == Architecture.Arm64
-                : (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
-                  RuntimeInformation.ProcessArchitecture == Architecture.X64;
+                : OperatingSystem.IsMacOS()
+                    ? RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.X64
+                    : (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
+                      RuntimeInformation.ProcessArchitecture == Architecture.X64;
         private readonly Dictionary<int, StackValue> verifiedValueSpanConstructors = [];
         private readonly Dictionary<int, Node> verifiedValueSpanItems = [];
         private readonly Dictionary<int, Node> verifiedValueSpanLengths = [];

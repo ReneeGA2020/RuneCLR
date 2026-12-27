@@ -330,10 +330,13 @@ internal static class ExternalHostAdmissionCases
         Reject("OverBudgetClamp", "public static int F(int n) { Span<int> a = stackalloc int[Math.Clamp(n, 0, 2000)]; return a.Length; }", "budget");
         Reject("BranchInIntInit", "public static int F(int x, int y) { Span<int> a = stackalloc int[] { x, y > 0 ? x : 0 }; return a[1]; }", "initializer");
 
-        bool verifiedAbi = OperatingSystem.IsAndroid()
+        bool verifiedAbi = OperatingSystem.IsAndroid() || OperatingSystem.IsIOS()
             ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
-            : (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
-              System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64;
+            : OperatingSystem.IsMacOS()
+                ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture is
+                    System.Runtime.InteropServices.Architecture.Arm64 or System.Runtime.InteropServices.Architecture.X64
+                : (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
+                  System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64;
         if (verifiedAbi)
         {
             var withTryFinally = Compile("ValueStackWithTryFinally", """
