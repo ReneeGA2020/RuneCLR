@@ -84,6 +84,7 @@ internal static partial class ReflectionPolicyTests
             ExerciseHostAllowedMethods();
             ExerciseHostPolicy();
             ExerciseGenericHostContract();
+            ExerciseSharedArrayPoolUnload();
             Console.WriteLine($"REFLECTION_POLICY_PRIVATE_TESTS PASS cases={passed}");
             return 0;
         }

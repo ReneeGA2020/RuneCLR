@@ -31,6 +31,12 @@ var tests = new List<(string Name, Action Run)>
 RuntimeTestSettings.ExecutionPolicy = args.Contains("--require-interpreter", StringComparer.Ordinal)
     ? MapExecutionPolicy.RequireInterpreter : MapExecutionPolicy.Default;
 args = args.Where(argument => argument != "--require-interpreter").ToArray();
+if (args.Length == 1 && args[0] == "--shared-array-pool-probe")
+{
+    if (RuntimeTestSettings.ExecutionPolicy != MapExecutionPolicy.Default)
+        throw new ArgumentException("SharedArrayPool probes use ordinary collectible contexts; do not pass --require-interpreter.");
+    return SharedArrayPoolUnloadTests.Probe();
+}
 if (args.Length is 2 or 3 && args[0] == "--serialization-probe")
 {
     if (RuntimeTestSettings.ExecutionPolicy != MapExecutionPolicy.Default)
@@ -43,6 +49,7 @@ tests.AddRange(HostContractPolicyTests.Cases());
 tests.AddRange(CallbackDeadlineTests.Cases());
 tests.AddRange(ReflectionPolicyTests.Cases());
 tests.AddRange(SerializationOwnershipTests.Cases());
+tests.AddRange(SharedArrayPoolUnloadTests.Cases());
 
 if (args.Length == 2 && args[0] == "--late-map")
 {
@@ -51,7 +58,7 @@ if (args.Length == 2 && args[0] == "--late-map")
 }
 else if (args.Length != 0)
 {
-    Console.Error.WriteLine("Usage: RuneCLR.Runtime.Tests [--late-map <manifest>] [--require-interpreter] | --serialization-probe <mode> [pair|array|list|nest]");
+    Console.Error.WriteLine("Usage: RuneCLR.Runtime.Tests [--late-map <manifest>] [--require-interpreter] | --serialization-probe <mode> [pair|array|list|nest] | --shared-array-pool-probe");
     return 2;
 }
 
