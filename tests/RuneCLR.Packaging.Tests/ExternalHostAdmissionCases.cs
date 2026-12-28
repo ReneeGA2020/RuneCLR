@@ -251,7 +251,8 @@ internal static class ExternalHostAdmissionCases
             AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(
                 a => string.Equals(a.FullName, name.FullName, StringComparison.Ordinal))
             ?? (string.Equals(name.FullName, vectors.FullName, StringComparison.Ordinal) ? vectors : null)
-            ?? (name.Name is "System.Runtime" or "System.Private.CoreLib" ? core : null);
+            ?? (string.Equals(name.FullName, typeof(System.Drawing.RectangleF).Assembly.FullName, StringComparison.Ordinal) ? typeof(System.Drawing.RectangleF).Assembly : null)
+            ?? (name.Name == "System.Private.CoreLib" ? core : name.Name?.StartsWith("System.", StringComparison.Ordinal) == true ? Assembly.Load(name) : null);
 
         void Admit(byte[] bytes) => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
             bytes, [], Contract, AllowAll, [], allowReflectionTypeTokens: true, allowSessionAssemblyNames: false,
@@ -456,6 +457,247 @@ internal static class ExternalHostAdmissionCases
             }
             """);
         Check.Throws<InvalidDataException>(() => Admit(privateReadonlyArrayTooBig));
+
+        // Static readonly array fields initialized in .cctor (both stelem.ref and InitializeArray).
+        var staticReadonlyArrayOk = Compile("StaticReadonlyArrayOk", """
+            using System;
+            namespace Author;
+            public static class Tables
+            {
+                private static readonly string[] QualityColumns = ["white", "green", "blue", "purple", "orange"];
+                public static readonly int[] AffixKinds = [1, 2, 3, 4, 5, 6, 7, 8];
+                public static int Roll(bool high)
+                {
+                    Span<double> weights = stackalloc double[QualityColumns.Length];
+                    Span<int> candidates = stackalloc int[AffixKinds.Length];
+                    int half = high ? 13 : 4;
+                    Span<float> sweep = stackalloc float[2 * half + 1];
+                    return weights.Length + candidates.Length + sweep.Length;
+                }
+            }
+            """);
+        Admit(staticReadonlyArrayOk);
+
+        // Mutable static array (not readonly) must still be rejected.
+        var mutableStaticArray = Compile("MutableStaticArray", """
+            using System;
+            namespace Author;
+            public static class Tables
+            {
+                public static int[] Mutable = [1, 2, 3, 4];
+                public static int Roll()
+                {
+                    Span<int> buf = stackalloc int[Mutable.Length];
+                    return buf.Length;
+                }
+            }
+            """);
+        Check.Throws<InvalidDataException>(() => Admit(mutableStaticArray));
+
+        // Multi-dimensional array of standard delegate must not crash delegate collection.
+        var multiDimDelegateArray = Compile("MultiDimDelegateArray", """
+            using System;
+            namespace Author;
+            public static class Grid
+            {
+                public static Action[,] Create() => new Action[2, 2];
+            }
+            """);
+        Admit(multiDimDelegateArray);
+
+        // Verified value stack span: ternary index, ternary value with conv.r4,
+        // runtime value method call, and non-escaping same-assembly helper.
+        var valueSpanPatternsOk = ReadonlyLengthCases.Compile("ValueSpanPatternsOk", """
+            using System;
+            using System.Numerics;
+            namespace Author;
+            public struct DropPlan { public int Id; public float Weight; }
+            public static class ValueSpanPatterns
+            {
+                public static int Run(bool alt)
+                {
+                    Span<DropPlan> drops = stackalloc DropPlan[8];
+                    drops[0] = default;
+                    int n = alt ? 3 : 2;
+                    Fill(drops, n);
+                    int sum = Read(drops, n);
+                    Span<Vector2> pts = stackalloc Vector2[4];
+                    for (int i = 0; i < pts.Length; i++)
+                        pts[i] = i > 0 ? Vector2.Normalize(new Vector2(i / 3f, 1f)) : Vector2.Zero;
+                    int idx = alt ? 0 : 1;
+                    float lenSq = pts[idx < 0 ? 0 : idx].LengthSquared();
+                    return sum + (lenSq > 0 ? 1 : 0);
+                }
+                private static void Fill(Span<DropPlan> dst, int count)
+                {
+                    for (int i = 0; i < count; i++) dst[i] = new DropPlan { Id = i, Weight = i * 1.5f };
+                }
+                private static int Read(ReadOnlySpan<DropPlan> src, int count)
+                {
+                    int total = 0;
+                    for (int i = 0; i < count; i++) total += src[i].Id;
+                    return total;
+                }
+            }
+            """);
+        GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(valueSpanPatternsOk, [], Contract, AllowAll, [], true, false, name => name.Name?.StartsWith("System.", StringComparison.Ordinal) == true ? Assembly.Load(name) : null);
+
+        // Escaping value stack span via a Span-returning callee must still be rejected.
+        var valueSpanEscape = Compile("ValueSpanEscape", """
+            using System;
+            namespace Author;
+            public struct DropPlan { public int Id; }
+            public static class Escape
+            {
+                public static int Bad()
+                {
+                    Span<DropPlan> drops = stackalloc DropPlan[4];
+                    var leaked = Forward(drops);
+                    return leaked.Length;
+                }
+                private static Span<DropPlan> Forward(Span<DropPlan> s) => s;
+            }
+            """);
+        Check.Throws<InvalidDataException>(() => Admit(valueSpanEscape));
+
+        // Roslyn InlineArray collection expression with indexed ToString() and Nullable<OwnedStruct>.
+        var tupleSliceOk = ReadonlyLengthCases.Compile("TupleSliceOk", """
+            using System;
+            namespace Author;
+            public struct Vertex { public float X; public float Y; public Vertex(float x, float y) { X = x; Y = y; } }
+            public static class TupleAndSlice
+            {
+                public static float Run(float left, float right)
+                {
+                    ReadOnlySpan<(float, float, float, float)> cols = stackalloc (float, float, float, float)[]
+                    {
+                        (0f, left, left, 1f),
+                        (left - 1f, 1f, left + 2f, 2f),
+                        (left, right, right - left, 3f),
+                    };
+                    float sum = cols.Length;
+                    foreach (var c in cols) sum += c.Item1 + c.Item4;
+
+                    Span<Vertex> verts = stackalloc Vertex[8];
+                    verts.Clear();
+                    verts[0] = new Vertex(sum, 1f);
+                    var sub = verts.Slice(0, 2);
+                    return sub[0].X;
+                }
+            }
+            """);
+        GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(tupleSliceOk, [], Contract, AllowAll, [], true, false,
+            name => name.Name?.StartsWith("System.", StringComparison.Ordinal) == true ? Assembly.Load(name) : null);
+
+        var sliceEscapeBad = ReadonlyLengthCases.Compile("SliceEscapeBad", """
+            using System;
+            namespace Author;
+            public struct Vertex { public float X; public float Y; public Vertex(float x, float y) { X = x; Y = y; } }
+            public static class BadSlice
+            {
+                public static float Run()
+                {
+                    Span<Vertex> verts = stackalloc Vertex[4];
+                    verts[0] = new Vertex(1f, 2f);
+                    return Leak(verts.Slice(0, 2))[0].X;
+                }
+                private static Span<Vertex> Leak(Span<Vertex> s) => s;
+            }
+            """);
+        Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(sliceEscapeBad, [], Contract, AllowAll, [], true, false,
+            name => name.Name?.StartsWith("System.", StringComparison.Ordinal) == true ? Assembly.Load(name) : null));
+
+        var inlinePatternsOk = Compile("InlinePatternsOk", """
+            using System;
+            namespace Author;
+            public readonly struct GearPiece { public int Element { get; init; } }
+            public static class InlinePatterns
+            {
+                public static string Run(GearPiece? armor, GearPiece? jewel, int weapon)
+                {
+                    ReadOnlySpan<int> elems = [armor?.Element ?? -1, jewel?.Element ?? -1, weapon];
+                    string s = "";
+                    for (int i = 0; i < elems.Length; i++)
+                        s += elems[i].ToString();
+                    return s;
+                }
+            }
+            """);
+        void AdmitWith(byte[] bytes, IApiAccessPolicy policy) => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            bytes, [], Contract, policy, [], allowReflectionTypeTokens: true, allowSessionAssemblyNames: false,
+            resolveVerifiedRuntime: Resolve);
+
+        AdmitWith(inlinePatternsOk, new ProvenInlineOnlyPolicy());
+
+        // [GeneratedRegex] AppContext.GetData("REGEX_DEFAULT_MATCH_TIMEOUT") proof (positive & negative).
+        var regexTimeoutOk = Compile("RegexTimeoutOk", """
+            using System;
+            namespace Author;
+            public static class RegexHelper
+            {
+                public static object? Read() => AppContext.GetData("REGEX_DEFAULT_MATCH_TIMEOUT");
+            }
+            """);
+        AdmitWith(regexTimeoutOk, new ProvenCompilerApiPolicy());
+
+        var regexTimeoutBad = Compile("RegexTimeoutBad", """
+            using System;
+            namespace Author;
+            public static class RegexHelper
+            {
+                public static object? Read() => AppContext.GetData("APP_CONTEXT_BASE_DIRECTORY");
+            }
+            """);
+        Check.Throws<InvalidDataException>(() => AdmitWith(regexTimeoutBad, new ProvenCompilerApiPolicy()));
+
+        // Own-assembly AssemblyMetadataAttribute read proof (positive & negative).
+        var ownMetaOk = Compile("OwnMetaOk", """
+            using System.Reflection;
+            namespace Author;
+            public static class VersionInfo
+            {
+                public static int Count()
+                {
+                    int n = 0;
+                    foreach (var _ in typeof(VersionInfo).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()) n++;
+                    return n;
+                }
+            }
+            """);
+        AdmitWith(ownMetaOk, new ProvenCompilerApiPolicy());
+
+        var foreignMetaBad = Compile("ForeignMetaBad", """
+            using System.Reflection;
+            namespace Author;
+            public static class VersionInfo
+            {
+                public static int Count()
+                {
+                    int n = 0;
+                    foreach (var _ in typeof(object).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()) n++;
+                    return n;
+                }
+            }
+            """);
+        Check.Throws<InvalidDataException>(() => AdmitWith(foreignMetaBad, new ProvenCompilerApiPolicy()));
+    }
+
+    private sealed class ProvenInlineOnlyPolicy : IApiAccessPolicy
+    {
+        public ApiDecision Evaluate(ApiTarget target, ApiOperation operation) =>
+            target.TypeName is "System.Runtime.CompilerServices.Unsafe" or "System.Runtime.InteropServices.MemoryMarshal"
+                ? (target.IsProvenInlineArrayAccess ? ApiDecision.Allow : ApiDecision.Deny("unproven inline"))
+                : ApiDecision.Allow;
+    }
+
+    private sealed class ProvenCompilerApiPolicy : IApiAccessPolicy
+    {
+        public ApiDecision Evaluate(ApiTarget target, ApiOperation operation) =>
+            target.TypeName == "System.AppContext"
+                ? (target.IsProvenGeneratedRegexTimeoutRead ? ApiDecision.Allow : ApiDecision.Deny("unproven appcontext"))
+                : target.TypeName == "System.Reflection.CustomAttributeExtensions"
+                ? (target.IsProvenOwnAssemblyMetadataRead ? ApiDecision.Allow : ApiDecision.Deny("unproven metadata"))
+                : ApiDecision.Allow;
     }
 
     private static void WideMethods()

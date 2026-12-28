@@ -722,8 +722,13 @@ public static partial class GameplayCapabilityPolicy
                     if (j != i + 2 || !IsInlineItem(member, m, writable) || ++j >= ops.Count) return false;
                     if (!ConsumeInlineRead(ops[j], element) && !ReadSpilledItem(ref j, element))
                     {
-                        if (!writable || !ConsumeInlineStore(ops, ref j, element, locals, arguments, targets)) return false;
-                        j--;
+                        if (ConsumeInlineFormatting(ops, ref j, element))
+                            j--;
+                        else
+                        {
+                            if (!writable || !ConsumeInlineStore(ops, ref j, element, locals, arguments, targets)) return false;
+                            j--;
+                        }
                     }
                 }
                 if (!Protect(i, j)) return false;

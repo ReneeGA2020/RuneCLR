@@ -78,36 +78,72 @@ public static partial class GameplayCapabilityPolicy
                         regions.Any(r => op.Offset >= (r.Kind == ExceptionRegionKind.Filter ? r.FilterOffset : r.HandlerOffset)
                             && op.Offset < r.HandlerOffset + r.HandlerLength))
                         throw Invalid("Repeated or handler localloc is unsupported.");
-                    if (instructions[i - 3].Name != "conv.u" || i + 3 >= instructions.Count ||
-                        instructions[i + 2].Name != "newobj" ||
-                        (!verifiedValueSpanConstructors.TryGetValue(instructions[i + 2].Value, out var destination) ||
-                         !SameStackValue(destination.Type, element.Type)) ||
-                        instructions[i + 3].Name is not ("stloc" or "stloc.s" or "stloc.0" or "stloc.1" or "stloc.2" or "stloc.3"))
+                    if (instructions[i - 3].Name != "conv.u")
                         throw Invalid("Unproven verified value stack span construction.");
                     int firstChecked = i - 4;
                     bool fixedExtent = TryGetInteger(instructions[firstChecked], out int size);
+                    int lenIndex = i + 1;
+                    if (fixedExtent && i + 1 < instructions.Count && instructions[i + 1].Name == "dup")
+                    {
+                        var callerSig = EvidenceDecoder.Method(method.Signature);
+                        var callerArgs = (callerSig.Header & 0x20) == 0 ? callerSig.Parameters :
+                            callerSig.Parameters.Insert(0, EvidenceDecoder.Type(method.GetDeclaringType()) with { SignatureKind = (byte)SignatureTypeKind.Class });
+                        if (!TryValueStackWrites(instructions, i + 1, size, element, blocks,
+                            body.LocalSignature.IsNil ? [] : DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature)),
+                            callerArgs, out lenIndex))
+                            throw Invalid("Unproven verified value stack span construction.");
+                    }
+                    int newobjIndex = lenIndex + 1;
+                    int stlocIndex = lenIndex + 2;
+                    bool hasImplicitReadOnly = false;
+                    if (newobjIndex + 2 < instructions.Count && instructions[newobjIndex].Name == "newobj" &&
+                        instructions[newobjIndex + 1].Name == "call" &&
+                        MetadataTokens.EntityHandle(instructions[newobjIndex + 1].Value) is { Kind: HandleKind.MemberReference } impHandle)
+                    {
+                        var impMember = metadata.GetMemberReference((MemberReferenceHandle)impHandle);
+                        if (impMember.GetKind() == MemberReferenceKind.Method &&
+                            metadata.StringComparer.Equals(impMember.Name, "op_Implicit") &&
+                            SpanOf(EvidenceDecoder.Type(impMember.Parent), element.Type, writable: true))
+                        {
+                            var impSig = EvidenceDecoder.Method(impMember.Signature).Substitute([element.Type]);
+                            if (impSig.Header == 0 && impSig.Arity == 0 && impSig.Parameters.Length == 1 &&
+                                SpanOf(impSig.Parameters[0], element.Type, writable: true) &&
+                                SpanOf(impSig.Return, element.Type, writable: false))
+                            {
+                                hasImplicitReadOnly = true;
+                                stlocIndex = newobjIndex + 2;
+                            }
+                        }
+                    }
+                    if (stlocIndex >= instructions.Count ||
+                        instructions[newobjIndex].Name != "newobj" ||
+                        (!verifiedValueSpanConstructors.TryGetValue(instructions[newobjIndex].Value, out var destination) ||
+                         !SameStackValue(destination.Type, element.Type)) ||
+                        instructions[stlocIndex].Name is not ("stloc" or "stloc.s" or "stloc.0" or "stloc.1" or "stloc.2" or "stloc.3"))
+                        throw Invalid("Unproven verified value stack span construction.");
                     if (fixedExtent
-                        ? !TryGetInteger(instructions[i + 1], out int verifiedLength) || verifiedLength != size
+                        ? !TryGetInteger(instructions[lenIndex], out int verifiedLength) || verifiedLength != size
                         : !TryBoundValueSpanLength(instructions, i, blocks, locals, EvidenceDecoder.Method(method.Signature),
                             out size, out firstChecked) && !TryReadonlyLength(instructions, i, blocks, locals, caller, out size, out firstChecked) &&
-                            !TryPrivateSpanLength(instructions, i, blocks, locals, caller, out size, out firstChecked))
+                            !TryPrivateSpanLength(instructions, i, blocks, locals, caller, out size, out firstChecked) &&
+                            !TryStaticReadonlyValueSpanLength(instructions, i, locals, out size, out firstChecked))
                         throw Invalid("Unproven verified value stack span length.");
                     if (size < 0 || size > remaining / element.Layout.Size)
                         throw Invalid("Stack allocation exceeds the method byte budget.");
-                    int local = Slot(instructions[i + 3], "stloc");
+                    int local = Slot(instructions[stlocIndex], "stloc");
                     spanLocals ??= VerifiedSpanLocals(body);
                     if (!spanLocals.TryGetValue(local, out var localType) || !SameStackValue(localType, element.Type))
                         throw Invalid("A verified value stack span requires an exact local destination.");
-                    for (int k = firstChecked + 1; k <= i + 3; k++)
+                    for (int k = firstChecked + 1; k <= stlocIndex; k++)
                         if (blocks.Contains(instructions[k].Offset))
                             throw Invalid("Control flow enters a verified stack span construction.");
                     int charged = AlignValue(size * element.Layout.Size, StackAllocationAlignment);
                     if (charged > remaining) throw Invalid("Stack allocation exceeds the method byte budget.");
                     remaining -= charged;
                     proof.Add(op.Offset);
-                    proof.Add(instructions[i + 2].Offset);
-                    verifiedConstructors.Add(instructions[i + 2].Offset);
-                    i += 2;
+                    proof.Add(instructions[newobjIndex].Offset);
+                    verifiedConstructors.Add(instructions[hasImplicitReadOnly ? newobjIndex + 1 : newobjIndex].Offset);
+                    i = stlocIndex;
                     continue;
                 }
                 if (loops.Any(l => l.Start <= op.Offset && op.Offset <= l.End) ||
@@ -164,6 +200,18 @@ public static partial class GameplayCapabilityPolicy
                         // construction proves a constant bounded array length.
                         first -= 3;
                     }
+                    else if (TryStaticReadonlyArrayLength(instructions, first, out max))
+                    {
+                        // Static init-only array field whose declaring type's .cctor initializes it
+                        // to a constant bounded array length (CLR enforces static initonly immutability).
+                        first -= 2;
+                    }
+                    else if (TryConstantLocalAffineBound(instructions, first, locals, out max, out int consumedOps))
+                    {
+                        // Local int32 only ever assigned nonnegative integer constants (e.g. `cond ? 4 : 13`),
+                        // optionally scaled/offset by nonnegative constants (`2 * half + 1`).
+                        first -= consumedOps;
+                    }
                     else if (!TryGetInteger(instructions[first], out max)) throw Invalid("Unbounded localloc length.");
                 }
                 if (max < 0 || max > remaining / scale) throw Invalid("Stack allocation exceeds the method byte budget.");
@@ -186,7 +234,7 @@ public static partial class GameplayCapabilityPolicy
                 i = next + 1;
             }
             if (verifiedConstructors.Count != 0)
-                ProveValueSpanLocalUses(instructions, locals, blocks, verifiedConstructors, spanLocals!,
+                ProveValueSpanLocalUses(instructions, bytes, regions, locals, blocks, verifiedConstructors, spanLocals!,
                     DecodeEvidenceLocals(metadata.GetStandaloneSignature(body.LocalSignature)),
                     EvidenceDecoder.Method(method.Signature), method.GetDeclaringType());
             return proof;
@@ -284,6 +332,239 @@ public static partial class GameplayCapabilityPolicy
         }
 
         private readonly Dictionary<FieldDefinitionHandle, int?> privateReadonlyArrayBounds = [];
+        private readonly Dictionary<FieldDefinitionHandle, int?> staticReadonlyArrayBounds = [];
+
+        private static bool TryConstantLocalAffineBound(List<LookupInstruction> ops, int index,
+            ImmutableArray<Shape> locals, out int max, out int consumed)
+        {
+            max = 0; consumed = 0;
+            // Direct constant-bounded local: `ldloc X`
+            if (Slot(ops[index], "ldloc") is >= 0 and var directSlot &&
+                TryProveConstantIntLocalMax(ops, directSlot, locals, out int directMax))
+            {
+                max = directMax; consumed = 0;
+                return true;
+            }
+            // Affine: `ldc A; ldloc X; mul; ldc B; add` or `ldloc X; ldc A; mul; ldc B; add`
+            int pos = index;
+            int addend = 0;
+            if (pos >= 2 && ops[pos].Name == "add" && TryGetInteger(ops[pos - 1], out int b) && b >= 0)
+            {
+                addend = b;
+                pos -= 2;
+            }
+            int mult = 1;
+            int locSlot = -1;
+            if (pos >= 2 && ops[pos].Name == "mul")
+            {
+                if (TryGetInteger(ops[pos - 2], out int a1) && a1 >= 0 && Slot(ops[pos - 1], "ldloc") is >= 0 and var s1)
+                { mult = a1; locSlot = s1; pos -= 2; }
+                else if (TryGetInteger(ops[pos - 1], out int a2) && a2 >= 0 && Slot(ops[pos - 2], "ldloc") is >= 0 and var s2)
+                { mult = a2; locSlot = s2; pos -= 2; }
+            }
+            else if (pos < index && Slot(ops[pos], "ldloc") is >= 0 and var s0)
+            {
+                locSlot = s0;
+            }
+            if (locSlot < 0 || !TryProveConstantIntLocalMax(ops, locSlot, locals, out int localMax))
+                return false;
+            long total = (long)mult * localMax + addend;
+            if (total < 0 || total > 4096) return false;
+            max = (int)total;
+            consumed = index - pos;
+            return true;
+        }
+
+        private static bool TryProveConstantIntLocalMax(List<LookupInstruction> ops, int slot,
+            ImmutableArray<Shape> locals, out int max)
+        {
+            max = 0;
+            if ((uint)slot >= locals.Length || locals[slot].SignatureName != "System.Int32") return false;
+            bool assigned = false;
+            for (int i = 0; i < ops.Count; i++)
+            {
+                var op = ops[i];
+                if (Slot(op, "ldloca") == slot) return false;
+                if (Slot(op, "stloc") != slot) continue;
+                // Handle both direct `ldc.i4 K; stloc slot` and ternary diamond `(ldc.i4 K1; br.s join; ldc.i4 K2; join: stloc slot)`.
+                if (i >= 1 && TryGetInteger(ops[i - 1], out int directVal) && directVal >= 0)
+                {
+                    int localMax = directVal;
+                    // Also check any unconditional branch jumping directly to `stloc slot`!
+                    for (int j = 0; j < ops.Count; j++)
+                    {
+                        if (ops[j].Name is ("br" or "br.s") && ops[j].End + ops[j].Value == op.Offset)
+                        {
+                            if (j < 1 || !TryGetInteger(ops[j - 1], out int armVal) || armVal < 0) return false;
+                            localMax = Math.Max(localMax, armVal);
+                        }
+                        else if (ops[j].Operand is OperandType.InlineBrTarget or OperandType.ShortInlineBrTarget &&
+                            ops[j].End + ops[j].Value == op.Offset)
+                        {
+                            return false;
+                        }
+                    }
+                    max = Math.Max(max, localMax);
+                    assigned = true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return assigned;
+        }
+
+                private bool TryStaticReadonlyValueSpanLength(List<LookupInstruction> ops, int alloc,
+            ImmutableArray<Shape> locals, out int maximum, out int first)
+        {
+            maximum = 0;
+            first = alloc - 4;
+            int slot = Slot(ops[alloc - 4], "ldloc");
+            if (slot < 0 || (uint)slot >= locals.Length || locals[slot].SignatureName != "System.Int32" ||
+                alloc < 8 || Slot(ops[alloc - 5], "stloc") != slot || Slot(ops[alloc + 1], "ldloc") != slot)
+                return false;
+            int convIndex = alloc - 6;
+            if (!TryStaticReadonlyArrayLength(ops, convIndex, out maximum)) return false;
+            first = convIndex - 2;
+            return true;
+        }
+
+        private bool TryStaticReadonlyArrayLength(List<LookupInstruction> ops, int index, out int max)
+        {
+            max = 0;
+            if (index < 2 || ops[index].Name != "conv.i4" || ops[index - 1].Name != "ldlen" ||
+                ops[index - 2].Name != "ldsfld") return false;
+            if (MetadataTokens.EntityHandle(ops[index - 2].Value) is not { Kind: HandleKind.FieldDefinition } fh) return false;
+            var fieldHandle = (FieldDefinitionHandle)fh;
+            if (!staticReadonlyArrayBounds.TryGetValue(fieldHandle, out var cached))
+            {
+                cached = ProveStaticReadonlyArrayFieldBound(fieldHandle);
+                staticReadonlyArrayBounds[fieldHandle] = cached;
+            }
+            if (cached is null) return false;
+            max = cached.Value;
+            return true;
+        }
+
+        private int? ProveStaticReadonlyArrayFieldBound(FieldDefinitionHandle fieldHandle)
+        {
+            const int maxArrayBound = 4096;
+            var field = metadata.GetFieldDefinition(fieldHandle);
+            if ((field.Attributes & (FieldAttributes.Static | FieldAttributes.InitOnly)) !=
+                (FieldAttributes.Static | FieldAttributes.InitOnly))
+                return null;
+            var ownerHandle = field.GetDeclaringType();
+            var owner = metadata.GetTypeDefinition(ownerHandle);
+            if (owner.GetGenericParameters().Count != 0) return null;
+            if (field.DecodeSignature(EvidenceDecoder, null).Kind != NodeKind.SzArray) return null;
+
+            MethodDefinitionHandle cctorHandle = default;
+            foreach (var mh in owner.GetMethods())
+            {
+                var m = metadata.GetMethodDefinition(mh);
+                if (!metadata.StringComparer.Equals(m.Name, ".cctor")) continue;
+                if (m.RelativeVirtualAddress == 0) return null;
+                cctorHandle = mh;
+                break;
+            }
+            if (cctorHandle.IsNil) return null;
+
+            int fieldToken = MetadataTokens.GetToken(fieldHandle);
+            int maxBound = 0;
+            bool sawWrite = false;
+
+            foreach (var mh in metadata.MethodDefinitions)
+            {
+                var m = metadata.GetMethodDefinition(mh);
+                if (m.RelativeVirtualAddress == 0) continue;
+                var body = pe.GetMethodBody(m.RelativeVirtualAddress);
+                var il = body.GetILBytes()!;
+                signatureWork.Charge(il.Length);
+                var ops = DecodeLookupInstructions(il);
+                HashSet<int>? entries = null;
+                bool isOwnerCctor = mh == cctorHandle;
+                for (int i = 0; i < ops.Count; i++)
+                {
+                    var op = ops[i];
+                    if (op.Operand is not (OperandType.InlineField or OperandType.InlineTok) || op.Value != fieldToken)
+                        continue;
+                    if (op.Name == "ldsfld") continue;
+                    if (op.Name != "stsfld" || !isOwnerCctor) return null;
+                    entries ??= CollectBranchTargets(ops, il, body.ExceptionRegions);
+                    int? bound = ProveCctorStaticArrayStore(ops, i, entries, maxArrayBound);
+                    if (bound is null) return null;
+                    maxBound = Math.Max(maxBound, bound.Value);
+                    sawWrite = true;
+                }
+            }
+            return sawWrite ? maxBound : null;
+        }
+
+        private int? ProveCctorStaticArrayStore(List<LookupInstruction> ops, int storeIndex,
+            HashSet<int> entries, int maxArrayBound)
+        {
+            if (storeIndex < 2) return null;
+            // Case 1: direct `ldc.i4 N; newarr T; stsfld F`
+            if (ops[storeIndex - 1].Name == "newarr" && TryGetInteger(ops[storeIndex - 2], out int directLen) &&
+                directLen >= 0 && directLen <= maxArrayBound &&
+                !entries.Contains(ops[storeIndex - 1].Offset) && !entries.Contains(ops[storeIndex].Offset))
+                return directLen;
+
+            // Case 2: `ldc.i4 N; newarr T; dup; ldtoken <RVA>; call RuntimeHelpers::InitializeArray; stsfld F`
+            if (storeIndex >= 5 && ops[storeIndex - 1].Name == "call" && ops[storeIndex - 2].Name == "ldtoken" &&
+                ops[storeIndex - 3].Name == "dup" && ops[storeIndex - 4].Name == "newarr" &&
+                TryGetInteger(ops[storeIndex - 5], out int rvaLen) && rvaLen >= 0 && rvaLen <= maxArrayBound &&
+                MetadataTokens.EntityHandle(ops[storeIndex - 1].Value) is { Kind: HandleKind.MemberReference } initRef &&
+                metadata.GetMemberReference((MemberReferenceHandle)initRef) is var initMember &&
+                metadata.StringComparer.Equals(initMember.Name, "InitializeArray") &&
+                IsRuntimeType(initMember.Parent, typeof(System.Runtime.CompilerServices.RuntimeHelpers)))
+            {
+                for (int k = storeIndex - 4; k <= storeIndex; k++)
+                    if (entries.Contains(ops[k].Offset)) return null;
+                return rvaLen;
+            }
+
+            // Case 3: `ldloc V; stsfld F` where every store to V is `ldc.i4 N; newarr T; stloc V`
+            if (Slot(ops[storeIndex - 1], "ldloc") is >= 0 and var locSlot && !entries.Contains(ops[storeIndex].Offset))
+                return ProveConstantNewarrLocalBound(ops, locSlot, entries, maxArrayBound);
+
+            // Case 4: `ldc.i4 N; newarr T; (dup; ldc.i4 idx; <value>; stelem.*)+; stsfld F`
+            // Walk back across element stores to find the matching `ldc.i4 N; newarr T`.
+            int pos = storeIndex - 1;
+            int stores = 0;
+            while (pos >= 2 && stores < maxArrayBound)
+            {
+                var cur = ops[pos];
+                if (cur.Name is not ("stelem.ref" or "stelem.i1" or "stelem.i2" or "stelem.i4" or "stelem.i8"
+                    or "stelem.r4" or "stelem.r8" or "stelem.i" or "stelem"))
+                    break;
+                // Find the preceding `dup; ldc.i4 k` for this element initializer (bounded scan, no branches).
+                int dupIndex = -1;
+                for (int scan = pos - 1; scan >= Math.Max(0, pos - 32); scan--)
+                {
+                    if (entries.Contains(ops[scan].Offset)) return null;
+                    if (ops[scan].Operand is OperandType.InlineBrTarget or OperandType.ShortInlineBrTarget or OperandType.InlineSwitch)
+                        return null;
+                    if (ops[scan].Name == "dup" && scan + 1 < pos && TryGetInteger(ops[scan + 1], out _))
+                    {
+                        dupIndex = scan;
+                        break;
+                    }
+                }
+                if (dupIndex < 0) return null;
+                stores++;
+                pos = dupIndex - 1;
+            }
+            if (stores > 0 && pos >= 1 && ops[pos].Name == "newarr" && TryGetInteger(ops[pos - 1], out int elemLen) &&
+                elemLen >= 0 && elemLen <= maxArrayBound)
+            {
+                for (int k = pos; k <= storeIndex; k++)
+                    if (entries.Contains(ops[k].Offset)) return null;
+                return elemLen;
+            }
+            return null;
+        }
 
         private bool TryPrivateReadonlyArrayLength(List<LookupInstruction> ops, int index, MethodDefinitionHandle caller, out int max)
         {
@@ -581,8 +862,22 @@ public static partial class GameplayCapabilityPolicy
                 {
                     if (!IsAllowedScalarInitRhsOp(ops[end++])) return false;
                 }
-                if (end == ops.Count || !ConsumeInlineStore(ops, ref i, element, locals, arguments, []) || i != end + 1)
+                if (end == ops.Count) return false;
+                int rhsStart = i;
+                if (ConsumeInlineStore(ops, ref i, element, locals, arguments, []) && i == end + 1)
+                {
+                    // Proven via strict inline value model.
+                }
+                else if (VerifyForwardValueRegion(ops, rhsStart, end, expectedFinalDepth: 1))
+                {
+                    // Proven via exact stack-depth simulation: RHS never touches the void* address
+                    // underneath and leaves exactly 1 scalar value for the matched stind.* store.
+                    i = end + 1;
+                }
+                else
+                {
                     return false;
+                }
             }
             if (i + 1 >= ops.Count || ops[i + 1].Name != "newobj" ||
                 !scalarSpanConstructors.TryGetValue(ops[i + 1].Value, out var spanCode) ||
@@ -593,11 +888,16 @@ public static partial class GameplayCapabilityPolicy
         }
 
         private static bool IsAllowedScalarInitRhsOp(LookupInstruction op) =>
-            op.Name is "ldc.i4.m1" or "ldc.i8" or "ldc.r4" or "ldc.r8" or
-                "add" or "sub" or "mul" or "div" or "rem" or "and" or "or" or "xor" or "neg" or "not" or
+            op.Name is "ldc.i4.m1" or "ldc.i8" or "ldc.r4" or "ldc.r8" or "ldnull" or "ldstr" or
+                "add" or "sub" or "mul" or "div" or "rem" or "and" or "or" or "xor" or "shl" or "shr" or "shr.un" or "neg" or "not" or
                 "conv.i1" or "conv.u1" or "conv.i2" or "conv.u2" or "conv.i4" or "conv.u4" or
-                "conv.i8" or "conv.u8" or "conv.r4" or "conv.r8" or
-                "call" or "callvirt" or "ldfld" or "ldsfld" or "ldloca" or "ldloca.s" or "ldarga" or "ldarga.s" ||
+                "conv.i8" or "conv.u8" or "conv.r4" or "conv.r8" or "conv.r.un" or
+                "ldind.i1" or "ldind.u1" or "ldind.i2" or "ldind.u2" or "ldind.i4" or "ldind.u4" or
+                "ldind.i8" or "ldind.r4" or "ldind.r8" or "ldind.ref" or
+                "ldelem" or "ldelem.ref" or "ldelem.i1" or "ldelem.u1" or "ldelem.i2" or "ldelem.u2" or
+                "ldelem.i4" or "ldelem.u4" or "ldelem.i8" or "ldelem.r4" or "ldelem.r8" or "ldlen" or "ldobj" or
+                "call" or "callvirt" or "newobj" or "ldfld" or "ldflda" or "ldsfld" or
+                "ldloca" or "ldloca.s" or "ldarga" or "ldarga.s" ||
             TryGetInteger(op, out _) || Slot(op, "ldloc") >= 0 || Slot(op, "ldarg") >= 0;
 
         private void CheckStackWrites(List<LookupInstruction> ops, ref int next, int extent,

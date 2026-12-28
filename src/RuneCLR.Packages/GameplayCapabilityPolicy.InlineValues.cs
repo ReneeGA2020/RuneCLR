@@ -124,7 +124,8 @@ public static partial class GameplayCapabilityPolicy
         }
 
         private bool IsInlineNullable(Node type) => type is { Kind: NodeKind.Generic, Children: [var root, var item] } &&
-            IsRuntimeType(root, typeof(Nullable<>)) && (InlineNumber(item) is not null || IsRuntimeStruct(item));
+            IsRuntimeType(root, typeof(Nullable<>)) &&
+            (InlineNumber(item) is not null || IsRuntimeStruct(item) || ResolveValueLayout(item) is not null);
 
         private bool IsRuntimeStruct(Node value) => value.SignatureKind == (byte)SignatureTypeKind.ValueType &&
             VerifiedRuntimeType(value) is { IsValueType: true, IsByRefLike: false, IsGenericType: false };
@@ -274,8 +275,11 @@ public static partial class GameplayCapabilityPolicy
                     Node receiver;
                     if (op.Name is "ldarga" or "ldarga.s")
                     {
-                        if ((uint)op.Value >= arguments.Length || arguments[op.Value] is not
-                            { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType } argument) return false;
+                        if ((uint)op.Value >= arguments.Length) return false;
+                        var candidate = arguments[op.Value];
+                        if (IsInlineNullable(candidate) && TryConsumeNullableRead(ops, ref i, candidate, values))
+                            continue;
+                        if (candidate is not { Kind: NodeKind.Named, SignatureKind: (byte)SignatureTypeKind.ValueType } argument) return false;
                         receiver = argument;
                     }
                     else if (op.Name == "ldflda")
@@ -290,6 +294,8 @@ public static partial class GameplayCapabilityPolicy
                     {
                         if ((uint)op.Value >= locals.Length) return false;
                         receiver = locals[op.Value];
+                        if (IsInlineNullable(receiver) && TryConsumeNullableRead(ops, ref i, receiver, values))
+                            continue;
                         // A default nullable argument is zeroed and immediately copied by value.
                         if (i + 1 < ops.Count && ops[i].Name == "initobj" && Slot(ops[i + 1], "ldloc") == op.Value &&
                             IsInlineNullable(receiver) && receiver.Same(EvidenceDecoder.Type(MetadataTokens.EntityHandle(ops[i].Value))))
@@ -560,6 +566,35 @@ public static partial class GameplayCapabilityPolicy
                 !IsInlineReference(owner) || !InlineAssignable(receiver, owner) || !IsInlineReference(shape.Return)) return false;
             result = shape.Return;
             return true;
+        }
+
+        private bool TryConsumeNullableRead(List<LookupInstruction> ops, ref int i, Node nullable, Stack<Node> values)
+        {
+            if (i >= ops.Count || ops[i].Name != "call" ||
+                MetadataTokens.EntityHandle(ops[i].Value) is not { Kind: HandleKind.MemberReference } token)
+                return false;
+            var member = metadata.GetMemberReference((MemberReferenceHandle)token);
+            if (member.GetKind() != MemberReferenceKind.Method) return false;
+            var owner = EvidenceDecoder.Type(member.Parent);
+            if (!owner.Same(nullable, SameRuntimeType)) return false;
+            var name = metadata.GetString(member.Name);
+            var sig = EvidenceDecoder.Method(member.Signature);
+            if (sig is not { Header: 0x20, Arity: 0, Parameters: [] }) return false;
+            var item = nullable.Children[1];
+            if (name == "get_HasValue" && sig.Return is { Kind: NodeKind.Primitive, Name: "System.Boolean" })
+            {
+                values.Push(RuntimeType(typeof(bool)));
+                i++;
+                return true;
+            }
+            if (name is "GetValueOrDefault" or "get_Value" &&
+                sig.Return is { Kind: NodeKind.TypeParameter, Name: "0" })
+            {
+                values.Push(item);
+                i++;
+                return true;
+            }
+            return false;
         }
 
         private bool ConsumeInlineLocalValueCall(MethodDefinitionHandle handle, Stack<Node> values)

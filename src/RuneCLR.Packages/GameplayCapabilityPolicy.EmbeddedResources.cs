@@ -20,7 +20,9 @@ public static partial class GameplayCapabilityPolicy
             if (!RequiredAuthorReflection.HasActiveAdmissionGuard(apiPolicy)) return;
             var types = new HashSet<int>();
             var assemblies = new HashSet<int>();
+            var executingAssemblies = new HashSet<int>();
             var resources = new HashSet<int>();
+            var resourceNames = new HashSet<int>();
             var current = new HashSet<int>();
             var parameters = new HashSet<int>();
             var sensitive = new HashSet<int>();
@@ -29,12 +31,14 @@ public static partial class GameplayCapabilityPolicy
                 var member = metadata.GetMemberReference(handle);
                 if (member.GetKind() != MemberReferenceKind.Method) continue;
                 var name = metadata.GetString(member.Name);
-                if (name is not ("GetTypeFromHandle" or "get_Assembly" or "GetManifestResourceStream" or
+                if (name is not ("GetTypeFromHandle" or "get_Assembly" or "GetExecutingAssembly" or
+                    "GetManifestResourceStream" or "GetManifestResourceNames" or
                     "GetCurrentMethod" or "GetParameters" or "GetCustomAttributesData" or "get_RawDefaultValue")) continue;
                 if (member.Parent.Kind != HandleKind.TypeReference) continue;
                 if (!IsRuntimeType(member.Parent, name switch
                 {
-                    "GetManifestResourceStream" => typeof(Assembly), "GetTypeFromHandle" or "get_Assembly" => typeof(Type),
+                    "GetManifestResourceStream" or "GetManifestResourceNames" or "GetExecutingAssembly" => typeof(Assembly),
+                    "GetTypeFromHandle" or "get_Assembly" => typeof(Type),
                     "GetCurrentMethod" or "GetParameters" => typeof(MethodBase), _ => typeof(ParameterInfo)
                 })) continue;
                 var token = MetadataTokens.GetToken(handle);
@@ -44,9 +48,15 @@ public static partial class GameplayCapabilityPolicy
                     IsRuntimeType(argument, typeof(RuntimeTypeHandle)) && IsRuntimeType(shape.Return, typeof(Type))) types.Add(token);
                 if (name == "get_Assembly" && shape is { Header: 32, Parameters: [] } &&
                     IsRuntimeType(shape.Return, typeof(Assembly))) assemblies.Add(token);
+                if (name == "GetExecutingAssembly" && shape is { Header: 0, Parameters: [] } &&
+                    IsRuntimeType(shape.Return, typeof(Assembly))) executingAssemblies.Add(token);
                 if (name == "GetManifestResourceStream" &&
                     shape is { Header: 32, Parameters: [{ Kind: NodeKind.Primitive, Name: "System.String" }] } &&
                     IsRuntimeType(shape.Return, typeof(Stream))) resources.Add(token);
+                if (name == "GetManifestResourceNames" &&
+                    shape is { Header: 32, Parameters: [] } &&
+                    shape.Return is { Kind: NodeKind.SzArray, Children: [{ Kind: NodeKind.Primitive, Name: "System.String" }] })
+                    resourceNames.Add(token);
                 if (name == "GetCurrentMethod" &&
                     shape is { Header: 0, Parameters: [] } && IsRuntimeType(shape.Return, typeof(MethodBase))) current.Add(token);
                 if (name == "GetParameters" &&
@@ -56,8 +66,8 @@ public static partial class GameplayCapabilityPolicy
                     name == "GetCustomAttributesData" && shape.Return is { Kind: NodeKind.Generic, Children: [var list, var item] } &&
                     IsRuntimeType(list, typeof(IList<>)) && IsRuntimeType(item, typeof(CustomAttributeData)))) sensitive.Add(token);
             }
-            if (resources.Count + sensitive.Count == 0) return;
-            bool embeddedOnly = resources.Count > 0 && AllManifestResourcesAreEmbedded();
+            if (resources.Count + resourceNames.Count + executingAssemblies.Count + sensitive.Count == 0) return;
+            bool embeddedOnly = (resources.Count + resourceNames.Count + executingAssemblies.Count) > 0 && AllManifestResourcesAreEmbedded();
             var accepted = new HashSet<int>();
             var rejected = new HashSet<int>();
             foreach (var handle in metadata.MethodDefinitions)
@@ -86,12 +96,24 @@ public static partial class GameplayCapabilityPolicy
                 {
                     var op = ops[index];
                     if (op.Operand is not (OperandType.InlineMethod or OperandType.InlineTok) ||
-                        !resources.Contains(op.Value) && !sensitive.Contains(op.Value)) continue;
+                        !resources.Contains(op.Value) && !resourceNames.Contains(op.Value) &&
+                        !executingAssemblies.Contains(op.Value) && !sensitive.Contains(op.Value)) continue;
                     bool valid;
-                    if (resources.Contains(op.Value))
+                    if (executingAssemblies.Contains(op.Value))
+                    {
+                        valid = embeddedOnly && op.Name == "call";
+                    }
+                    else if (resources.Contains(op.Value))
                     {
                         valid = embeddedOnly && op.Name == "callvirt" &&
-                            HasProvenOwnAssemblyReceiver(ops, index, entries, types, assemblies);
+                            HasProvenOwnAssemblyReceiver(ops, index, entries, types, assemblies, executingAssemblies);
+                    }
+                    else if (resourceNames.Contains(op.Value))
+                    {
+                        valid = embeddedOnly && op.Name == "callvirt" && index >= 1 && !entries.Contains(ops[index].Offset) &&
+                            (IsOwnTypeAssemblyTripleEnd(ops, index - 1, entries, types, assemblies, executingAssemblies) ||
+                             TryGetResourceLocalLoad(ops[index - 1], out int nameSlot) &&
+                             IsOwnAssemblyLocal(ops, nameSlot, entries, types, assemblies, executingAssemblies));
                     }
                     else
                     {
@@ -109,7 +131,9 @@ public static partial class GameplayCapabilityPolicy
             for (int row = 1; row <= metadata.GetTableRowCount(TableIndex.MethodSpec); row++)
                 rejected.Add(MetadataTokens.GetToken(metadata.GetMethodSpecification(MetadataTokens.MethodSpecificationHandle(row)).Method));
             foreach (int token in accepted.Except(rejected))
-                (resources.Contains(token) ? provenEmbeddedResourceMembers : provenParameterReads).Add((MemberReferenceHandle)MetadataTokens.EntityHandle(token));
+                ((resources.Contains(token) || resourceNames.Contains(token) || executingAssemblies.Contains(token))
+                    ? provenEmbeddedResourceMembers : provenParameterReads)
+                    .Add((MemberReferenceHandle)MetadataTokens.EntityHandle(token));
         }
 
         private bool AllManifestResourcesAreEmbedded()
@@ -131,15 +155,15 @@ public static partial class GameplayCapabilityPolicy
         }
 
         private bool HasProvenOwnAssemblyReceiver(List<LookupInstruction> ops, int callIndex, HashSet<int> entries,
-            HashSet<int> types, HashSet<int> assemblies)
+            HashSet<int> types, HashSet<int> assemblies, HashSet<int> executingAssemblies)
         {
             if (callIndex < 1 || entries.Contains(ops[callIndex].Offset)) return false;
             for (int start = callIndex - 1; start >= 0; start--)
             {
                 signatureWork.Charge(1);
-                bool isReceiver = IsOwnTypeAssemblyTripleEnd(ops, start, entries, types, assemblies) ||
+                bool isReceiver = IsOwnTypeAssemblyTripleEnd(ops, start, entries, types, assemblies, executingAssemblies) ||
                     TryGetResourceLocalLoad(ops[start], out int localSlot) &&
-                    IsOwnAssemblyLocal(ops, localSlot, entries, types, assemblies);
+                    IsOwnAssemblyLocal(ops, localSlot, entries, types, assemblies, executingAssemblies);
                 if (isReceiver && ProvesSingleArgumentAboveReceiver(ops, start + 1, callIndex, entries))
                     return true;
                 if (entries.Contains(ops[start].Offset) || !TryResourceArgStackEffect(ops[start], out _, out _))
@@ -149,8 +173,10 @@ public static partial class GameplayCapabilityPolicy
         }
 
         private bool IsOwnTypeAssemblyTripleEnd(List<LookupInstruction> ops, int endIndex, HashSet<int> entries,
-            HashSet<int> types, HashSet<int> assemblies)
+            HashSet<int> types, HashSet<int> assemblies, HashSet<int> executingAssemblies)
         {
+            if (endIndex >= 0 && ops[endIndex].Name == "call" && executingAssemblies.Contains(ops[endIndex].Value))
+                return true;
             if (endIndex < 2 || ops[endIndex].Name != "callvirt" || !assemblies.Contains(ops[endIndex].Value)) return false;
             if (entries.Contains(ops[endIndex].Offset) || entries.Contains(ops[endIndex - 1].Offset)) return false;
             return ops[endIndex - 1].Name == "call" && types.Contains(ops[endIndex - 1].Value) &&
@@ -158,7 +184,7 @@ public static partial class GameplayCapabilityPolicy
         }
 
         private bool IsOwnAssemblyLocal(List<LookupInstruction> ops, int slot, HashSet<int> entries,
-            HashSet<int> types, HashSet<int> assemblies)
+            HashSet<int> types, HashSet<int> assemblies, HashSet<int> executingAssemblies)
         {
             bool assigned = false;
             for (int index = 0; index < ops.Count; index++)
@@ -166,8 +192,8 @@ public static partial class GameplayCapabilityPolicy
                 var op = ops[index];
                 if (TryGetResourceLocalAddress(op, out int addrSlot) && addrSlot == slot) return false;
                 if (!TryGetResourceLocalStore(op, out int storeSlot) || storeSlot != slot) continue;
-                if (index < 3 || entries.Contains(op.Offset) ||
-                    !IsOwnTypeAssemblyTripleEnd(ops, index - 1, entries, types, assemblies))
+                if (index < 1 || entries.Contains(op.Offset) ||
+                    !IsOwnTypeAssemblyTripleEnd(ops, index - 1, entries, types, assemblies, executingAssemblies))
                     return false;
                 assigned = true;
             }

@@ -264,6 +264,8 @@ public static partial class GameplayCapabilityPolicy
                 ProveInlineArrays();
                 ProveOwnModuleIdentityReads();
                 ProveOwnEmbeddedResourceReads();
+                ProveGeneratedRegexTimeoutReads();
+                ProveOwnAssemblyMetadataReads();
             }
             foreach (var handle in metadata.TypeReferences)
             {
@@ -273,7 +275,10 @@ public static partial class GameplayCapabilityPolicy
                 if (IsFrameworkTypeReference(handle, "System.Runtime.InteropServices", "InAttribute"))
                     readonlyByRefModifiers.Add(handle, false);
                 else
-                    _ = ResolveTypeReference(metadata, handle, inlineTypes.Contains(handle), provenModuleIdentityTypes.Contains(handle));
+                    _ = ResolveTypeReference(metadata, handle, inlineTypes.Contains(handle),
+                        provenModuleIdentityTypes.Contains(handle),
+                        provenGeneratedRegexTimeoutTypes.Contains(handle),
+                        provenOwnAssemblyMetadataTypes.Contains(handle));
             }
             ValidateFinalizerSlots();
             for (var row = 1; row <= metadata.GetTableRowCount(TableIndex.TypeSpec); row++)
@@ -368,10 +373,16 @@ public static partial class GameplayCapabilityPolicy
                 var member = metadata.GetMemberReference(handle);
                 var provenInline = inlineMembers.Contains(handle);
                 var provenModuleIdentity = provenModuleIdentityMembers.Contains(handle);
+                var provenGeneratedRegexTimeout = provenGeneratedRegexTimeoutMembers.Contains(handle);
+                var provenOwnAssemblyMetadata = provenOwnAssemblyMetadataMembers.Contains(handle);
                 var declaring = provenInline
                     ? ResolveTypeReference(metadata, (TypeReferenceHandle)member.Parent, true)
                     : provenModuleIdentity && member.Parent.Kind == HandleKind.TypeReference
                     ? ResolveTypeReference(metadata, (TypeReferenceHandle)member.Parent, moduleIdentity: true)
+                    : provenGeneratedRegexTimeout && member.Parent.Kind == HandleKind.TypeReference
+                    ? ResolveTypeReference(metadata, (TypeReferenceHandle)member.Parent, generatedRegexTimeout: true)
+                    : provenOwnAssemblyMetadata && member.Parent.Kind == HandleKind.TypeReference
+                    ? ResolveTypeReference(metadata, (TypeReferenceHandle)member.Parent, ownAssemblyMetadata: true)
                     : Type(member.Parent);
                 var name = Identifier(member.Name);
                 ValidateTrustedMember(handle, member, name);
@@ -437,6 +448,8 @@ public static partial class GameplayCapabilityPolicy
                         IsProvenOwnModuleIdentityRead = provenModuleIdentity,
                         IsProvenOwnEmbeddedResourceRead = provenEmbeddedResourceMembers.Contains(handle),
                         IsProvenOwnParameterRead = provenParameterReads.Contains(handle),
+                        IsProvenGeneratedRegexTimeoutRead = provenGeneratedRegexTimeout,
+                        IsProvenOwnAssemblyMetadataRead = provenOwnAssemblyMetadata,
                         HasValidatedMetadataSignature = methodShape is not null
                     });
                 }
@@ -644,9 +657,11 @@ public static partial class GameplayCapabilityPolicy
             return ResolveTypeReference(reader, handle);
         }
 
-        private Shape ResolveTypeReference(MetadataReader reader, TypeReferenceHandle handle, bool inline = false, bool moduleIdentity = false)
+        private Shape ResolveTypeReference(MetadataReader reader, TypeReferenceHandle handle, bool inline = false,
+            bool moduleIdentity = false, bool generatedRegexTimeout = false, bool ownAssemblyMetadata = false)
         {
             var canCache = reader == metadata && !inline && !moduleIdentity && !decodingModuleIdentity
+                && !generatedRegexTimeout && !ownAssemblyMetadata
                 && !provenBinderSignatureTypes.Contains(handle);
             var row = canCache ? MetadataTokens.GetRowNumber(handle) : 0;
             if (canCache && (uint)row < (uint)resolvedTypeReferences.Length && resolvedTypeReferences[row] is { } cached)
@@ -690,7 +705,9 @@ public static partial class GameplayCapabilityPolicy
                 {
                     IsProvenDefaultBinderLookup = provenBinderSignatureTypes.Contains(handle),
                     IsProvenInlineArrayAccess = inline,
-                    IsProvenOwnModuleIdentityRead = (moduleIdentity || decodingModuleIdentity) && provenModuleIdentityTypes.Contains(handle)
+                    IsProvenOwnModuleIdentityRead = (moduleIdentity || decodingModuleIdentity) && provenModuleIdentityTypes.Contains(handle),
+                    IsProvenGeneratedRegexTimeoutRead = generatedRegexTimeout && provenGeneratedRegexTimeoutTypes.Contains(handle),
+                    IsProvenOwnAssemblyMetadataRead = ownAssemblyMetadata && provenOwnAssemblyMetadataTypes.Contains(handle)
                 });
                 var shape = new Shape(name, identity, privateIdentities.Contains(identity));
                 if (canCache && (uint)row < (uint)resolvedTypeReferences.Length)
@@ -937,6 +954,7 @@ public static partial class GameplayCapabilityPolicy
         private bool IsTrustedStandardDelegate(EntityHandle parent)
         {
             if (parent.Kind is not (HandleKind.TypeReference or HandleKind.TypeSpecification)) return false;
+            if (IsArrayMemberParent(parent)) return false;
             // Type() decodes a specification strictly (the scoped IntPtr flag is off here), so generic
             // arguments never receive the delegate-constructor exception.
             var shape = Type(parent);

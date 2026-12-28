@@ -55,6 +55,24 @@ public static partial class GameplayCapabilityPolicy
         {
             if (depth >= 32) return null;
             if (type.Kind == NodeKind.Primitive) return ScalarLayout(type.Name);
+            if (type.Kind == NodeKind.Generic && type.Children.Length is >= 2 and <= 8 &&
+                (type.Children[0].SignatureKind == (byte)SignatureTypeKind.ValueType || type.Children[0].SignatureKind == 0) &&
+                VerifiedRuntimeType(type.Children[0]) is { IsGenericTypeDefinition: true, Namespace: "System" } genericDef &&
+                genericDef.Name is ("ValueTuple`1" or "ValueTuple`2" or "ValueTuple`3" or
+                    "ValueTuple`4" or "ValueTuple`5" or "ValueTuple`6" or "ValueTuple`7"))
+            {
+                var argTypes = new Type[type.Children.Length - 1];
+                for (int k = 0; k < argTypes.Length; k++)
+                {
+                    var arg = type.Children[k + 1];
+                    Type? rt = arg.Kind == NodeKind.Primitive
+                        ? typeof(object).Assembly.GetType(arg.Name, throwOnError: false)
+                        : VerifiedRuntimeType(arg);
+                    if (rt is null || ResolveRuntimeValueLayout(rt, depth + 1) is null) return null;
+                    argTypes[k] = rt;
+                }
+                return ResolveRuntimeValueLayout(genericDef.MakeGenericType(argTypes), depth + 1);
+            }
             if (type.Kind != NodeKind.Named ||
                 type.SignatureKind != (byte)SignatureTypeKind.ValueType && type.SignatureKind != 0) return null;
             if (type.Assembly == ownIdentity || privateDelegateDefinitions?.ContainsKey(type.Assembly) == true)
@@ -78,14 +96,33 @@ public static partial class GameplayCapabilityPolicy
 
         private ValueLayout? ResolveRuntimeValueLayout(Type type, int depth)
         {
-            if (depth >= 32 || !type.IsValueType || type.IsByRefLike || type.IsGenericType ||
+            if (depth >= 32 || !type.IsValueType || type.IsByRefLike ||
                 type.IsPointer || type.IsFunctionPointer || type.IsEnum) return null;
             if (type.IsPrimitive) return ScalarLayout(type.FullName!);
             if (runtimeValueLayouts.TryGetValue(type, out var prior)) return prior;
             runtimeValueLayouts[type] = null;
-            if (!type.IsLayoutSequential || resolveVerifiedRuntime is null ||
-                !ReferenceEquals(resolveVerifiedRuntime(type.Assembly.GetName()), type.Assembly) ||
-                type.StructLayoutAttribute is not { } attr) return null;
+            if (resolveVerifiedRuntime is null ||
+                !ReferenceEquals(resolveVerifiedRuntime(type.Assembly.GetName()), type.Assembly)) return null;
+            if (type.IsGenericType)
+            {
+                if (type.IsGenericTypeDefinition || type.Namespace != "System" ||
+                    type.Name is not ("ValueTuple`1" or "ValueTuple`2" or "ValueTuple`3" or
+                        "ValueTuple`4" or "ValueTuple`5" or "ValueTuple`6" or "ValueTuple`7"))
+                    return null;
+                foreach (var arg in type.GetGenericArguments())
+                    if (ResolveRuntimeValueLayout(arg, depth + 1) is null) return null;
+                if ((bool)typeof(RuntimeHelpers).GetMethod(nameof(RuntimeHelpers.IsReferenceOrContainsReferences))!
+                        .MakeGenericMethod(type).Invoke(null, null)!)
+                    return null;
+                int tupleSize = (int)typeof(Unsafe).GetMethod(nameof(Unsafe.SizeOf))!.MakeGenericMethod(type).Invoke(null, null)!;
+                int tupleAlign = (int)typeof(Inspection).GetMethod(nameof(ManagedValueAlignment), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(type).Invoke(null, null)!;
+                if (tupleSize <= 0 || tupleSize > MaxLayoutSize ||
+                    tupleAlign <= 0 || tupleAlign > StackAllocationAlignment || (tupleAlign & (tupleAlign - 1)) != 0)
+                    return null;
+                return runtimeValueLayouts[type] = new(tupleSize, tupleAlign);
+            }
+            if (!type.IsLayoutSequential || type.StructLayoutAttribute is not { } attr) return null;
             var calculated = SequentialLayout(type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
                 .OrderBy(field => field.MetadataToken)
                 .Select(field => ResolveRuntimeValueLayout(field.FieldType, depth + 1)), attr.Pack, attr.Size);
@@ -117,7 +154,7 @@ public static partial class GameplayCapabilityPolicy
         private StackValue? DescribeStackValue(int token)
         {
             var handle = MetadataTokens.EntityHandle(token);
-            if (handle.Kind is not (HandleKind.TypeReference or HandleKind.TypeDefinition)) return null;
+            if (handle.Kind is not (HandleKind.TypeReference or HandleKind.TypeDefinition or HandleKind.TypeSpecification)) return null;
             var type = EvidenceDecoder.Type(handle);
             return ResolveValueLayout(type) is { } layout ? new(type, layout) : null;
         }

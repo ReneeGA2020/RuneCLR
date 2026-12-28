@@ -59,6 +59,12 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
     /// APIs, external assemblies, files or resource writes.</summary>
     public bool IsProvenOwnEmbeddedResourceRead { get; internal init; }
     public bool IsProvenOwnParameterRead { get; internal init; }
+
+    /// <summary>Only for Roslyn [GeneratedRegex] timeout reads: System.AppContext.GetData("REGEX_DEFAULT_MATCH_TIMEOUT").</summary>
+    public bool IsProvenGeneratedRegexTimeoutRead { get; internal init; }
+
+    /// <summary>Only for own-assembly System.Reflection.AssemblyMetadataAttribute reads via CustomAttributeExtensions.</summary>
+    public bool IsProvenOwnAssemblyMetadataRead { get; internal init; }
 }
 
 public readonly record struct ApiRuntimeMember(Guid ModuleVersionId, int MetadataToken,
