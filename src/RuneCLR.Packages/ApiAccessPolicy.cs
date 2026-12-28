@@ -65,6 +65,10 @@ public sealed record ApiTarget(string AssemblyIdentity, ApiTargetKind Kind,
 
     /// <summary>Only for own-assembly System.Reflection.AssemblyMetadataAttribute reads via CustomAttributeExtensions.</summary>
     public bool IsProvenOwnAssemblyMetadataRead { get; internal init; }
+
+    /// <summary>Only for a complete, non-escaping own-type-token to own-assembly GetTypes()
+    /// enumeration proven by IL admission. Grants no arbitrary Assembly reflection access.</summary>
+    public bool IsProvenOwnAssemblyTypeEnumeration { get; internal init; }
 }
 
 public readonly record struct ApiRuntimeMember(Guid ModuleVersionId, int MetadataToken,

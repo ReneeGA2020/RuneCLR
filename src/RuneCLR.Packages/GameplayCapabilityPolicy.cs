@@ -274,6 +274,7 @@ public static partial class GameplayCapabilityPolicy
                 ProveOwnEmbeddedResourceReads();
                 ProveGeneratedRegexTimeoutReads();
                 ProveOwnAssemblyMetadataReads();
+                ProveOwnAssemblyTypeEnumerations();
             }
             foreach (var handle in metadata.TypeReferences)
             {
@@ -458,6 +459,7 @@ public static partial class GameplayCapabilityPolicy
                         IsProvenOwnParameterRead = provenParameterReads.Contains(handle),
                         IsProvenGeneratedRegexTimeoutRead = provenGeneratedRegexTimeout,
                         IsProvenOwnAssemblyMetadataRead = provenOwnAssemblyMetadata,
+                        IsProvenOwnAssemblyTypeEnumeration = provenOwnAssemblyTypeEnumerationMembers.Contains(handle),
                         HasValidatedMetadataSignature = methodShape is not null
                     });
                 }

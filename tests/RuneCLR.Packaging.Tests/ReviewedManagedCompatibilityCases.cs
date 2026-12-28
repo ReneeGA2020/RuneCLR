@@ -26,7 +26,9 @@ internal static class ReviewedManagedCompatibilityCases
     {
         public ApiDecision Evaluate(ApiTarget target, ApiOperation operation)
         {
-            if (target.TypeName is "System.Reflection.Module" || target.TypeName == "System.Type" && target.MemberName == "get_Module")
+            if (target.TypeName is "System.Reflection.Module"
+                || target.TypeName == "System.Type" && target.MemberName == "get_Module"
+                || target.TypeName == "System.Reflection.Assembly" && target.MemberName == "get_ManifestModule")
                 return target.IsProvenOwnModuleIdentityRead && target.RuntimeMember is null && operation == ApiOperation.Reference
                     ? ApiDecision.Allow : ApiDecision.Deny("Unproven module capability");
             if (target.TypeName is "System.Runtime.CompilerServices.Unsafe" or "System.Runtime.InteropServices.MemoryMarshal")
@@ -82,7 +84,8 @@ internal static class ReviewedManagedCompatibilityCases
                     {
                         var a = typeof(Entry).Module.ModuleVersionId;
                         var b = typeof(Box<string>.Nested).Module.ModuleVersionId;
-                        return a != Guid.Empty && a == b ? 17 : 0;
+                        var c = typeof(Entry).Assembly.ManifestModule.ModuleVersionId;
+                        return a != Guid.Empty && a == b && a == c ? 17 : 0;
                     }
                     catch (NotSupportedException) { return 0; }
                 }
@@ -104,7 +107,12 @@ internal static class ReviewedManagedCompatibilityCases
                 "public static Guid Run() => typeof(Entry).Module.ModuleVersionId; public static Module Stored;",
                 "public static object Run() => typeof(Entry).Module.ResolveMethod(1);",
                 "public static Assembly Run() => typeof(Entry).Module.Assembly;",
-                "public static Type[] Run() => typeof(Entry).Module.GetTypes();"
+                "public static Type[] Run() => typeof(Entry).Module.GetTypes();",
+                "public static Guid Run() => typeof(object).Assembly.ManifestModule.ModuleVersionId;",
+                "public static Guid Run(Type type) => type.Assembly.ManifestModule.ModuleVersionId;",
+                "public static Module Run() => typeof(Entry).Assembly.ManifestModule;",
+                "public static Guid Run() { var m = typeof(Entry).Assembly.ManifestModule; return m.ModuleVersionId; }",
+                "public static Guid Run() => typeof(Entry).Assembly.ManifestModule.ModuleVersionId; public static Guid Other(Type t) => t.Assembly.ManifestModule.ModuleVersionId;"
             })
             {
                 var bytes = ReadonlyLengthCases.Compile("RejectedModuleCapability",

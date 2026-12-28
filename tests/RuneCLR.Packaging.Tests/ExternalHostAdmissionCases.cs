@@ -726,6 +726,34 @@ internal static class ExternalHostAdmissionCases
             [new ApiRule("no-file", ApiRuleEffect.Exclude, TypeName: "System.IO.File")]);
         Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
             directFile, [], Contract, noFilePolicy, [], true, false, Resolve, [], relaxStructuralProofs: true));
+
+        // Own-assembly GetTypes() proof: admit typeof(OwnType).Assembly.GetTypes(), reject foreign/parameter/mixed.
+        var ownGetTypes = Compile("OwnAssemblyGetTypes", """
+            using System;
+            namespace Author;
+            public class Box<T> {}
+            public static class Entry
+            {
+                public static int Run() => typeof(Entry).Assembly.GetTypes().Length + typeof(Box<int>).Assembly.GetTypes().Length;
+            }
+            """);
+        var compilerPolicy = new ProvenCompilerApiPolicy();
+        GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            ownGetTypes, [], Contract, compilerPolicy, [], true, false, Resolve, []);
+        foreach (var badBody in new[]
+        {
+            "public static Type[] Run() => typeof(object).Assembly.GetTypes();",
+            "public static Type[] Run(Type t) => t.Assembly.GetTypes();",
+            "public static Type[] Run(System.Reflection.Assembly a) => a.GetTypes();",
+            "public static Type[] Run() => typeof(Entry).Assembly.GetTypes(); public static Type[] Bad(Type t) => t.Assembly.GetTypes();",
+            "public static Type[] Run(bool b) => (b ? typeof(Entry).Assembly : typeof(object).Assembly).GetTypes();"
+        })
+        {
+            var badImg = Compile("BadAssemblyGetTypes",
+                "using System; namespace Author; public static class Entry { " + badBody + " }");
+            Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+                badImg, [], Contract, compilerPolicy, [], true, false, Resolve, []));
+        }
     }
 
     private sealed class ProvenInlineOnlyPolicy : IApiAccessPolicy
@@ -743,6 +771,8 @@ internal static class ExternalHostAdmissionCases
                 ? (target.IsProvenGeneratedRegexTimeoutRead ? ApiDecision.Allow : ApiDecision.Deny("unproven appcontext"))
                 : target.TypeName == "System.Reflection.CustomAttributeExtensions"
                 ? (target.IsProvenOwnAssemblyMetadataRead ? ApiDecision.Allow : ApiDecision.Deny("unproven metadata"))
+                : target.TypeName == "System.Reflection.Assembly" && target.MemberName == "GetTypes"
+                ? (target.IsProvenOwnAssemblyTypeEnumeration ? ApiDecision.Allow : ApiDecision.Deny("unproven own assembly gettypes"))
                 : ApiDecision.Allow;
     }
 
