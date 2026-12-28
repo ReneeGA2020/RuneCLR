@@ -384,6 +384,78 @@ internal static class ExternalHostAdmissionCases
                 }
                 """, "handler localloc");
         }
+
+        // Private readonly array field length on a sealed nested-private type whose every
+        // construction supplies a constant bounded array length (e.g. DescriptionLayout).
+        var privateReadonlyArrayOk = Compile("PrivateReadonlyArrayOk", """
+            using System;
+            namespace Author;
+            public static class HostView
+            {
+                public static float Measure()
+                {
+                    var rows = new int[4];
+                    var layout = new Layout(rows);
+                    return layout.Run();
+                }
+
+                private sealed class Layout
+                {
+                    private readonly int[] rows;
+                    public Layout(int[] rows) { this.rows = rows; }
+                    public float Run()
+                    {
+                        Span<float> heights = stackalloc float[this.rows.Length];
+                        for (int i = 0; i < heights.Length; i++) heights[i] = i;
+                        return heights.Length;
+                    }
+                }
+            }
+            """);
+        Admit(privateReadonlyArrayOk);
+
+        // Reject when the constructor is called with an unbounded array parameter or exceeds budget.
+        var privateReadonlyArrayUnbounded = Compile("PrivateReadonlyArrayUnbounded", """
+            using System;
+            namespace Author;
+            public static class HostView
+            {
+                public static float Measure(int[] rows) => new Layout(rows).Run();
+
+                private sealed class Layout
+                {
+                    private readonly int[] rows;
+                    public Layout(int[] rows) { this.rows = rows; }
+                    public float Run()
+                    {
+                        Span<float> heights = stackalloc float[this.rows.Length];
+                        return heights.Length;
+                    }
+                }
+            }
+            """);
+        Check.Throws<InvalidDataException>(() => Admit(privateReadonlyArrayUnbounded));
+
+        var privateReadonlyArrayTooBig = Compile("PrivateReadonlyArrayTooBig", """
+            using System;
+            namespace Author;
+            public static class HostView
+            {
+                public static float Measure() => new Layout(new int[1025]).Run();
+
+                private sealed class Layout
+                {
+                    private readonly int[] rows;
+                    public Layout(int[] rows) { this.rows = rows; }
+                    public float Run()
+                    {
+                        Span<float> heights = stackalloc float[this.rows.Length];
+                        return heights.Length;
+                    }
+                }
+            }
+            """);
+        Check.Throws<InvalidDataException>(() => Admit(privateReadonlyArrayTooBig));
     }
 
     private static void WideMethods()

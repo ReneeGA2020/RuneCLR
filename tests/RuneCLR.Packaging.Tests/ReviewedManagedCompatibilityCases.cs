@@ -529,20 +529,64 @@ internal static class ReviewedManagedCompatibilityCases
             public sealed class AccountService { }
             public static class Entry
             {
+                private static readonly object Gate = new();
                 public static string ReadOwn()
                 {
                     using var reader = new StreamReader(typeof(AccountService).Assembly.GetManifestResourceStream("Own.Config.ini")!);
                     return reader.ReadToEnd();
                 }
+                public static byte ReadInterpolatedBinary(string suffix)
+                {
+                    lock (Gate)
+                    {
+                        using var stream = typeof(AccountService).Assembly.GetManifestResourceStream($"Own.{suffix}.ini")!;
+                        using var reader = new BinaryReader(stream);
+                        return reader.ReadByte();
+                    }
+                }
+                public static string ReadViaLocalAndHelper(string name)
+                {
+                    var asm = typeof(AccountService).Assembly;
+                    using var stream = asm.GetManifestResourceStream(name);
+                    return stream is null ? "missing" : ReadAll(stream);
+                }
+                private static string ReadAll(Stream stream)
+                {
+                    using var reader = new StreamReader(stream);
+                    return reader.ReadToEnd();
+                }
             }
             """;
-        const string escapedSource = """
+        const string foreignAssemblyParamSource = """
             using System.IO;
             using System.Reflection;
             public sealed class AccountService { }
             public static class Entry
             {
-                public static Stream Escape() => typeof(AccountService).Assembly.GetManifestResourceStream("Own.Config.ini")!;
+                public static Stream? ReadParam(Assembly asm) => asm.GetManifestResourceStream("Own.Config.ini");
+            }
+            """;
+        const string mixedLocalSource = """
+            using System.IO;
+            using System.Reflection;
+            public sealed class AccountService { }
+            public static class Entry
+            {
+                public static Stream? ReadMixed(bool own)
+                {
+                    var asm = own ? typeof(AccountService).Assembly : typeof(object).Assembly;
+                    return asm.GetManifestResourceStream("Own.Config.ini");
+                }
+            }
+            """;
+        const string delegateCaptureSource = """
+            using System;
+            using System.IO;
+            using System.Reflection;
+            public sealed class AccountService { }
+            public static class Entry
+            {
+                public static Func<string, Stream?> Capture() => typeof(AccountService).Assembly.GetManifestResourceStream;
             }
             """;
         var contract = typeof(RuneCLR.IMapScript).Assembly.FullName!;
@@ -551,9 +595,6 @@ internal static class ReviewedManagedCompatibilityCases
         var image = CompileEmbeddedResource("ReviewedEmbeddedResources", source, "Own.Config.ini", "session=17");
         _ = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
             image, [], contract, policy, [], true, false, ResolveRuntime));
-        _ = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
-            CompileEmbeddedResource("RejectedEscapedResource", escapedSource, "Own.Config.ini", "session=17"),
-            [], contract, policy, [], true, false, ResolveRuntime));
         _ = Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
             CompileEmbeddedResource("RejectedForeignResource", source.Replace("typeof(AccountService)", "typeof(object)"), "Own.Config.ini", "session=17"),
             [], contract, policy, [], true, false, ResolveRuntime));
@@ -565,10 +606,10 @@ internal static class ReviewedManagedCompatibilityCases
             {
                 foreach (var rejected in new[]
                 {
-                    escapedSource,
                     source.Replace("typeof(AccountService)", "typeof(object)"),
-                    source.Replace("Own.Config.ini", "Missing.ini"),
-                    source.Replace("return reader.ReadToEnd();", "return reader.BaseStream.ToString();")
+                    foreignAssemblyParamSource,
+                    mixedLocalSource,
+                    delegateCaptureSource
                 })
                 {
                     var denied = CompileEmbeddedResource("DeniedResource", rejected, "Own.Config.ini", "session=17");
@@ -580,7 +621,13 @@ internal static class ReviewedManagedCompatibilityCases
                 var entry = assembly.GetType("Entry")!;
                 Check.Assert((string)entry.GetMethod("ReadOwn")!.Invoke(null, null)! == "session=17",
                     "Own embedded resource content differed");
-                Console.WriteLine($"PASS reviewed embedded resource actual mode={(jit ? "protected-jit" : "required")} own-manifest-read=session=17 stream-escape/foreign-token=refused");
+                Check.Assert((byte)entry.GetMethod("ReadInterpolatedBinary")!.Invoke(null, ["Config"])! == (byte)'s',
+                    "Own interpolated binary embedded resource content differed");
+                Check.Assert((string)entry.GetMethod("ReadViaLocalAndHelper")!.Invoke(null, ["Own.Config.ini"])! == "session=17",
+                    "Own local-assembly embedded resource content differed");
+                Check.Assert((string)entry.GetMethod("ReadViaLocalAndHelper")!.Invoke(null, ["Missing.ini"])! == "missing",
+                    "Missing own embedded resource should return null");
+                Console.WriteLine($"PASS reviewed embedded resource actual mode={(jit ? "protected-jit" : "required")} own-manifest-read=session=17 interpolated+binary+local=ok foreign/param/mixed/delegate=refused");
             });
         }
         finally

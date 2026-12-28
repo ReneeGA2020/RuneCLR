@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Immutable;
+using System.Reflection;
 using System.Reflection.Emit;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
@@ -157,6 +158,12 @@ public static partial class GameplayCapabilityPolicy
                         // Math.Clamp(value, min, max) with 0 <= min <= max bounds the result.
                         first -= 2;
                     }
+                    else if (TryPrivateReadonlyArrayLength(instructions, first, caller, out max))
+                    {
+                        // Private init-only array field on a sealed non-visible type whose every
+                        // construction proves a constant bounded array length.
+                        first -= 3;
+                    }
                     else if (!TryGetInteger(instructions[first], out max)) throw Invalid("Unbounded localloc length.");
                 }
                 if (max < 0 || max > remaining / scale) throw Invalid("Stack allocation exceeds the method byte budget.");
@@ -274,6 +281,182 @@ public static partial class GameplayCapabilityPolicy
             if (IsNonNegativeLower(checkA, boundA) && TryUpper(checkB, boundB, out max)) return true;
             if (TryUpper(checkA, boundA, out max) && IsNonNegativeLower(checkB, boundB)) return true;
             return false;
+        }
+
+        private readonly Dictionary<FieldDefinitionHandle, int?> privateReadonlyArrayBounds = [];
+
+        private bool TryPrivateReadonlyArrayLength(List<LookupInstruction> ops, int index, MethodDefinitionHandle caller, out int max)
+        {
+            max = 0;
+            if (index < 3 || ops[index].Name != "conv.i4" || ops[index - 1].Name != "ldlen" ||
+                ops[index - 2].Name != "ldfld" || ops[index - 3].Name != "ldarg.0") return false;
+            var callerDef = metadata.GetMethodDefinition(caller);
+            if ((callerDef.Attributes & MethodAttributes.Static) != 0) return false;
+            if (MetadataTokens.EntityHandle(ops[index - 2].Value) is not { Kind: HandleKind.FieldDefinition } fh) return false;
+            var fieldHandle = (FieldDefinitionHandle)fh;
+            var fieldDef = metadata.GetFieldDefinition(fieldHandle);
+            var ownerHandle = callerDef.GetDeclaringType();
+            if (fieldDef.GetDeclaringType() != ownerHandle) return false;
+            if (!privateReadonlyArrayBounds.TryGetValue(fieldHandle, out var cached))
+            {
+                cached = ProvePrivateReadonlyArrayFieldBound(ownerHandle, fieldHandle);
+                privateReadonlyArrayBounds[fieldHandle] = cached;
+            }
+            if (cached is null) return false;
+            max = cached.Value;
+            return true;
+        }
+
+        private int? ProvePrivateReadonlyArrayFieldBound(TypeDefinitionHandle ownerHandle, FieldDefinitionHandle fieldHandle)
+        {
+            const int maxArrayBound = 4096;
+            var owner = metadata.GetTypeDefinition(ownerHandle);
+            if ((owner.Attributes & TypeAttributes.Sealed) == 0 || owner.GetGenericParameters().Count != 0) return null;
+            var visibility = owner.Attributes & TypeAttributes.VisibilityMask;
+            var field = metadata.GetFieldDefinition(fieldHandle);
+            if ((field.Attributes & (FieldAttributes.FieldAccessMask | FieldAttributes.Static | FieldAttributes.InitOnly)) !=
+                (FieldAttributes.Private | FieldAttributes.InitOnly)) return null;
+            if (field.DecodeSignature(EvidenceDecoder, null).Kind != NodeKind.SzArray) return null;
+
+            // Require the type to be non-visible to runtime reflection (NestedPrivate) or all .ctors non-public.
+            bool typeNonVisible = visibility == TypeAttributes.NestedPrivate;
+            var ctors = new Dictionary<int, (MethodDefinition Def, int ParamCount)>();
+            foreach (var mh in owner.GetMethods())
+            {
+                var m = metadata.GetMethodDefinition(mh);
+                if (!metadata.StringComparer.Equals(m.Name, ".ctor")) continue;
+                if (m.RelativeVirtualAddress == 0) return null;
+                if (!typeNonVisible && (m.Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public) return null;
+                var shape = EvidenceDecoder.Method(m.Signature);
+                ctors[MetadataTokens.GetToken(mh)] = (m, shape.Parameters.Length);
+            }
+            if (ctors.Count == 0) return null;
+
+            int fieldToken = MetadataTokens.GetToken(fieldHandle);
+            var ctorParamRequirements = new Dictionary<int, HashSet<int>>();
+            int maxBound = 0;
+            bool sawDirectWrite = false;
+
+            foreach (var mh in metadata.MethodDefinitions)
+            {
+                var m = metadata.GetMethodDefinition(mh);
+                if (m.RelativeVirtualAddress == 0) continue;
+                var body = pe.GetMethodBody(m.RelativeVirtualAddress);
+                var il = body.GetILBytes()!;
+                signatureWork.Charge(il.Length);
+                var ops = DecodeLookupInstructions(il);
+                HashSet<int>? entries = null;
+                int mToken = MetadataTokens.GetToken(mh);
+                bool isOwnerCtor = ctors.ContainsKey(mToken);
+                for (int i = 0; i < ops.Count; i++)
+                {
+                    var op = ops[i];
+                    if (op.Operand is OperandType.InlineField or OperandType.InlineTok && op.Value == fieldToken)
+                    {
+                        if (op.Name == "ldfld") continue;
+                        if (op.Name != "stfld" || !isOwnerCtor) return null;
+                        entries ??= CollectBranchTargets(ops, il, body.ExceptionRegions);
+                        if (i >= 3 && ops[i - 1].Name == "newarr" && TryGetInteger(ops[i - 2], out int directLen) &&
+                            ops[i - 3].Name == "ldarg.0" && directLen >= 0 && directLen <= maxArrayBound &&
+                            !entries.Contains(ops[i - 2].Offset) && !entries.Contains(ops[i - 1].Offset) && !entries.Contains(op.Offset))
+                        {
+                            maxBound = Math.Max(maxBound, directLen);
+                            sawDirectWrite = true;
+                        }
+                        else if (i >= 2 && ops[i - 2].Name == "ldarg.0" && Slot(ops[i - 1], "ldarg") is >= 1 and var argSlot &&
+                            !entries.Contains(ops[i - 1].Offset) && !entries.Contains(op.Offset))
+                        {
+                            if (!ctorParamRequirements.TryGetValue(mToken, out var set))
+                                ctorParamRequirements[mToken] = set = [];
+                            set.Add(argSlot);
+                        }
+                        else
+                        {
+                            return null;
+                        }
+                    }
+                    else if (op.Operand is OperandType.InlineMethod or OperandType.InlineTok && ctors.ContainsKey(op.Value))
+                    {
+                        if (op.Name != "newobj") return null;
+                    }
+                }
+            }
+
+            if (ctorParamRequirements.Count == 0) return sawDirectWrite ? maxBound : null;
+
+            int callSitesVerified = 0;
+            foreach (var mh in metadata.MethodDefinitions)
+            {
+                var m = metadata.GetMethodDefinition(mh);
+                if (m.RelativeVirtualAddress == 0) continue;
+                var body = pe.GetMethodBody(m.RelativeVirtualAddress);
+                var il = body.GetILBytes()!;
+                signatureWork.Charge(il.Length);
+                var ops = DecodeLookupInstructions(il);
+                HashSet<int>? entries = null;
+                for (int i = 0; i < ops.Count; i++)
+                {
+                    var op = ops[i];
+                    if (op.Name != "newobj" || !ctorParamRequirements.TryGetValue(op.Value, out var neededParams)) continue;
+                    entries ??= CollectBranchTargets(ops, il, body.ExceptionRegions);
+                    int paramCount = ctors[op.Value].ParamCount;
+                    foreach (int argSlot in neededParams)
+                    {
+                        if (argSlot != paramCount || i < 1 || entries.Contains(op.Offset)) return null;
+                        int? siteBound = null;
+                        if (i >= 2 && ops[i - 1].Name == "newarr" && TryGetInteger(ops[i - 2], out int inlineLen) &&
+                            inlineLen >= 0 && inlineLen <= maxArrayBound && !entries.Contains(ops[i - 1].Offset))
+                        {
+                            siteBound = inlineLen;
+                        }
+                        else if (Slot(ops[i - 1], "ldloc") is >= 0 and var locSlot)
+                        {
+                            siteBound = ProveConstantNewarrLocalBound(ops, locSlot, entries, maxArrayBound);
+                        }
+                        if (siteBound is null) return null;
+                        maxBound = Math.Max(maxBound, siteBound.Value);
+                        callSitesVerified++;
+                    }
+                }
+            }
+            return callSitesVerified > 0 ? maxBound : null;
+        }
+
+        private static HashSet<int> CollectBranchTargets(List<LookupInstruction> ops, byte[] bytes, ImmutableArray<ExceptionRegion> regions)
+        {
+            var entries = new HashSet<int>();
+            foreach (var region in regions)
+            {
+                entries.Add(region.TryOffset); entries.Add(region.TryOffset + region.TryLength);
+                entries.Add(region.HandlerOffset); entries.Add(region.HandlerOffset + region.HandlerLength);
+                if (region.Kind == ExceptionRegionKind.Filter) entries.Add(region.FilterOffset);
+            }
+            foreach (var op in ops)
+            {
+                if (op.Operand is OperandType.InlineBrTarget or OperandType.ShortInlineBrTarget) entries.Add(op.End + op.Value);
+                if (op.Operand == OperandType.InlineSwitch)
+                    for (int pos = op.Offset + 5; pos < op.End; pos += 4)
+                        entries.Add(op.End + BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(pos)));
+            }
+            return entries;
+        }
+
+        private static int? ProveConstantNewarrLocalBound(List<LookupInstruction> ops, int slot, HashSet<int> entries, int maxArrayBound)
+        {
+            int max = 0;
+            bool assigned = false;
+            for (int i = 0; i < ops.Count; i++)
+            {
+                var op = ops[i];
+                if (Slot(op, "ldloca") == slot) return null;
+                if (Slot(op, "stloc") != slot) continue;
+                if (i < 2 || ops[i - 1].Name != "newarr" || !TryGetInteger(ops[i - 2], out int len) ||
+                    len < 0 || len > maxArrayBound ||
+                    entries.Contains(ops[i - 1].Offset) || entries.Contains(op.Offset)) return null;
+                max = Math.Max(max, len);
+                assigned = true;
+            }
+            return assigned ? max : null;
         }
 
         private bool TryMathClampBound(List<LookupInstruction> ops, int callIndex, out int max)
