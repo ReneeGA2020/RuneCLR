@@ -11,6 +11,7 @@ public static partial class GameplayCapabilityPolicy
     {
         private readonly Dictionary<int, SignatureTypeCode> staticByteSpanConstructors = [];
         private readonly HashSet<int> provenStaticByteSpanConstructors = [];
+        private readonly HashSet<int> relaxedStackSpanConstructors = [];
         private bool decodingStaticByteSpanConstructor;
 
         private void CollectStaticByteSpanConstructors()
@@ -28,9 +29,12 @@ public static partial class GameplayCapabilityPolicy
                 var type = parent.ReadTypeHandle();
                 var readOnly = IsFrameworkTypeReference(type, "System", "ReadOnlySpan`1");
                 if (!readOnly && !IsFrameworkTypeReference(type, "System", "Span`1")) continue;
-                if (parent.ReadCompressedInteger() != 1 || parent.RemainingBytes != 1) continue;
-                var element = (SignatureTypeCode)parent.ReadByte();
+                if (parent.ReadCompressedInteger() != 1) continue;
                 var token = MetadataTokens.GetToken(handle);
+                if (relaxStructuralProofs && trustedDelegateProviders is not null)
+                    relaxedStackSpanConstructors.Add(token);
+                if (parent.RemainingBytes != 1) continue;
+                var element = (SignatureTypeCode)parent.ReadByte();
                 if (readOnly && element is SignatureTypeCode.Byte or SignatureTypeCode.Boolean)
                     staticByteSpanConstructors.Add(token, element);
                 // The writable constructor is never accepted for static RVA data.

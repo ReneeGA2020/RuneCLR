@@ -97,7 +97,14 @@ public static partial class GameplayCapabilityPolicy
                 if (ops.Any(op => op.Operand is OperandType.InlineType or OperandType.InlineTok &&
                     op.Value == MetadataTokens.GetToken(owner))) return;
                 if (!ops.Any(i => InlineToken(i) && helpers.ContainsKey(specs.GetValueOrDefault(i.Value, i.Value)))) continue;
-                if (!CheckInlineCaller(method, body, ops, helpers, specs, outer)) return;
+                if (!CheckInlineCaller(method, body, ops, helpers, specs, outer))
+                {
+                    if (!relaxStructuralProofs) return;
+                    onRelaxedProof?.Invoke($"[relaxed-proof] inline-array caller {DefinitionTypeName(method.GetDeclaringType(), 0)}::{Identifier(method.Name)}");
+                    foreach (var op in ops)
+                        if (InlineToken(op) && helpers.ContainsKey(specs.GetValueOrDefault(op.Value, op.Value)))
+                            outer.Add(op.Value);
+                }
             }
             foreach (var (token, method) in specs)
                 if (sensitive.Contains(method) && !inner.Contains(token) || helpers.ContainsKey(method) && !outer.Contains(token))

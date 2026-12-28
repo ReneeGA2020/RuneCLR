@@ -49,7 +49,9 @@ public static partial class GameplayCapabilityPolicy
         ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders = null,
         Func<AssemblyName, Assembly?>? resolveVerifiedRuntime = null,
         ImmutableDictionary<string, TrustedDelegateProvider>? privateDelegateDefinitions = null,
-        IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? privateConsumerImages = null)
+        IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? privateConsumerImages = null,
+        bool relaxStructuralProofs = false,
+        Action<string>? onRelaxedProof = null)
     {
         ArgumentNullException.ThrowIfNull(privateAssemblyIdentities);
         if (image.IsEmpty || image.Length > ManagedAssemblyInspector.MaximumImageBytes)
@@ -60,7 +62,7 @@ public static partial class GameplayCapabilityPolicy
             var reader = pe.GetMetadataReader(MetadataReaderOptions.None);
             new Inspection(reader, pe, privateAssemblyIdentities, contractAssemblyIdentity, hostInterface, allowedMethods, apiPolicy,
                 allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction, trustedDelegateProviders, resolveVerifiedRuntime,
-                privateDelegateDefinitions, privateConsumerImages).Validate();
+                privateDelegateDefinitions, privateConsumerImages, relaxStructuralProofs, onRelaxedProof).Validate();
         }
         catch (Exception error) when (error is BadImageFormatException or ArgumentException or
             InvalidOperationException or IndexOutOfRangeException or OverflowException)
@@ -180,6 +182,8 @@ public static partial class GameplayCapabilityPolicy
         private readonly bool allowSessionAssemblyNames;
         private readonly bool allowManagedDelegateConstruction;
         private readonly IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? privateConsumerImages;
+        private readonly bool relaxStructuralProofs;
+        private readonly Action<string>? onRelaxedProof;
         private bool decodingDelegateConstructor;
         private int depth;
         private int activeSpecificationBytes;
@@ -207,7 +211,9 @@ public static partial class GameplayCapabilityPolicy
             ImmutableDictionary<string, TrustedDelegateProvider>? trustedDelegateProviders = null,
             Func<AssemblyName, Assembly?>? resolveVerifiedRuntime = null,
             ImmutableDictionary<string, TrustedDelegateProvider>? privateDelegateDefinitions = null,
-            IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? privateConsumerImages = null)
+            IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? privateConsumerImages = null,
+            bool relaxStructuralProofs = false,
+            Action<string>? onRelaxedProof = null)
         {
             this.metadata = metadata;
             this.pe = pe;
@@ -231,6 +237,8 @@ public static partial class GameplayCapabilityPolicy
             this.trustedDelegateProviders = trustedDelegateProviders;
             this.privateDelegateDefinitions = privateDelegateDefinitions;
             this.privateConsumerImages = privateConsumerImages;
+            this.relaxStructuralProofs = relaxStructuralProofs;
+            this.onRelaxedProof = onRelaxedProof;
             this.resolveVerifiedRuntime = resolveVerifiedRuntime;
             if (trustedDelegateProviders is not null)
             {
@@ -966,6 +974,25 @@ public static partial class GameplayCapabilityPolicy
             return IsTrustedBclAssembly(shape.Assembly) && TrustedDelegateNames.Contains(name);
         }
 
+        private HashSet<int> RelaxStackSpanProof(byte[] bytes, MethodDefinitionHandle caller, string reason)
+        {
+            var proof = new HashSet<int>();
+            var decoded = DecodeLookupInstructions(bytes);
+            foreach (var ins in decoded)
+            {
+                if (ins.Name is "cpblk" or "initblk")
+                    throw Invalid($"IL opcode '{ins.Name}' is unsupported at IL offset {ins.Offset}.");
+                if (ins.Name == "localloc")
+                    proof.Add(ins.Offset);
+                else if (ins.Name == "newobj" &&
+                    (stackSpanWidths.ContainsKey(ins.Value) || relaxedStackSpanConstructors.Contains(ins.Value)))
+                    proof.Add(ins.Offset);
+            }
+            var m = metadata.GetMethodDefinition(caller);
+            onRelaxedProof?.Invoke($"[relaxed-proof] stackalloc {DefinitionTypeName(m.GetDeclaringType(), 0)}::{Identifier(m.Name)}: {reason}");
+            return proof;
+        }
+
         private bool TryInstructionSize(ushort value, byte[] bytes, int operandOffset, out int size)
         {
             size = 0;
@@ -1054,7 +1081,22 @@ public static partial class GameplayCapabilityPolicy
                 }
             }
             var offset = 0;
-            var stackProof = hasStackAllocation && stackSpanWidths.Count > 0 ? ProveStackSpans(bytes, branchTargets, regions, locals, caller) : null;
+            HashSet<int>? stackProof = null;
+            if (hasStackAllocation)
+            {
+                if (stackSpanWidths.Count > 0)
+                {
+                    try { stackProof = ProveStackSpans(bytes, branchTargets, regions, locals, caller); }
+                    catch (InvalidDataException error) when (relaxStructuralProofs)
+                    {
+                        stackProof = RelaxStackSpanProof(bytes, caller, error.Message);
+                    }
+                }
+                else if (relaxStructuralProofs)
+                {
+                    stackProof = RelaxStackSpanProof(bytes, caller, "Unverified stackalloc element type.");
+                }
+            }
             List<LookupInstruction>? delegateInstructions = null;
             ushort previousValue = 0;
             var previousEnd = -1;
@@ -1108,7 +1150,7 @@ public static partial class GameplayCapabilityPolicy
                     else if (staticByteSpanConstructors.ContainsKey(memberToken))
                         CheckStaticByteSpanConstruction(bytes, value, start, offset + size, thirdPreviousStart,
                             beforePreviousStart, previousStart, memberToken, branchTargets, regions, locals);
-                    else if (stackSpanWidths.ContainsKey(memberToken))
+                    else if (stackSpanWidths.ContainsKey(memberToken) || relaxedStackSpanConstructors.Contains(memberToken))
                         throw Invalid("Span pointer constructor without a proven stack allocation.");
                 }
                 if (value == 0x00D0 /* ldtoken */)

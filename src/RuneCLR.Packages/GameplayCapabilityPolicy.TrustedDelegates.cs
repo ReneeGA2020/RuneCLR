@@ -38,7 +38,20 @@ public static partial class GameplayCapabilityPolicy
         IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
         IReadOnlyCollection<TrustedDelegateProvider> trustedProviders,
         bool allowReflectionTypeTokens, bool allowSessionAssemblyNames, Func<AssemblyName, Assembly?>? resolveVerifiedRuntime,
-        IReadOnlyCollection<ReadOnlyMemory<byte>> privateAssemblyImages)
+        IReadOnlyCollection<ReadOnlyMemory<byte>> privateAssemblyImages) =>
+        ValidateWithTrustedManagedDelegates(image, privateAssemblyIdentities, contractAssemblyIdentity, apiPolicy,
+            trustedProviders, allowReflectionTypeTokens, allowSessionAssemblyNames, resolveVerifiedRuntime,
+            privateAssemblyImages, relaxStructuralProofs: false, onRelaxedProof: null);
+
+    /// <summary>Opt-in server admission overload allowing structural IL proofs (stackalloc bounds,
+    /// compiler-generated InlineArray helper callers, closed static delegate receiver provenance)
+    /// to downgrade to warning callbacks while preserving all API policy and unmanaged/PE security gates.</summary>
+    public static void ValidateWithTrustedManagedDelegates(ReadOnlyMemory<byte> image,
+        IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
+        IReadOnlyCollection<TrustedDelegateProvider> trustedProviders,
+        bool allowReflectionTypeTokens, bool allowSessionAssemblyNames, Func<AssemblyName, Assembly?>? resolveVerifiedRuntime,
+        IReadOnlyCollection<ReadOnlyMemory<byte>> privateAssemblyImages,
+        bool relaxStructuralProofs, Action<string>? onRelaxedProof = null)
     {
         ArgumentNullException.ThrowIfNull(privateAssemblyIdentities);
         ArgumentNullException.ThrowIfNull(apiPolicy);
@@ -72,7 +85,8 @@ public static partial class GameplayCapabilityPolicy
         ValidateCore(snapshot, privateAssemblyIdentities, contractAssemblyIdentity, null, null, apiPolicy,
             allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction: true,
             trustedDelegateProviders: providers.ToImmutable(), resolveVerifiedRuntime: resolveVerifiedRuntime,
-            privateDelegateDefinitions: privateDefinitions.ToImmutable(), privateConsumerImages: consumerImages);
+            privateDelegateDefinitions: privateDefinitions.ToImmutable(), privateConsumerImages: consumerImages,
+            relaxStructuralProofs: relaxStructuralProofs, onRelaxedProof: onRelaxedProof);
     }
 
     private sealed partial class Inspection
@@ -415,12 +429,20 @@ public static partial class GameplayCapabilityPolicy
             if (HandlerDifference(invoke, handler) is not { } difference) return;
             if (isStatic && staticFunctionOffset >= 0 && handler.Parameters.Length == invoke.Parameters.Length + 1
                 && IsReference(handler.Parameters[0])
-                && HandlerDifference(invoke, handler with { Parameters = handler.Parameters.RemoveAt(0) }) is null
-                && ProvesBoundDelegateReceiver(instructions ??= DecodeLookupInstructions(bytes),
+                && HandlerDifference(invoke, handler with { Parameters = handler.Parameters.RemoveAt(0) }) is null)
+            {
+                if (ProvesBoundDelegateReceiver(instructions ??= DecodeLookupInstructions(bytes),
                     staticFunctionOffset, handler.Parameters[0],
                     pe.GetMethodBody(metadata.GetMethodDefinition(caller).RelativeVirtualAddress),
                     branchTargets, regions))
-                return;
+                    return;
+                if (relaxStructuralProofs)
+                {
+                    var callerDef = metadata.GetMethodDefinition(caller);
+                    onRelaxedProof?.Invoke($"[relaxed-proof] closed-static-delegate {DefinitionTypeName(callerDef.GetDeclaringType(), 0)}::{Identifier(callerDef.Name)} IL_{offset:X4}");
+                    return;
+                }
+            }
 
             var method = metadata.GetMethodDefinition(caller);
             var callerName = DefinitionTypeName(method.GetDeclaringType(), 0) + "::" + Identifier(method.Name);

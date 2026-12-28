@@ -680,6 +680,52 @@ internal static class ExternalHostAdmissionCases
             }
             """);
         Check.Throws<InvalidDataException>(() => AdmitWith(foreignMetaBad, new ProvenCompilerApiPolicy()));
+
+        // 6. Relaxed structural proof mode: downgrades unbounded stackalloc & closed-static receiver proofs
+        //    to warning callbacks while keeping API denials (File, direct Unsafe) strictly enforced.
+        var unboundedStack = Compile("RelaxedUnboundedStack", """
+            using System;
+            namespace Author;
+            public static class Unbounded
+            {
+                public static double Run(int n)
+                {
+                    Span<double> buf = stackalloc double[n];
+                    buf[0] = 1.0;
+                    return buf[0];
+                }
+            }
+            """);
+        Check.Throws<InvalidDataException>(() => Admit(unboundedStack));
+        var relaxedWarnings = new List<string>();
+        GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(unboundedStack, [], Contract, AllowAll, [],
+            true, false, Resolve, [], relaxStructuralProofs: true, onRelaxedProof: relaxedWarnings.Add);
+        Check.Assert(relaxedWarnings.Any(w => w.Contains("stackalloc", StringComparison.Ordinal)),
+            "Expected relaxed-proof warning for unbounded stackalloc.");
+
+        var directUnsafe = Compile("RelaxedDirectUnsafe", """
+            using System.Runtime.CompilerServices;
+            namespace Author;
+            public static class BadUnsafe
+            {
+                public static int Run(int x) => Unsafe.As<int, int>(ref x);
+            }
+            """);
+        Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            directUnsafe, [], Contract, new ProvenInlineOnlyPolicy(), [], true, false, Resolve, [], relaxStructuralProofs: true));
+
+        var directFile = Compile("RelaxedDirectFile", """
+            using System.IO;
+            namespace Author;
+            public static class BadFile
+            {
+                public static bool Run(string p) => File.Exists(p);
+            }
+            """);
+        var noFilePolicy = new RuleBasedApiAccessPolicy(ApiPolicyDefault.Allow,
+            [new ApiRule("no-file", ApiRuleEffect.Exclude, TypeName: "System.IO.File")]);
+        Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+            directFile, [], Contract, noFilePolicy, [], true, false, Resolve, [], relaxStructuralProofs: true));
     }
 
     private sealed class ProvenInlineOnlyPolicy : IApiAccessPolicy
