@@ -1,0 +1,212 @@
+# Host Domain Assignment & API Policy Guide
+
+This guide brings together the key host-integration decisions for RuneCLR embedders:
+
+1. **How to assign DLLs into the three `AssemblyLoadContext` domains**
+2. **How to configure allowlists (default-deny) and denylists (default-allow)**
+3. **What the default access & reflection direction is** (untrusted code reflecting on its own domain vs. trusted/BCL/third-party assemblies, hard gates, and reflection-origin tracking boundaries)
+
+For detailed test receipts and edge-case specifications, see the reference documents linked at the end.
+
+---
+
+## 1. Assigning DLLs to Domains
+
+RuneCLR separates **trust**, **collectible lifetime**, and **execution mode** into three `AssemblyLoadContext` (ALC) domains:
+
+| Domain | Trust | Lifetime | Typical DLLs |
+| --- | --- | --- | --- |
+| **Trusted, Non-Collectible** (`Default` ALC & isolated startup ALC) | Trusted | Process-wide | Host engine/app, BCL, shared contract assemblies (`Default`); startup-selected first-party releases (`RuneCLR.TrustedUpdate`) |
+| **Trusted, Collectible** (Framework / Hot-Update ALC) | Trusted | Session- or version-scoped; unloadable | First-party hot-update modules, per-session trusted gameplay frameworks, and their private dependencies |
+| **Restricted / Untrusted, Collectible** (Author / UGC ALC) | Restricted (policy-admitted) | Session-scoped; unloadable | Player-authored UGC scripts, external plugins, and their private dependencies |
+
+Hosts can assign DLLs to these domains in three standard ways:
+
+### Option A: Built-in Grouped Session (`GroupedHostSession`)
+
+Use `GroupedHostSession` when a host wants a **trusted collectible framework domain** paired with a **restricted collectible author domain** inside one coordinated session lifecycle (shared contracts live in `Default`):
+
+```csharp
+using RuneCLR.Packages;
+using RuneCLR.Runtime;
+
+var options = new GroupedHostOptions
+{
+    // 1. Default ALC (Trusted, Non-Collectible)
+    Contract = typeof(IMyGameHost),
+    SharedAssemblies = [typeof(MySharedDto).Assembly],
+
+    // 2. Trusted, Collectible Framework ALC
+    FrameworkDirectory = frameworkDir,
+    FrameworkAssembly = "MyGame.Framework.dll",
+    FrameworkEntryType = "MyGame.Framework.Bootstrap",
+    FrameworkEntryMethod = "Initialize",
+
+    // 3. Restricted, Collectible Author ALC
+    AuthorDirectory = authorDir,
+    AuthorAssembly = "AuthorMod.dll",
+    AuthorEntryType = "AuthorMod.Entry",
+    AuthorEntryMethod = "Run",
+    AuthorApiPolicy = authorPolicy
+};
+
+using var session = GroupedHostSession.Open(options, hostInstance);
+session.InvokeFramework();
+int result = session.InvokeAuthor(42);
+```
+
+Before creating either collectible context, `GroupedHostSession.Open` reads and hashes every managed `.dll` in both role directories once (loading from the snapshotted bytes via `LoadFromStream`) and classifies each DLL deterministically in order:
+
+1. **Matches `Contract` or `SharedAssemblies` full identity** -> treated as a reference copy and ignored for loading; the `Default`-context instance is shared.
+2. **In `AuthorDirectory`, matches an approved framework DLL's full identity** -> bytes must hash identically to the framework copy (otherwise `Open` throws), and the framework ALC's instance is shared instead of duplicated into the author ALC.
+3. **Any other managed `.dll` in the directory** -> admitted as a private assembly of that role's domain (duplicate simple names and unapproved BCL/framework impersonation names are rejected).
+4. **File matching `FrameworkAssembly` / `AuthorAssembly`** -> becomes that role's primary entry assembly.
+
+See [Grouped ALC host](grouped-alc-host.md) for full lifecycle teardown (`BeginCleanup` -> `AcknowledgeCleanup` -> `CompleteCleanup` -> `Close`).
+
+### Option B: External / Custom Host Loader
+
+If your host manages its own `AssemblyLoadContext` instances (for example, integrating into an existing game engine or server loader), keep your own domain layout and call RuneCLR's static admission entry points on host-owned byte snapshots before calling `LoadFromStream`:
+
+- **`GameplayCapabilityPolicy.ValidateWithStandardManagedDelegates(...)`** — admits author IL with standard BCL delegates (`Action`, `Func`, `Predicate`, `Comparison`, `Converter`, `EventHandler`) under your `IApiAccessPolicy`.
+- **`GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(...)`** — additionally accepts host-verified delegate definitions from trusted framework assemblies (`TrustedDelegateProvider`), and offers an opt-in server overload with `relaxStructuralProofs: true` (downgrading specific structural proofs to callbacks while keeping all API policy and unmanaged/PE gates enforced).
+
+Always validate and load from the **same immutable byte buffer** so the file on disk cannot change between admission and `LoadFromStream`. See [External host admission](external-host-admission.md) and [Trusted framework delegates](trusted-framework-delegates.md).
+
+### Option C: First-Party Startup Updates (`RuneCLR.TrustedUpdate`)
+
+For first-party hot updates that should remain resident for the lifetime of the process without running inside `Default`, `RuneCLR.TrustedUpdate` verifies signed staged releases and loads the selected version into an isolated non-collectible ALC. See [Trusted update startup lifetime](trusted-update-startup-lifetime.md).
+
+---
+
+## 2. Configuring Allowlists & Denylists
+
+Both static IL admission and runtime reflection checks evaluate against the same `IApiAccessPolicy` interface. RuneCLR ships **`RuleBasedApiAccessPolicy`** in `RuneCLR.Packages` for composable allowlist / denylist configuration:
+
+```csharp
+public enum ApiRuleEffect { Include, Exclude }
+public enum ApiPolicyDefault { Allow, Deny }
+
+public sealed record ApiRule(
+    string Id,
+    ApiRuleEffect Effect,
+    string? AssemblyName = null,
+    string? Namespace = null,
+    bool IncludeChildNamespaces = true,
+    string? TypeName = null,
+    ApiTargetKind? MemberKind = null,
+    string? MemberName = null,
+    ApiMethodSignature? Signature = null);
+```
+
+### Choosing a Strategy: Denylist (`Allow`) vs. Allowlist (`Deny`)
+
+- **Denylist mode (`ApiPolicyDefault.Allow`)**: Permit general managed APIs by default, `Exclude` dangerous namespaces/types/members (e.g., `System.IO`, `System.Net`, `System.Diagnostics.Process`, `System.Runtime.InteropServices`), and optionally reopen narrow exceptions with more specific `Include` rules.
+- **Allowlist mode (`ApiPolicyDefault.Deny`)**: Deny external APIs by default and explicitly `Include` only the approved contract, framework, and BCL surface. Note that compiled C# images also reference compiler/BCL essentials (such as `System.Object`, attributes, and basic runtime types), which must be explicitly included under default-deny; passing a contract identity alone does not automatically grant permission under `RuleBasedApiAccessPolicy`.
+
+### Examples
+
+**Denylist (`ApiPolicyDefault.Allow`) with a narrow method exception:**
+
+```csharp
+using RuneCLR.Packages;
+
+IApiAccessPolicy denylistPolicy = new RuleBasedApiAccessPolicy(ApiPolicyDefault.Allow,
+[
+    new("deny-io", ApiRuleEffect.Exclude, Namespace: "System.IO"),
+    new("deny-net", ApiRuleEffect.Exclude, Namespace: "System.Net"),
+    new("deny-process", ApiRuleEffect.Exclude, TypeName: "System.Diagnostics.Process"),
+    // Reopen one exact overload inside an excluded namespace:
+    new("allow-file-exists", ApiRuleEffect.Include,
+        TypeName: "System.IO.File",
+        MemberKind: ApiTargetKind.Method,
+        MemberName: "Exists",
+        Signature: new("System.Boolean", ["System.String"], 0, false))
+]);
+```
+
+**Allowlist (`ApiPolicyDefault.Deny`) with a member exclusion:**
+
+```csharp
+IApiAccessPolicy allowlistPolicy = new RuleBasedApiAccessPolicy(ApiPolicyDefault.Deny,
+[
+    new("allow-score-type", ApiRuleEffect.Include,
+        AssemblyName: "Game.Contracts",
+        TypeName: "Game.Api.Score"),
+    // Close one dangerous method on an otherwise allowed type:
+    new("deny-score-delete", ApiRuleEffect.Exclude,
+        AssemblyName: "Game.Contracts",
+        TypeName: "Game.Api.Score",
+        MemberKind: ApiTargetKind.Method,
+        MemberName: "Delete")
+    // Plus required BCL / compiler attribute Include rules for compiled images.
+]);
+```
+
+### Matching & Precedence Rules
+
+- **AND semantics**: All non-null selectors on a single `ApiRule` must match (`AssemblyName`, `Namespace`, `TypeName`, `MemberKind`, `MemberName`, `Signature`).
+- **Order-independent specificity**: Matching rules are ranked by:
+  1. Exact method `Signature` > `MemberName` > exact `TypeName` > `Namespace` > `AssemblyName`
+  2. Deeper namespace (`A.B.C`) > shallower namespace (`A.B`)
+  3. Full assembly identity > simple assembly name > no assembly qualifier
+  4. Specified `MemberKind` > unspecified `MemberKind`
+- **Tie-breaker**: At equal specificity, **`Exclude` always wins** over `Include`.
+- **Structural container reachability**: Under `ApiPolicyDefault.Deny`, including a specific method automatically makes its containing assembly and type reachable for `ApiOperation.Reference` (so IL references and metadata lookup can resolve the container), without granting access to constructors or sibling members.
+- **Immutability**: `RuleBasedApiAccessPolicy` snapshots scalar selector values at construction and retains no `Assembly`, `Type`, `MemberInfo`, or delegate references, so it never pins collectible contexts.
+
+For full selector syntax (nested `+` types, `.ctor`, generic `!0`/`!!0` signature slots, assembly forwarding caveats), see [Composable API access rules](api-access-rules.md).
+
+---
+
+## 3. Default Rule Direction & Reflection Access Matrix
+
+A core design question for embedders is: **when untrusted author code uses reflection, what is allowed by default on its own types versus trusted types?**
+
+### Evaluation Order in `RuleBasedApiAccessPolicy`
+
+1. **Hard runtime & admission gates run first** (cannot be disabled by `ApiPolicyDefault.Allow` or `Include` rules).
+2. **Explicit `ApiRule` entries are evaluated next**, including against author-owned targets (so a host can still explicitly forbid a specific member even inside author code if desired).
+3. **If no explicit rule matches:**
+   - If the target is marked **`IsSessionCode`** by trusted IL admission or actual runtime ALC ownership (meaning the target lives in the active untrusted author domain), it is **allowed by default**. Authors can reflect on, construct, and invoke types defined in their own session assemblies without maintaining a name list.
+   - Otherwise (the target belongs to a **trusted domain** — host, framework, BCL, or third-party library), the configured **`ApiPolicyDefault` (`Allow` or `Deny`)** applies.
+
+> `IsSessionCode` is derived strictly from trusted admission or actual runtime `AssemblyLoadContext` ownership—**never** inferred from an assembly's simple name.
+
+### Default Access & Reflection Matrix
+
+| Caller Origin | Target Location | Default Behavior (no explicit rule match) | Notes |
+| --- | --- | --- | --- |
+| **Untrusted / Author ALC** | **Same Untrusted / Author ALC** (`IsSessionCode == true`) | **Allowed** | Author code can freely reflect on its own session types and members; explicit `Exclude` rules can still override specific targets. |
+| **Untrusted / Author ALC** | **Trusted ALC** (Host, Framework, BCL, Third-party) (`IsSessionCode == false`) | **Restricted by `IApiAccessPolicy`** (`ApiPolicyDefault` + `Include`/`Exclude` rules) | Both static IL references and runtime reflection (`Invoke`, `Construct`, `ReadField`, `WriteField`, `CreateDelegate`, `ReadMetadata`) go through the same evaluator. |
+| **Untrusted / Author ALC** -> calls **BCL or Third-party library** -> triggers reflection | **Any target** | **Still tracked & restricted by the author's `IApiAccessPolicy`** | BCL and third-party libraries live in trusted ALCs but are **not exempt** from reflection-origin tracking. CoreCLR's GC-safe stack walk inspects through those trusted frames back to the active author session(s) to prevent confused-deputy escalation. |
+| **Untrusted / Author ALC** -> calls **Host / Official Framework API** -> triggers internal reflection | **Framework-internal reflection** | **Exempt only at explicit host/official boundaries** | Only explicitly registered host/official framework boundaries may exempt internal reflection they trigger directly. If an author callback frame sits above the framework frame, the check fails closed immediately back to the author's policy. |
+| **Trusted Host / Framework** (no author session on stack) | **Any target** | **Normal CLR behavior** | Outside an active author session/origin, host and trusted code incur no author policy restrictions. |
+
+### Hard Gates That `ApiPolicyDefault.Allow` Never Disables
+
+Even under a permissive denylist (`ApiPolicyDefault.Allow`), the following boundaries remain enforced independently:
+
+- **Native / unmanaged code & unsafe IL**: P/Invoke, `InternalCall`, mixed-mode/R2R author images, raw pointers, and unsupported IL shapes are rejected at intake and by the required-interpreter context.
+- **Delegate construction restrictions**: Standard `Validate` / `ValidateWithApiPolicy` reject delegate native-int constructors unless the host explicitly opts into `ValidateWithStandardManagedDelegates` or `ValidateWithTrustedManagedDelegates`.
+- **Policy & loader self-protection**: Reflective access to RuneCLR's own reflection policy or loader enforcement state, unchecked dynamic assembly emission, and attempts to upgrade loads out of the author ALC (`Assembly.Load*`, `LoadFrom`, `LoadFile`, `AssemblyLoadContext.Default`) are refused regardless of `IApiAccessPolicy`.
+
+### Reflection-Origin Tracking: BCL / Third-Party vs. Official Host APIs
+
+Because BCL and third-party libraries (e.g., serializers, expression/reflection helpers) are **not** globally exempt from reflection-origin tracking:
+
+- An author script cannot bypass `Exclude` rules by asking a BCL or third-party helper to reflect on a forbidden API on its behalf.
+- Official host/framework assemblies that intentionally perform internal reflection on behalf of verified APIs (for example, internal factory construction or framework diagnostics) are checked by inspecting the first non-BCL caller directly above the reflection guard and allowing exemption **only** when that caller belongs to the host's verified framework context or registered official module IDs—failing closed immediately if an author callback frame is encountered first.
+- Narrow, audited runtime exceptions for pure internal BCL mechanics that do not expose references or escalate privilege (for example, `System.ValueType.Equals` internally reading struct fields to return a `bool`) are handled as explicit, tightly scoped method-level checks rather than broad assembly exemptions.
+
+---
+
+## 4. Related Reference Documents
+
+- [Grouped ALC host (`GroupedHostSession`)](grouped-alc-host.md)
+- [Composable API access rules (`RuleBasedApiAccessPolicy`)](api-access-rules.md)
+- [External host admission (`ValidateWithStandardManagedDelegates`)](external-host-admission.md)
+- [Trusted framework delegates (`ValidateWithTrustedManagedDelegates`)](trusted-framework-delegates.md)
+- [Automatic UGC session policy & managed loading](ugc-session-policy.md)
+- [Trusted update startup lifetime (`RuneCLR.TrustedUpdate`)](trusted-update-startup-lifetime.md)
+- [Initial gameplay capability policy (`managed-il-gameplay-v1`)](capability-policy.md)

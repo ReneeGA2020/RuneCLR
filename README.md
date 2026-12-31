@@ -70,7 +70,7 @@ See [CoreCLR integration](docs/coreclr.md) and [`docs/runeclr-dev.md`](https://g
 | --- | --- | --- | --- |
 | **Windows (x64)** | JIT / R2R | Required interpreter or guarded JIT | Full desktop host, grouped sessions, signed R2R composition, callback deadlines, CI verified |
 | **Linux (x64 / arm64)** | JIT / R2R | Required interpreter or guarded JIT | Server & desktop hosts, server `relaxStructuralProofs` intake mode, CI verified |
-| **macOS (arm64 / x64)** | JIT / R2R | Required interpreter | Desktop & Apple toolchain host, verified value stack-span ABI, CI verified |
+| **macOS (arm64 / x64)** | JIT / R2R | Required interpreter or guarded JIT (target; full validation in progress) | Desktop & Apple toolchain host, verified value stack-span ABI, CI verified |
 | **Android (arm64 / x64)** | JIT / R2R | Required interpreter or protected JIT candidate | Emulated-TLS (`API < 29`) & signal handling fixes in `runeclr/dev`, mobile session policy & batch validation |
 | **iOS (arm64)** | Precompiled R2R (AOT), seamlessly replaceable by IL hot-patch | CoreCLR interpreter (automatic when R2R body is absent) | Zero-config R2R/AOT ↔ interpreter fallback (R2R runs natively; downloaded IL runs interpreted immediately), host symbol resolver for stripped static apps; physical-device downloaded R2R acceptance tracked in [#2](https://github.com/ReneeGA2020/RuneCLR/issues/2) & [#13](https://github.com/ReneeGA2020/RuneCLR/issues/13) |
 
@@ -105,7 +105,7 @@ On PowerShell, `./eng/verify.ps1` runs the full stock-SDK verification suite. Cr
 ## Documentation
 
 - **Getting Started & Architecture:** [Getting started](docs/getting-started.md) · [Architecture](docs/architecture.md) · [Grouped ALC host](docs/grouped-alc-host.md) · [Serialization ownership](docs/serialization-ownership.md)
-- **Controlled Packaging & UGC Admission:** [Controlled packaging](docs/controlled-packaging.md) · [API access rules](docs/api-access-rules.md) · [External host admission](docs/external-host-admission.md)
+- **Controlled Packaging & UGC Admission:** [Host domain & policy guide](docs/host-policy-guide.md) · [Controlled packaging](docs/controlled-packaging.md) · [API access rules](docs/api-access-rules.md) · [External host admission](docs/external-host-admission.md)
 - **Trusted Updates:** [Release signing](docs/trusted-release-signing.md) · [Release staging](docs/trusted-release-staging.md) · [Release recovery](docs/trusted-release-recovery.md)
 - **CoreCLR Runtime & Platforms:** [CoreCLR integration](docs/coreclr.md) · [Execution strategy](docs/execution-strategy.md) · [Runtime platform baseline](docs/runtime-platform-baseline.md) · [Runtime fork index](docs/runtime-fork.md) · [Upstream bug register](docs/upstream-bugs/README.md)
 - **Planning & Contributing:** [Product direction](docs/product-direction.md) · [Roadmap](docs/roadmap.md) · [Security](SECURITY.md) · [Development guide](docs/development.md) · [Contributor instructions](AGENTS.md)

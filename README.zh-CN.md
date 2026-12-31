@@ -70,7 +70,7 @@ RuneCLR 将**信任等级**、**可回收生命周期**与**执行策略**拆分
 | --- | --- | --- | --- |
 | **Windows (x64)** | JIT / R2R | 强制解释或受保护 JIT | 完整桌面宿主、分组会话、签名 R2R 组合、回调超时边界，CI 持续验证 |
 | **Linux (x64 / arm64)** | JIT / R2R | 强制解释或受保护 JIT | 服务端与桌面宿主、服务端 `relaxStructuralProofs` 准入模式，CI 持续验证 |
-| **macOS (arm64 / x64)** | JIT / R2R | 强制解释 | 桌面与 Apple 工具链宿主、已验证值类型栈 `Span` ABI，CI 持续验证 |
+| **macOS (arm64 / x64)** | JIT / R2R | 强制解释或受限 JIT（预期目标，完整验证中） | 桌面与 Apple 工具链宿主、已验证值类型栈 `Span` ABI，CI 持续验证 |
 | **Android (arm64 / x64)** | JIT / R2R | 强制解释或受保护 JIT 候选 | `runeclr/dev` 含 `API < 29` 模拟 TLS 与信号处理修复、移动端会话策略与批量计量验证 |
 | **iOS (arm64)** | 预编译 R2R (AOT)，可随时用 IL 热更无缝接管 | CoreCLR 解释器（无 R2R 体时自动切换） | 零配置 R2R/AOT ↔ 解释自动切换（有 R2R 自动原生执行，无 R2R / 紧急下发纯 IL 自动解释执行）、支持静态宿主去符号解析；iOS 真机端到端下载 R2R 验收持续在 [#2](https://github.com/ReneeGA2020/RuneCLR/issues/2) 与 [#13](https://github.com/ReneeGA2020/RuneCLR/issues/13) 跟踪 |
 
@@ -105,7 +105,7 @@ PowerShell 环境可运行 `./eng/verify.ps1` 执行完整的标准 SDK 验证�
 ## 文档导航
 
 - **入门与架构：** [入门指南](docs/getting-started.md) · [总体架构](docs/architecture.md) · [分组 ALC 宿主](docs/grouped-alc-host.md) · [序列化所有权](docs/serialization-ownership.md)
-- **受控打包与 UGC 准入：** [受控打包](docs/controlled-packaging.md) · [API 访问规则](docs/api-access-rules.md) · [外部宿主准入](docs/external-host-admission.md)
+- **受控打包与 UGC 准入：** [宿主域划分与策略配置指南](docs/host-policy-guide.md) · [受控打包](docs/controlled-packaging.md) · [API 访问规则](docs/api-access-rules.md) · [外部宿主准入](docs/external-host-admission.md)
 - **第一方可信更新：** [发布签名](docs/trusted-release-signing.md) · [版本暂存](docs/trusted-release-staging.md) · [失败恢复](docs/trusted-release-recovery.md)
 - **CoreCLR 运行时与平台：** [CoreCLR 集成](docs/coreclr.md) · [执行策略](docs/execution-strategy.md) · [平台编译基线](docs/runtime-platform-baseline.md) · [运行时分支索引](docs/runtime-fork.md) · [上游缺陷档案](docs/upstream-bugs/README.md)
 - **规划与协作：** [产品方向](docs/product-direction.md) · [路线图](docs/roadmap.md) · [安全说明](SECURITY.md) · [开发交接](docs/development.md) · [贡献约定](AGENTS.md)
