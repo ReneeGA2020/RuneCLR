@@ -60,6 +60,7 @@ RuneCLR 将**信任等级**、**可回收生命周期**与**执行策略**拆分
 - **按上下文执行模式选择**：不可变的强制解释（Required Interpreter）可回收 `AssemblyLoadContext`，以及桌面 x64 与 Android ARM64 上的受保护作者 JIT 候选。
 - **会话级反射与加载策略**：零分配固定参数原生策略桥接、GC-safe 调用栈来源检查与可选 `Environment` 读取守卫。
 - **解释器回调 Epoch Deadline**：为解释执行回调提供可选时钟/epoch 预算及有界 `finally` 清理配额。
+- **防炸堆栈软溢出兜底（Protected JIT Stack Guard）**：可选开关 `RuneCLR.EnableProtectedJitStackGuard` 在受保护 JIT 作者上下文的非叶子方法中插入零分配快速路径栈水位检查，在撞上操作系统栈保护页强杀宿主进程之前提前抛出可捕获的 `InsufficientExecutionStackException`，并在展开时跳过作者 `catch`/`filter`（以及嵌套溢出时的作者 `finally`），将无限递归隔离在单个会话内——详见 [宿主域划分与策略配置指南](docs/host-policy-guide.md#4-process-crash-containment-soft-stack-overflow-guard)。
 - **跨平台原生嵌入与 Collectible 卸载修复**：Unix/Apple 宿主符号解析钩子（支持 iOS/macOS `strip` 后的静态链接宿主）、Android ARM64 `FEATURE_EMULATED_TLS` 与信号处理兼容性修复，以及 CoreLib / CoreCLR VM / `System.Text.Json` 中多项阻止可回收 ALC 卸载的泄漏修复（通用修复正持续向 `dotnet/runtime` 上游提交）。
 
 构建方法与上游同步策略见 [CoreCLR 集成文档](docs/coreclr.md) 与 [`docs/runeclr-dev.md`](https://github.com/ReneeGA2020/runtime/blob/runeclr/dev/docs/runeclr-dev.md)。

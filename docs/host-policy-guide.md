@@ -201,7 +201,24 @@ Because BCL and third-party libraries (e.g., serializers, expression/reflection 
 
 ---
 
-## 4. Related Reference Documents
+## 4. Process-Crash Containment: Soft Stack Overflow Guard
+
+In stock CoreCLR, an unbounded recursion inside a script exhausts the thread stack, hits the OS guard page, and triggers an uncatchable `StackOverflowException` that **aborts the entire host process**—crashing a game client or taking down every co-hosted session on a server node.
+
+When paired with the companion runtime (`ReneeGA2020/runtime`, branch `runeclr/dev`), RuneCLR provides an opt-in **Protected JIT soft stack overflow guard** to contain runaway recursion at the session boundary instead of crashing the process:
+
+- **Opt-in host switch (`RuneCLR.EnableProtectedJitStackGuard`, default off):** Enabled by the trusted host via `coreclr_initialize` / `runtimeconfig` properties or `AppContext.SetSwitch("RuneCLR.EnableProtectedJitStackGuard", true)`. Attempts to toggle this switch from guarded JIT or interpreter-required author frames are rejected with `UnauthorizedAccessException`.
+- **Zero-allocation fast-path guard in non-leaf author methods:** After JIT inlining, non-leaf methods in Protected JIT author contexts (skipping pure leaf methods) emit a lightweight stack-guard check (`CORINFO_HELP_RUNECLR_STACK_GUARD`) backed by a `[ThreadStatic]` per-thread soft limit with `min(256 KiB, stackSize / 4)` headroom. The hot path performs a single unsigned comparison with zero heap allocation, zero locking, and zero FCall transitions.
+- **Catchable exception before hitting the OS guard page:** Reaching the soft limit throws a normal, catchable **`InsufficientExecutionStackException`** before touching the OS guard page, allowing the trusted host boundary to catch the fault and retire only the offending author session.
+- **Anti-escape unwind hardening (`catch` / `finally` containment):** While `InsufficientExecutionStackException` unwinds through Protected JIT author frames:
+  - Author `catch` and exception `filter` clauses are bypassed so scripts cannot swallow the fault or re-recurse inside `catch` blocks.
+  - Normal author `finally` / `fault` clauses still run on the initial unwind (preserving routine `lock` / `Monitor.Exit` and resource cleanup).
+  - If an author `finally` / `fault` block itself triggers a nested stack overflow (e.g. `finally { Recurse(); }`), the nested unwind skips author `finally` / `fault` clauses and unwinds straight to the trusted host boundary in constant stack space.
+- **Combined with static stack bounds & limits:** Static IL admission bounds author `stackalloc` usage so a single frame cannot jump past the soft headroom. This guard specifically hardens Protected JIT author frames; extreme native-stack exhaustion outside guarded frames still falls back to OS stack protection (and high-risk multi-tenant servers should continue pairing RuneCLR with process/container isolation).
+
+---
+
+## 5. Related Reference Documents
 
 - [Grouped ALC host (`GroupedHostSession`)](grouped-alc-host.md)
 - [Composable API access rules (`RuleBasedApiAccessPolicy`)](api-access-rules.md)
