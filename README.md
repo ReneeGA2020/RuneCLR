@@ -37,6 +37,8 @@ RuneCLR treats **trust level**, **collectible lifetime**, and **execution policy
 
 Being **collectible** does not force a module into interpretation: a **trusted collectible domain** runs at full native JIT/R2R speed while still allowing clean version switching and per-session static reset. Using `GroupedHostSession`, a host can also pair a trusted collectible framework domain with a restricted collectible author domain in one session group so both share clean startup, teardown, and GC collection boundaries (see [Grouped ALC host](docs/grouped-alc-host.md)).
 
+**Not all trusted code shares the same reflection-tracking privilege:** even though .NET BCL (Microsoft) APIs and third-party libraries live in trusted contexts, they are **not exempt** from runtime reflection-origin tracking. When restricted author code calls into a BCL or third-party helper (such as a serializer or reflection utility), RuneCLR's GC-safe stack-origin walk inspects through those trusted frames back to the active author session(s) and enforces their API policy—preventing confused-deputy privilege escalation. Only explicit **host / official API boundaries** are granted reflection-tracking exemption, where the host itself enforces its own contract and capability checks.
+
 ## Architecture & Repository Components
 
 | Project | Responsibility |
