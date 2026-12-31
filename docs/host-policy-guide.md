@@ -203,7 +203,9 @@ Because BCL and third-party libraries (e.g., serializers, expression/reflection 
 
 ## 4. Process-Crash Containment: Soft Stack Overflow Guard
 
-In stock CoreCLR, an unbounded recursion inside a script exhausts the thread stack, hits the OS guard page, and triggers an uncatchable `StackOverflowException` that **aborts the entire host process**—crashing a game client or taking down every co-hosted session on a server node.
+In stock CoreCLR, an unbounded recursion inside a script—whether an accidental author bug or a deliberate attack—exhausts the thread stack, hits the OS guard page, and triggers an uncatchable `StackOverflowException` that **immediately aborts the entire host process**.
+
+**Why this is critical on operator-hosted servers:** On a client, a fatal stack overflow crashes one player's process. On a **server that you operate while executing untrusted code from multiple authors inside the same process** (for example, one game-server or plugin-host process concurrently running dozens or hundreds of rooms/sessions from different authors), a single uncatchable `StackOverflowException` creates an unacceptable **blast radius**: one faulty or malicious script kills the entire process and disconnects every innocent room and unrelated author's session sharing that process. Containing stack exhaustion into a catchable, session-scoped fault is essential so the host can terminate and unload only the offending session while all other co-hosted sessions keep running uninterrupted.
 
 When paired with the companion runtime (`ReneeGA2020/runtime`, branch `runeclr/dev`), RuneCLR provides an opt-in **Protected JIT soft stack overflow guard** to contain runaway recursion at the session boundary instead of crashing the process:
 
