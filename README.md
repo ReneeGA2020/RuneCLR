@@ -25,6 +25,18 @@ Supporting hot updates on platforms that restrict runtime JIT—most notably **i
 
 "Hot update" in RuneCLR operates at **module and session boundaries** (loading new versions, switching sessions, and retiring old contexts without restarting the process). In-place patching of active call stacks and automatic migration of live object graphs are intentionally out of scope.
 
+## Context & Trust Layering
+
+RuneCLR treats **trust level**, **collectible lifetime**, and **execution policy** as separate dimensions, organizing code into three distinct `AssemblyLoadContext` domains:
+
+| Domain (`AssemblyLoadContext`) | Trust | Lifetime | Execution Mode | Typical Code |
+| --- | --- | --- | --- | --- |
+| **Trusted, Non-Collectible** (Default ALC) | Trusted | Process-wide (resident) | Full native speed (JIT / precompiled R2R) | Host bridge, BCL, stable shared contracts, and core libraries |
+| **Trusted, Collectible** (Trusted update / framework ALC) | Trusted | Session- or version-scoped; unloadable with fresh static state | Full native speed where supported (JIT / R2R; on iOS, R2R runs natively and emergency IL hot-patches fall back to the interpreter automatically) | First-party hot-update modules, per-session trusted gameplay frameworks, and their private dependencies |
+| **Restricted / Untrusted, Collectible** (Author / UGC ALC) | Restricted (admitted by policy) | Session-scoped; unloadable with deterministic teardown | Policy-controlled: required IL interpreter by default (with reflection-origin checks, `Environment` guards, and callback epoch deadlines), or opt-in guarded JIT candidates on supported platforms | Player-authored UGC scripts, custom modes/maps, third-party plugins, and their private dependencies |
+
+Being **collectible** does not force a module into interpretation: a **trusted collectible domain** runs at full native JIT/R2R speed while still allowing clean version switching and per-session static reset. Using `GroupedHostSession`, a host can also pair a trusted collectible framework domain with a restricted collectible author domain in one session group so both share clean startup, teardown, and GC collection boundaries (see [Grouped ALC host](docs/grouped-alc-host.md)).
+
 ## Architecture & Repository Components
 
 | Project | Responsibility |
