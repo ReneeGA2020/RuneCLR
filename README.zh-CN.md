@@ -11,7 +11,7 @@ RuneCLR 让桌面、服务端与移动端应用（**Windows、Linux、macOS、An
 ## 为什么选择 RuneCLR
 
 - **宿主与脚本统一使用 C#。** 宿主代码、可信热更模块与作者脚本全部使用标准现代 C#，直接共享 CLR 类型、托管对象与 GC，避免 Lua/JS 方案常见的跨语言绑定、对象桥接与双工具链维护成本。
-- **跨平台混合执行（JIT / R2R + CoreCLR 解释器）。** 在支持 JIT 的平台（Windows、Linux、macOS、Android）上，可信代码可使用常规 JIT 或 R2R 原生执行，受限作者上下文可按策略启用强制解释或受保护 JIT；在禁用 JIT 的平台（iOS）上，预编译 R2R 原生代码与 CoreCLR 解释器协同工作，由解释器补齐动态加载且无可用预编译体的 IL 方法。
+- **跨平台混合执行，以及 R2R/AOT 与解释模式的无缝切换。** 在支持 JIT 的平台（Windows、Linux、macOS、Android）上，可信代码可使用常规 JIT 或 R2R 原生执行，受限作者上下文可按策略启用强制解释或受保护 JIT；在禁用 JIT 的平台（如 **iOS**）上，原生执行与解释执行之间**无需预先划分模块或做特殊配置**，仅由是否包含可用 R2R 预编译体自动决定：**有 R2R 预编译体的自动走 AOT 原生执行，没有 R2R 预编译体的自动走 CoreCLR 解释执行。** 因此，原本随包 R2R 全速运行的 DLL 一旦需要紧急热更，可直接下发纯 IL DLL 即刻以解释模式生效止血，后续版本重新预编译 R2R 后又自动恢复原生性能，业务代码和调用方无需任何修改。
 - **可控的会话生命周期与可回收卸载。** 脚本会话运行在可回收 `AssemblyLoadContext` 中，支持单进程内反复加载、版本切换、显式清理与 GC 卸载；提供分组多上下文宿主（`GroupedHostSession`），在同一会话组内将宿主共享契约、可信框架与作者脚本分层隔离。
 - **静态 IL 准入证明 + 运行时策略。** 除第一方热更新外，RuneCLR 提供基于 Roslyn 的受控编译、可组合 API 白名单/黑名单规则、静态 IL 结构与内存安全证明（如受限栈 `Span`、内联数组、静态只读缓冲区、自有程序集元数据与嵌入资源证明）、运行时反射来源校验与可选的解释器回调超时边界。
 - **紧贴上游 CoreCLR，而非独立维护第三方解释器。** 配套运行时分支 [`ReneeGA2020/runtime` (`runeclr/dev`)](https://github.com/ReneeGA2020/runtime/tree/runeclr/dev) 持续跟进微软上游 `dotnet/runtime` 主线，并将通用的 Collectible ALC 与移动端运行时修复回馈上游。
@@ -58,7 +58,7 @@ RuneCLR 中的“热更新”作用于**模块与会话边界**（在不重启�
 | **Linux (x64 / arm64)** | JIT / R2R | 强制解释或受保护 JIT | 服务端与桌面宿主、服务端 `relaxStructuralProofs` 准入模式，CI 持续验证 |
 | **macOS (arm64 / x64)** | JIT / R2R | 强制解释 | 桌面与 Apple 工具链宿主、已验证值类型栈 `Span` ABI，CI 持续验证 |
 | **Android (arm64 / x64)** | JIT / R2R | 强制解释或受保护 JIT 候选 | `runeclr/dev` 含 `API < 29` 模拟 TLS 与信号处理修复、移动端会话策略与批量计量验证 |
-| **iOS (arm64)** | 预编译 R2R (AOT) | CoreCLR 解释器（并推进 R2R 热更） | 支持静态宿主去符号解析、模拟器与真机 R2R 入口验证；iOS 真机端到端下载 R2R 热更新验收持续在 [#2](https://github.com/ReneeGA2020/RuneCLR/issues/2) 与 [#13](https://github.com/ReneeGA2020/RuneCLR/issues/13) 跟踪 |
+| **iOS (arm64)** | 预编译 R2R (AOT)，可随时用 IL 热更无缝接管 | CoreCLR 解释器（无 R2R 体时自动切换） | 零配置 R2R/AOT ↔ 解释自动切换（有 R2R 自动原生执行，无 R2R / 紧急下发纯 IL 自动解释执行）、支持静态宿主去符号解析；iOS 真机端到端下载 R2R 验收持续在 [#2](https://github.com/ReneeGA2020/RuneCLR/issues/2) 与 [#13](https://github.com/ReneeGA2020/RuneCLR/issues/13) 跟踪 |
 
 > **当前阶段说明：** RuneCLR 已从早期原型验证推进到跨平台运行时与实际引擎集成阶段（涵盖静态 IL 准入证明、分组可回收会话、运行时反射来源策略与多平台 CoreCLR 嵌入）；面向外部开箱即用的移动端发布版 SDK 以及完整的 iOS 真机下载 R2R 端到端验收仍在持续推进中。
 
