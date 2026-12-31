@@ -33,15 +33,25 @@ public static partial class GameplayCapabilityPolicy
                 var token = MetadataTokens.GetToken(handle);
                 if (relaxStructuralProofs && trustedDelegateProviders is not null)
                     relaxedStackSpanConstructors.Add(token);
-                if (parent.RemainingBytes != 1) continue;
-                var element = (SignatureTypeCode)parent.ReadByte();
-                if (readOnly && element is SignatureTypeCode.Byte or SignatureTypeCode.Boolean)
-                    staticByteSpanConstructors.Add(token, element);
-                // The writable constructor is never accepted for static RVA data.
-                if (trustedDelegateProviders is not null && ElementWidth(element) is > 0 and var width)
+                if (parent.RemainingBytes == 1)
                 {
-                    stackSpanWidths.Add(token, width);
-                    scalarSpanConstructors.Add(token, element);
+                    var element = (SignatureTypeCode)parent.ReadByte();
+                    if (readOnly && element is SignatureTypeCode.Byte or SignatureTypeCode.SByte or SignatureTypeCode.Boolean)
+                        staticByteSpanConstructors.Add(token, element);
+                    // The writable constructor is never accepted for static RVA data.
+                    if (trustedDelegateProviders is not null && ElementWidth(element) is > 0 and var width)
+                    {
+                        stackSpanWidths.Add(token, width);
+                        scalarSpanConstructors.Add(token, element);
+                    }
+                    continue;
+                }
+                if (readOnly && parent.RemainingBytes > 1 && parent.ReadByte() == (byte)SignatureTypeKind.ValueType)
+                {
+                    var enumHandle = parent.ReadTypeHandle();
+                    if (parent.RemainingBytes == 0 &&
+                        EnumStorage(enumHandle) is (SignatureTypeCode.Byte or SignatureTypeCode.SByte) and var enumStorage)
+                        staticByteSpanConstructors.Add(token, enumStorage);
                 }
             }
         }

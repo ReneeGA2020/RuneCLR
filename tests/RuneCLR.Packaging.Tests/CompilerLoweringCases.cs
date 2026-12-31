@@ -54,6 +54,101 @@ internal static class CompilerLoweringCases
                 """, typeof(object).Assembly.Location, typeof(BitArray).Assembly.Location);
             Inspect(bytes, new RecordingPolicy());
         });
+        yield return ("Readonly one-byte enum and sbyte collection expressions are read from bounded compiler data", () =>
+        {
+            var valid = Compile("""
+                using System;
+                public enum ClassId : byte { Sword = 0, Body = 1, Formation = 2 }
+                public enum SignedKind : sbyte { Neg = -1, Zero = 0, Pos = 1 }
+                public static class Example
+                {
+                    public static bool KeyFits(byte target)
+                    {
+                        foreach (var cls in (ReadOnlySpan<ClassId>)[ClassId.Sword, ClassId.Body, ClassId.Formation])
+                            if ((byte)cls == target) return true;
+                        return false;
+                    }
+
+                    public static ReadOnlySpan<SignedKind> SignedValues() => [SignedKind.Neg, SignedKind.Zero, SignedKind.Pos];
+
+                    public static int SumOffsets()
+                    {
+                        ReadOnlySpan<sbyte> offsets = [-2, 0, 5];
+                        int total = 0;
+                        foreach (var offset in offsets) total += offset;
+                        return total;
+                    }
+
+                    public static int CombineWithStackalloc(byte target)
+                    {
+                        Span<int> counts = stackalloc int[3];
+                        int hits = 0;
+                        foreach (var cls in (ReadOnlySpan<ClassId>)[ClassId.Sword, ClassId.Body, ClassId.Formation])
+                            if ((byte)cls == target) { counts[(int)cls]++; hits++; }
+                        return hits + counts[0];
+                    }
+                }
+                """, typeof(object).Assembly.Location);
+            // Both without and with verified runtime resolution (which also registers verified value-type span ctors in stackSpanWidths).
+            Inspect(valid, new RecordingPolicy());
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(valid, [], typeof(RuneCLR.IMapScript).Assembly.FullName!,
+                new RecordingPolicy(), [], true, true, System.Reflection.Assembly.Load);
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(valid, [], typeof(RuneCLR.IMapScript).Assembly.FullName!,
+                new RecordingPolicy(), [], true, true, System.Reflection.Assembly.Load, [], relaxStructuralProofs: true);
+
+            var sameEnumWithStackalloc = Compile("""
+                using System;
+                public enum ClassId : byte { Sword = 0, Body = 1, Formation = 2 }
+                public static class Example
+                {
+                    public static bool CombineWithSameEnumStackalloc(byte target)
+                    {
+                        Span<ClassId> seen = stackalloc ClassId[3];
+                        seen[0] = (ClassId)target;
+                        foreach (var cls in (ReadOnlySpan<ClassId>)[ClassId.Sword, ClassId.Body, ClassId.Formation])
+                            if (cls == seen[0]) return true;
+                        return false;
+                    }
+                }
+                """, typeof(object).Assembly.Location);
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(sameEnumWithStackalloc, [], typeof(RuneCLR.IMapScript).Assembly.FullName!,
+                new RecordingPolicy(), [], true, true, System.Reflection.Assembly.Load);
+
+            // External verified runtime one-byte enum requires verified runtime resolution.
+            var runtimeFacade = Path.Combine(AppContext.BaseDirectory, "refs", "System.Runtime.dll");
+            var runtimeEnum = Compile("""
+                using System;
+                using System.Reflection.Metadata;
+                public static class Example
+                {
+                    public static bool HasRuntimeByteEnum(SignatureTypeCode code)
+                    {
+                        foreach (var candidate in (ReadOnlySpan<SignatureTypeCode>)[SignatureTypeCode.Byte, SignatureTypeCode.SByte])
+                            if (candidate == code) return true;
+                        return false;
+                    }
+                }
+                """, runtimeFacade, typeof(System.Reflection.Metadata.SignatureTypeCode).Assembly.Location);
+            Check.Throws<InvalidDataException>(() => Inspect(runtimeEnum, new RecordingPolicy()));
+            GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(runtimeEnum, [], typeof(RuneCLR.IMapScript).Assembly.FullName!,
+                new RecordingPolicy(), [], true, true, System.Reflection.Assembly.Load);
+
+            // Arbitrary pointers, writable spans, and multi-byte enum pointer constructors remain rejected.
+            foreach (var badSource in new[]
+            {
+                "using System; public enum ClassId : byte { A = 0 } public static class Bad { public static unsafe ReadOnlySpan<ClassId> FromPtr(ClassId* p) => new(p, 1); }",
+                "using System; public enum ClassId : byte { A = 0 } public static class Bad { public static unsafe Span<ClassId> Writable(ClassId* p) => new(p, 1); }",
+                "using System; public enum IntKind : int { A = 0 } public static class Bad { public static unsafe ReadOnlySpan<IntKind> Wide(IntKind* p) => new(p, 1); }",
+                "using System; public static class Bad { public static unsafe ReadOnlySpan<sbyte> FromPtr(sbyte* p) => new(p, 1); }"
+            })
+            {
+                var bad = CompileUnsafe(badSource, typeof(object).Assembly.Location);
+                Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+                    bad, [], typeof(RuneCLR.IMapScript).Assembly.FullName!, new RecordingPolicy(), [], true, true, System.Reflection.Assembly.Load));
+                Check.Throws<InvalidDataException>(() => GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
+                    bad, [], typeof(RuneCLR.IMapScript).Assembly.FullName!, new RecordingPolicy(), [], true, true, System.Reflection.Assembly.Load, [], relaxStructuralProofs: true));
+            }
+        });
         yield return ("Environment reference markers distinguish the exact guarded members", () =>
         {
             var runtimeFacade = Path.Combine(AppContext.BaseDirectory, "refs", "System.Runtime.dll");
@@ -81,6 +176,13 @@ internal static class CompilerLoweringCases
     private static byte[] Compile(string source, params string[] references)
     {
         var result = SourceCompiler.Compile("CompilerLowering", [new("Example.cs", source)], references);
+        Check.Assert(result.Succeeded, string.Join(", ", result.Diagnostics.Select(d => d.Message)));
+        return result.Assembly!;
+    }
+
+    private static byte[] CompileUnsafe(string source, params string[] references)
+    {
+        var result = SourceCompiler.Compile("CompilerLoweringUnsafe", [new("Example.cs", source)], references, allowUnsafe: true);
         Check.Assert(result.Succeeded, string.Join(", ", result.Diagnostics.Select(d => d.Message)));
         return result.Assembly!;
     }
