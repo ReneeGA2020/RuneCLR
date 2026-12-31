@@ -31,7 +31,7 @@ RuneCLR treats **trust level**, **collectible lifetime**, and **execution policy
 
 | Domain (`AssemblyLoadContext`) | Trust | Lifetime | Execution Mode | Typical Code |
 | --- | --- | --- | --- | --- |
-| **Trusted, Non-Collectible** (Default ALC) | Trusted | Process-wide (resident) | Full native speed (JIT / precompiled R2R) | Host bridge, BCL, stable shared contracts, and core libraries |
+| **Trusted, Non-Collectible** (Default ALC & isolated startup update ALC) | Trusted | Process-wide (resident) | Full native speed (JIT / precompiled R2R) | Host bridge, BCL, and stable shared contracts in `Default`; startup-selected first-party releases in an isolated non-collectible ALC (`RuneCLR.TrustedUpdate`) |
 | **Trusted, Collectible** (Trusted update / framework ALC) | Trusted | Session- or version-scoped; unloadable with fresh static state | Full native speed where supported (JIT / R2R; on iOS, R2R runs natively and emergency IL hot-patches fall back to the interpreter automatically) | First-party hot-update modules, per-session trusted gameplay frameworks, and their private dependencies |
 | **Restricted / Untrusted, Collectible** (Author / UGC ALC) | Restricted (admitted by policy) | Session-scoped; unloadable with deterministic teardown | Policy-controlled: required IL interpreter by default (with reflection-origin checks, `Environment` guards, and callback epoch deadlines), or opt-in guarded JIT candidates on supported platforms | Player-authored UGC scripts, custom modes/maps, third-party plugins, and their private dependencies |
 
