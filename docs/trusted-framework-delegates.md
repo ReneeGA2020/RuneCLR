@@ -29,7 +29,38 @@ public sealed class TrustedDelegateProvider
     public ImmutableArray<string> DelegateTypeNames { get; }
     public static TrustedDelegateProvider Create(
         ReadOnlyMemory<byte> providerImage, params string[] delegateTypeNames);
+    public static TrustedDelegateProvider CreateReferenceOnly(
+        ReadOnlyMemory<byte> providerImage);
+
+    // Compact, bounded, fail-closed binary persistence for cross-process cold-start caching.
+    public byte[] SerializeCache();
+    public static bool TryDeserializeCache(
+        ReadOnlySpan<byte> data,
+        string expectedAssemblyIdentity,
+        string expectedImageSha256,
+        out TrustedDelegateProvider? provider);
 }
+
+// Precomputed closure across trusted providers and author-private sibling images (eliminates O(N^2) rescans).
+public sealed class GameplayCapabilityPolicy.PreparedDelegateClosure { ... }
+
+public static GameplayCapabilityPolicy.PreparedDelegateClosure
+    GameplayCapabilityPolicy.PrepareDelegateClosure(
+        IReadOnlyCollection<string> privateAssemblyIdentities,
+        IReadOnlyCollection<TrustedDelegateProvider> trustedProviders,
+        IReadOnlyCollection<ReadOnlyMemory<byte>>? privateAssemblyImages = null);
+
+public static void GameplayCapabilityPolicy.ValidateWithPreparedDelegateClosure(
+    ReadOnlyMemory<byte> image,
+    IReadOnlyCollection<string> privateAssemblyIdentities,
+    string contractAssemblyIdentity,
+    IApiAccessPolicy apiPolicy,
+    GameplayCapabilityPolicy.PreparedDelegateClosure closure,
+    bool allowReflectionTypeTokens = false,
+    bool allowSessionAssemblyNames = false,
+    Func<AssemblyName, Assembly?>? resolveVerifiedRuntime = null,
+    bool relaxStructuralProofs = false,
+    Action<string>? onRelaxedProof = null);
 
 public static void GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(
     ReadOnlyMemory<byte> image,
@@ -113,6 +144,36 @@ establish asynchronous scheduling, callback drain or execution budgets.
 - Own callback registration, drain, resource cleanup and retirement. A legal
   framework delegate can retain an author context; observe collection after
   execution stacks return.
+
+## Cold-start performance, caching & parallel admission
+
+- **Precompute `PreparedDelegateClosure` once per author graph:** When admitting
+  multiple author-private assemblies in one session, call
+  `GameplayCapabilityPolicy.PrepareDelegateClosure(...)` once and pass the
+  resulting immutable `PreparedDelegateClosure` into
+  `ValidateWithPreparedDelegateClosure(...)` for each assembly. `PrepareDelegateClosure`
+  extracts private sibling delegate definitions in parallel and eliminates
+  repeated `O(N^2)` sibling rescans across assemblies.
+- **Persist `TrustedDelegateProvider` evidence across restarts:** Hosts with
+  large trusted framework providers can serialize verified `TrustedDelegateProvider`
+  instances via `SerializeCache()` and reload them in fresh processes with
+  `TryDeserializeCache(bytes, expectedIdentity, expectedSha256, out var provider)`.
+  Deserialization enforces strict size/count bounds, validates format magic and
+  expected identity/SHA-256, and fails closed (`false`) on any mismatch or
+  corruption so the host falls back to live `Create(...)`.
+- **Intra-assembly parallel method scanning:** For larger author assemblies
+  (256+ `MethodDefinition` rows on multi-core machines), `GameplayCapabilityPolicy`
+  scans ordinary method bodies in parallel across up to 4 worker threads using
+  read-only `MetadataReader` views and zero-allocation `BlobReader` passes.
+  Complex proofs, uncached references, and errors are deferred and replayed
+  sequentially in ascending row order so diagnostics (`WithMethodContext`) and
+  `WorkBudget` enforcement remain deterministic. Worker threads never invoke
+  `IApiAccessPolicy.Evaluate(...)`, keeping existing single-threaded policy
+  implementations safe for single-assembly calls.
+- **Lazy evidence creation on static cache hits:** Hosts that pair admission
+  with `AdmissionResultCache` should check the cache key first (using scalar
+  `ProviderEvidenceFingerprint` inputs) and only construct or deserialize
+  `TrustedDelegateProvider` evidence when at least one assembly misses the cache.
 
 ## Verification scope
 

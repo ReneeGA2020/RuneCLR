@@ -1,5 +1,7 @@
 # Execution strategy
 
+> **Policy update (2027-01):** On JIT-capable non-iOS platforms (Windows, Linux, macOS, Android), RuneCLR no longer uses an interpreter-only execution policy for UGC. **Protected JIT (guarded JIT)**—paired with static IL admission, runtime reflection-origin enforcement, `Environment` guards, and the opt-in soft stack overflow guard (`RuneCLR.EnableProtectedJitStackGuard`)—is now the minimum execution baseline, and the earlier JIT-certification ceremony is retired. The CoreCLR IL interpreter is used on JIT-restricted platforms such as **iOS** (automatically invoked when a method has no usable R2R body). See [README.md](../README.md), [Host domain & policy guide](host-policy-guide.md), and [Roadmap](roadmap.md). The October 2026 sections below are retained for historical context.
+
 ## Shared foundation and trusted hot updates - clarified 2026-10-15
 
 RuneCLR first supports C# iOS hot-update scripting, then adds UGC management.
@@ -80,9 +82,10 @@ Desktop measurements do not establish Android or iOS support.
 - The restricted UGC profile accepts IL and must execute map-owned methods
   through the selected interpreter path. Constructors, generic map methods,
   callbacks and private dependencies must be considered, not just OnTick.
-- Map authors cannot opt themselves into JIT or native execution. Unsupported
-  execution paths must be rejected explicitly rather than silently weakening
-  the restricted profile. The precise runtime enforcement remains work in #5/#6.
+- Map authors cannot opt themselves into unrestricted native execution or bypass
+  policy enforcement. Unsupported execution paths must be rejected explicitly.
+  (Historical note: the original #5/#6 work is now closed; current enforcement
+  and Protected JIT policy are documented in [Host domain & policy guide](host-policy-guide.md).)
 - Author-supplied R2R/native bodies are not an executable route in this profile.
   This remains true if JIT/R2R becomes available later. IL intake must establish
   whether to reject embedded native bodies or safely extract accepted IL, then
@@ -142,14 +145,33 @@ backend requires equivalent enforcement; enabling ordinary JIT is not that
 milestone. Comprehensive public hostile-code readiness remains #10, rather
 than a prerequisite for every internal experiment.
 
+## Collectible-ALC JIT & startup optimization notes - 2027-01-02
+
+Real ARM64 mobile profiling of large collectible-ALC workloads confirmed an
+important CoreCLR tiering constraint (`CodeVersionManager::IsMethodSupported`):
+methods in collectible `AssemblyLoadContext`s do **not** support
+`TieredCompilation` / `QuickJit` or Tier0-to-Tier1 promotion. Any method
+compiled under a thread-scoped MinOpts setting stays in MinOpts for the rest of
+the session.
+
+- On JIT-capable platforms (Windows, Android, Linux, macOS), do **not** enable
+  the interpreter as a general startup shortcut or apply broad thread-scoped
+  MinOpts across gameplay code. True MinOpts outperforms the interpreter on
+  metadata/initialization-heavy workloads with zero risk of interpretation
+  leaking into hot loops.
+- Restrict unoptimized compilation (`[MethodImpl(MethodImplOptions.NoOptimization)]`
+  or tightly scoped initialization MinOpts) strictly to one-shot registration
+  methods, and combine it with parallel `RuntimeHelpers.PrepareMethod` pre-JIT
+  for large generated data tables while keeping runtime gameplay methods fully
+  optimized. See [Host domain & policy guide](host-policy-guide.md#5-cold-start-performance-admission-caching--collectible-alc-jit-guidance).
+
 ## Tracking
 
-- [#11](https://github.com/ReneeGA2020/RuneCLR/issues/11): accepted strategy and roadmap.
-- [#2](https://github.com/ReneeGA2020/RuneCLR/issues/2): real iOS loading/retirement.
-- [#3](https://github.com/ReneeGA2020/RuneCLR/issues/3): performance evidence, including JIT comparisons.
-- [#5](https://github.com/ReneeGA2020/RuneCLR/issues/5): execution/capability/dependency boundary and target-platform coverage.
-- [#6](https://github.com/ReneeGA2020/RuneCLR/issues/6): initial interpreter budget/terminal interruption.
-- [#9](https://github.com/ReneeGA2020/RuneCLR/issues/9): real game pilot informing later JIT work.
+See [Roadmap](roadmap.md) for the current list of completed and active issues:
 
-Keep these issues open until their acceptance evidence exists. No separate JIT
-implementation milestone is scheduled by this decision.
+- [#2](https://github.com/ReneeGA2020/RuneCLR/issues/2): standalone physical-iOS IL loading/retirement sample.
+- [#3](https://github.com/ReneeGA2020/RuneCLR/issues/3): physical mobile performance benchmarks & refreshed `runeclr/dev` measurements.
+- [#10](https://github.com/ReneeGA2020/RuneCLR/issues/10): public hostile-UGC threat model, abuse suite, and readiness gate.
+- [#37](https://github.com/ReneeGA2020/RuneCLR/issues/37): cross-platform Protected JIT validation (macOS/Linux/Android) and non-Windows epoch deadline verification.
+
+Historical issues #5, #6, #9, and #11 are now closed (completed or superseded).

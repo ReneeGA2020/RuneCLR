@@ -138,6 +138,72 @@ internal sealed class UgcAssemblyAdmission
         }
     }
 
+    /// <summary>
+    /// Validates a pre-inspected initial author image batch without re-running ManagedAssemblyInspector.Inspect.
+    /// When the policy is immutable (RuleBasedApiAccessPolicy) and multiple images are present, validates across
+    /// up to 4 cores while preserving deterministic first-error ordering.
+    /// </summary>
+    internal void AdmitInitialBatch(IReadOnlyList<(string SimpleName, byte[] Bytes, ManagedAssemblyInfo Info)> images)
+    {
+        if (images.Count == 0) return;
+
+        // Pass 1: fast sequential structural/ownership checks in deterministic order.
+        for (var i = 0; i < images.Count; i++)
+        {
+            var (_, _, info) = images[i];
+            if (_groupReserved.Contains(info.SimpleName))
+                throw new InvalidDataException("Initial author image was rejected by admission before loading: " + images[i].SimpleName + ": Author bytes cannot replace a group framework assembly.");
+            if (_shared.ContainsKey(info.SimpleName))
+                throw new InvalidDataException("Initial author image was rejected by admission before loading: " + images[i].SimpleName + ": UGC bytes cannot replace a host-supplied shared assembly instance.");
+        }
+
+        // All initial author identities are already registered in _identities by the constructor.
+        var baseIdentities = _identities.ToArray();
+        var errors = new Exception?[images.Count];
+        void ValidateOne(int index)
+        {
+            var (_, bytes, info) = images[index];
+            try
+            {
+                var identities = _identities.Contains(info.AssemblyName)
+                    ? baseIdentities
+                    : [.. baseIdentities, info.AssemblyName];
+                if (_groupRegistered)
+                    GameplayCapabilityPolicy.ValidateGroupedHostWithApiPolicy(bytes, identities, _contract, _policy);
+                else
+                    GameplayCapabilityPolicy.ValidateWithApiPolicy(bytes, identities, _contract, _policy,
+                        allowReflectionTypeTokens: true, allowSessionAssemblyNames: true);
+            }
+            catch (Exception error)
+            {
+                errors[index] = error;
+            }
+        }
+
+        if (images.Count > 1 && Environment.ProcessorCount > 1 && _policy is RuleBasedApiAccessPolicy)
+        {
+            Parallel.For(0, images.Count,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, Math.Min(images.Count, 4)) },
+                ValidateOne);
+        }
+        else
+        {
+            for (var i = 0; i < images.Count; i++)
+            {
+                ValidateOne(i);
+                if (errors[i] is not null) break;
+            }
+        }
+
+        for (var i = 0; i < images.Count; i++)
+        {
+            if (errors[i] is { } error)
+                throw new InvalidDataException(
+                    "Initial author image was rejected by admission before loading: " + images[i].SimpleName + ": " + error.Message, error);
+            _identities.Add(images[i].Info.AssemblyName);
+        }
+    }
+
     internal Assembly? Resolve(AssemblyLoadContext context, AssemblyName requested)
     {
         string name = requested.Name ?? throw new FileLoadException("An assembly simple name is required.");

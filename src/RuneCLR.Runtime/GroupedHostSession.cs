@@ -677,18 +677,13 @@ public sealed class GroupedHostSession : IDisposable
             _frameworkCatalog!.Privates.Select(i => new AssemblyName(i.Identity)).ToArray(),
             requested => ResolveForAuthor(requested));
 
-        foreach (var image in catalog.Privates)
+        var batch = new (string SimpleName, byte[] Bytes, ManagedAssemblyInfo Info)[catalog.Privates.Count];
+        for (var i = 0; i < catalog.Privates.Count; i++)
         {
-            try
-            {
-                _admission.Admit(image.Bytes, null);
-            }
-            catch (Exception error)
-            {
-                throw new InvalidDataException(
-                    "Initial author image was rejected by admission before loading: " + image.SimpleName + ": " + error.Message, error);
-            }
+            var image = catalog.Privates[i];
+            batch[i] = (image.SimpleName, image.Bytes, image.Info ?? ManagedAssemblyInspector.Inspect(image.Bytes));
         }
+        _admission.AdmitInitialBatch(batch);
     }
 
     /// <summary>
@@ -761,7 +756,7 @@ public sealed class GroupedHostSession : IDisposable
         return method;
     }
 
-    private sealed record RoleImage(string FileName, string Path, byte[] Bytes, string Identity, string SimpleName, string Sha256);
+    private sealed record RoleImage(string FileName, string Path, byte[] Bytes, string Identity, string SimpleName, string Sha256, ManagedAssemblyInfo? Info = null);
 
     /// <summary>
     /// Immutable per-role catalog built from bytes before any context exists. Every file is inspected from
@@ -798,23 +793,53 @@ public sealed class GroupedHostSession : IDisposable
             var references = new List<RoleImage>();
             RoleImage? primary = null;
 
-            foreach (var file in Directory.EnumerateFiles(root, "*.dll", SearchOption.TopDirectoryOnly).OrderBy(f => f, StringComparer.Ordinal))
+            var files = Directory.EnumerateFiles(root, "*.dll", SearchOption.TopDirectoryOnly)
+                .OrderBy(f => f, StringComparer.Ordinal)
+                .ToArray();
+            var validatedPaths = new (string Full, string Name)[files.Length];
+            for (var i = 0; i < files.Length; i++)
             {
-                var full = Path.GetFullPath(file);
+                var full = Path.GetFullPath(files[i]);
                 if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("A role image path escapes its role directory: " + file);
+                    throw new InvalidDataException("A role image path escapes its role directory: " + files[i]);
                 var name = Path.GetFileName(full);
                 if (!name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Unexpected role image name: " + name);
+                validatedPaths[i] = (full, name);
+            }
 
-                var bytes = File.ReadAllBytes(full);
+            // Pass 1: read bytes, compute SHA-256 and read PE identity (parallelized across up to 4 cores).
+            var scanned = new (byte[] Bytes, string Sha, string Identity, string SimpleName)[files.Length];
+            var scanErrors = new Exception?[files.Length];
+            void ScanFile(int i)
+            {
+                try
+                {
+                    var (full, name) = validatedPaths[i];
+                    var bytes = File.ReadAllBytes(full);
+                    var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+                    if (!ManagedAssemblyInspector.TryReadIdentity(bytes, out var identity, out var simpleName))
+                        throw new InvalidDataException("A role directory contains an unreadable managed image: " + name);
+                    scanned[i] = (bytes, sha, identity, simpleName);
+                }
+                catch (Exception error)
+                {
+                    scanErrors[i] = error;
+                }
+            }
+            if (files.Length > 1 && Environment.ProcessorCount > 1)
+                Parallel.For(0, files.Length, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, Math.Min(files.Length, 4)) }, ScanFile);
+            else
+                for (var i = 0; i < files.Length; i++) ScanFile(i);
 
-                var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-                // Identity-only classification first: a host-selected framework or shared copy in ordinary
-                // compiler output must not be re-inspected as untrusted author code, and a mismatched copy
-                // is denied. Only private images reach strict/trusted inspection below.
-                if (!ManagedAssemblyInspector.TryReadIdentity(bytes, out var identity, out var simpleName))
-                    throw new InvalidDataException("A role directory contains an unreadable managed image: " + name);
+            // Pass 2: deterministic identity-only classification in sorted file order.
+            var privateCandidates = new List<(RoleImage Image, bool IsPrimary)>(files.Length);
+            for (var i = 0; i < files.Length; i++)
+            {
+                if (scanErrors[i] is { } scanError)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(scanError).Throw();
+                var (full, name) = validatedPaths[i];
+                var (bytes, sha, identity, simpleName) = scanned[i];
                 var image = new RoleImage(name, full, bytes, identity, simpleName, sha);
                 var isPrimary = string.Equals(name, primaryFile, StringComparison.OrdinalIgnoreCase);
                 if (sharedByName.TryGetValue(simpleName, out var sharedIdentity))
@@ -835,25 +860,47 @@ public sealed class GroupedHostSession : IDisposable
                         throw new InvalidDataException("A role primary image cannot be a framework identity: " + role);
                     continue;
                 }
-                ManagedAssemblyInfo info;
+                privateCandidates.Add((image, isPrimary));
+            }
+
+            // Pass 3: inspect private images (parallelized across up to 4 cores) and finalize deterministically.
+            var isFrameworkRole = string.Equals(role, "framework", StringComparison.Ordinal);
+            var infos = new ManagedAssemblyInfo?[privateCandidates.Count];
+            var inspectErrors = new Exception?[privateCandidates.Count];
+            void InspectPrivate(int i)
+            {
+                var image = privateCandidates[i].Image;
                 try
                 {
-                    info = string.Equals(role, "framework", StringComparison.Ordinal)
-                        ? ManagedAssemblyInspector.InspectTrustedFramework(bytes)
-                        : ManagedAssemblyInspector.Inspect(bytes);
+                    infos[i] = isFrameworkRole
+                        ? ManagedAssemblyInspector.InspectTrustedFramework(image.Bytes)
+                        : ManagedAssemblyInspector.Inspect(image.Bytes);
                 }
                 catch (Exception error)
                 {
-                    throw new InvalidDataException("A role private image was rejected: " + name + ": " + error.Message, error);
+                    inspectErrors[i] = new InvalidDataException("A role private image was rejected: " + image.FileName + ": " + error.Message, error);
                 }
-                if (!string.Equals(info.SimpleName, simpleName, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(info.AssemblyName, identity, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("A role image identity changed between classification and inspection: " + name);
-                if (MapDependencyResolver.IsFrameworkName(simpleName))
-                    throw new InvalidDataException("A role directory contains a framework/BCL image that is not host-selected: " + name);
-                if (!privates.TryAdd(simpleName, image))
-                    throw new InvalidDataException("Duplicate private image identity in a role directory: " + name);
-                if (isPrimary) primary = image;
+            }
+            if (privateCandidates.Count > 1 && Environment.ProcessorCount > 1)
+                Parallel.For(0, privateCandidates.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, Math.Min(privateCandidates.Count, 4)) }, InspectPrivate);
+            else
+                for (var i = 0; i < privateCandidates.Count; i++) InspectPrivate(i);
+
+            for (var i = 0; i < privateCandidates.Count; i++)
+            {
+                if (inspectErrors[i] is { } inspectError)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(inspectError).Throw();
+                var (baseImage, isPrimary) = privateCandidates[i];
+                var info = infos[i]!;
+                if (!string.Equals(info.SimpleName, baseImage.SimpleName, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(info.AssemblyName, baseImage.Identity, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("A role image identity changed between classification and inspection: " + baseImage.FileName);
+                if (MapDependencyResolver.IsFrameworkName(baseImage.SimpleName))
+                    throw new InvalidDataException("A role directory contains a framework/BCL image that is not host-selected: " + baseImage.FileName);
+                var stamped = baseImage with { Info = info };
+                if (!privates.TryAdd(stamped.SimpleName, stamped))
+                    throw new InvalidDataException("Duplicate private image identity in a role directory: " + stamped.FileName);
+                if (isPrimary) primary = stamped;
             }
 
             if (primary is null)

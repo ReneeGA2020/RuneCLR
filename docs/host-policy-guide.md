@@ -220,7 +220,35 @@ When paired with the companion runtime (`ReneeGA2020/runtime`, branch `runeclr/d
 
 ---
 
-## 5. Related Reference Documents
+## 5. Cold-Start Performance, Admission Caching & Collectible-ALC JIT Guidance
+
+Production mobile and multi-assembly hosts face two distinct cold-start costs before gameplay reaches its first tick: **static admission/verification** and **initial JIT compilation** of collectible author assemblies. The following patterns are validated on ARM64 mobile and desktop hosts:
+
+### Layered Static Admission Caching (`AdmissionResultCache` & `TrustedDelegateProvider`)
+
+1. **Key admission decisions with scalar-only composite fingerprints (`AdmissionResultCache`):**
+   - `RuneCLR.Packages.AdmissionResultCache` caches clean admission outcomes in a bounded LRU memory set with optional atomic, fail-closed disk persistence.
+   - `AdmissionResultCache.ComputeKey(...)` hashes the scope, `GameplayCapabilityPolicy` module version ID (auto-invalidating on SDK updates), target assembly identity & SHA-256, sorted private assembly closure, contract identity, policy fingerprint, and sorted `ProviderEvidenceFingerprint` specs.
+   - The cache stores **only 64-hex SHA-256 strings**—never `Assembly`, `Type`, `byte[]`, or `AssemblyLoadContext` references—so collectible contexts remain unloadable.
+2. **Defer `TrustedDelegateProvider` construction until a cache miss:**
+   - Compute cache keys from scalar `ProviderEvidenceFingerprint` metadata first. When every assembly in a session hits `AdmissionResultCache`, skip constructing `TrustedDelegateProvider` completely.
+   - On a cold-process miss, reload persisted provider evidence via `TrustedDelegateProvider.TryDeserializeCache(...)` (backed by `SerializeCache()`) before falling back to live PE metadata scanning.
+3. **Reuse `PreparedDelegateClosure` and understand concurrency boundaries:**
+   - For multi-assembly author graphs, call `GameplayCapabilityPolicy.PrepareDelegateClosure(...)` once and validate each image with `ValidateWithPreparedDelegateClosure(...)` to avoid `O(N^2)` sibling rescans.
+   - Inside a single assembly (`>= 256` methods), `GameplayCapabilityPolicy` automatically parallelizes fast-path method scanning across up to 4 cores without calling `IApiAccessPolicy.Evaluate(...)` from worker threads.
+   - If your host **also parallelizes across multiple author assemblies concurrently**, ensure your `IApiAccessPolicy.Evaluate(...)` implementation is thread-safe (`RuleBasedApiAccessPolicy` and `GameplayCapabilityPolicy.CreateApiPolicy(...)` are immutable and thread-safe; custom stateful policies must synchronize or use `[ThreadStatic]` diagnostics).
+
+### Collectible-ALC JIT Compilation & One-Shot Initialization
+
+- **Collectible ALCs have no TieredCompilation / QuickJit promotion:** In CoreCLR (`CodeVersionManager::IsMethodSupported`), methods loaded in collectible `AssemblyLoadContext`s cannot use QuickJit or promote from Tier0 to Tier1. Consequently, enabling thread-scoped MinOpts broadly around author loading or gameplay callbacks **permanently pins every compiled method to unoptimized MinOpts for the entire session**.
+- **Scope unoptimized compilation strictly to one-shot initialization:**
+  - Prefer annotating generated or hand-written one-shot startup registration methods (such as large static data-table initializers) with `[MethodImpl(MethodImplOptions.NoOptimization)]`, keeping inner lambdas, formulas, and gameplay hot methods fully optimized.
+  - If a host uses a runtime thread-scoped MinOpts hook, confine it strictly to a dedicated one-shot data-initialization phase and warn authors not to call hot gameplay helpers from that phase (or mark shared helpers `[MethodImpl(MethodImplOptions.AggressiveOptimization)]`).
+- **Parallel Pre-JIT for side-effect-free initialization tables:** Hosts with thousands of generated one-shot registration methods can pre-compile those methods in parallel across worker threads via `RuntimeHelpers.PrepareMethod(...)` immediately before invoking them sequentially on the gameplay thread—substantially reducing cold-start JIT wall time on multi-core ARM64 devices while preserving exact sequential registration order.
+
+---
+
+## 6. Related Reference Documents
 
 - [Grouped ALC host (`GroupedHostSession`)](grouped-alc-host.md)
 - [Composable API access rules (`RuleBasedApiAccessPolicy`)](api-access-rules.md)

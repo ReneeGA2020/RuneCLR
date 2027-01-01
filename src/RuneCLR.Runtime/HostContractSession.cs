@@ -77,17 +77,8 @@ public sealed class HostContractSession : IDisposable
         }
 
         var entry = ResolveEntry(directory, manifest.EntryAssembly);
-        byte[]? entryBytes = null;
-        string? entrySha256 = null;
-        if (options.PrototypeApiPolicy is not null)
-        {
-            entrySha256 = manifest.EntrySha256;
-            entryBytes = ReadHashed(directory, manifest.EntryAssembly, entrySha256, ref totalBytes);
-        }
-        else
-        {
-            RequireFileHash(directory, manifest.EntryAssembly, manifest.EntrySha256, ref totalBytes);
-        }
+        var entrySha256 = manifest.EntrySha256;
+        var entryBytes = ReadHashed(directory, manifest.EntryAssembly, entrySha256, ref totalBytes);
         return new HostContractSession(contract, instance, entry, manifest.EntryType, manifest.AllowedMethods,
             privateAssemblies, options, entryBytes, entrySha256);
     }
@@ -281,11 +272,8 @@ public sealed class HostContractSession : IDisposable
         if (string.IsNullOrWhiteSpace(declaredIdentity) ||
             !string.Equals(info.AssemblyName, declaredIdentity, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Dependency metadata identity mismatch: " + relative + ".");
-        return new PrivateImage(info.SimpleName, info.AssemblyName, bytes, expected);
+        return new PrivateImage(info.SimpleName, info.AssemblyName, bytes, expected, info);
     }
-
-    private static void RequireFileHash(string directory, string relative, string expected, ref long totalBytes) =>
-        ReadHashed(directory, relative, expected, ref totalBytes);
 
     private static byte[] ReadHashed(string directory, string relative, string expected, ref long totalBytes)
     {
@@ -366,7 +354,7 @@ public sealed class HostContractSession : IDisposable
         if (options.PrototypeApiPolicy is null)
         {
             foreach (var image in privateAssemblies)
-                RequireApprovedReferences(ManagedAssemblyInspector.Inspect(image.Bytes), contract, authorNames);
+                RequireApprovedReferences(image.Info ?? ManagedAssemblyInspector.Inspect(image.Bytes), contract, authorNames);
         }
 
         var policy = options.PrototypeApiPolicy;
@@ -1003,7 +991,7 @@ public sealed class HostContractSession : IDisposable
         .Select(field => (OpCode)field.GetValue(null)!)
         .ToDictionary(operation => operation.Value);
 
-    private readonly record struct PrivateImage(string Name, string FullName, byte[] Bytes, string? Sha256 = null);
+    private readonly record struct PrivateImage(string Name, string FullName, byte[] Bytes, string? Sha256 = null, ManagedAssemblyInfo? Info = null);
 
     private sealed class HostContractLoadContext : AssemblyLoadContext
     {
