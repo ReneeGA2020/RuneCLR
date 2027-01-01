@@ -1,7 +1,6 @@
 # Explicit package dependency resolution
 
-Implemented on 2026-10-12 as the first portable packaging increment under
-[#4](https://github.com/ReneeGA2020/RuneCLR/issues/4). The runtime no longer uses
+Implemented on 2026-10-12 as the first portable packaging increment (completed under #4). The runtime no longer uses
 `AssemblyDependencyResolver` or a map `.deps.json`. This resolves the observed
 Android unsupported-API problem without introducing a desktop hostpolicy
 dependency. Controlled compilation and approved IL-only intake remain pending.

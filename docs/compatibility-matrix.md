@@ -1,5 +1,7 @@
 # Compatibility matrix
 
+> **Historical log notice (2027-01):** This file preserves the October 2026 experiment-by-experiment audit table (including older inline "Issue X stays open" notes for issues such as #5, #8, #14, and #16 that have since been closed). See [README.md](../README.md) for the current cross-platform matrix and [Roadmap](roadmap.md) for active issues; refactoring this document into a concise four-dimension matrix is tracked in [#15](https://github.com/ReneeGA2020/RuneCLR/issues/15).
+
 Draft of facts already measured in this repository. A blank or "untested" cell is not a pass. Launcher exit status is not a business-success signal. The desktop self-test duration is a single sample; the newer Windows portable pilot records distributions with unproven execution-mode selection. Neither closes #13 or establishes iOS performance.
 
 Compiler syntax, runtime behavior, framework API, platform/architecture, and the restricted UGC policy are separate columns. A pass in one column does not fill another. Measured host and script reference facts are collected in [direct interop](direct-interop.md). That note does not close #14.

@@ -1,5 +1,7 @@
 # Automatic UGC session policy and managed loading
 
+> **Status update (2027-01):** Issues #19, #20, and #5 are now **completed and merged**. Composable include/exclude rules landed in PR #31 ([API access rules](api-access-rules.md)), opt-in GC-safe stack-origin scanning landed in PR #28 ([session-origin integration](validation/session-origin-integration-20261112.md)), and non-iOS platforms now use Protected JIT as the minimum baseline. See [Host domain & policy guide](host-policy-guide.md) for the current consolidated guide.
+
 Opt-in Windows x64 increment, 2026-11-02. This continues
 [reflection target enforcement](ugc-api-policy.md) on runtime base
 5972a86966e56ae5f468a3e042327f0051e923d5. The runtime source is published on
@@ -205,7 +207,7 @@ context create/acknowledge runs before LoadFromStream/author execution.
 RequireInterpreter without a policy is explicitly rejected before author files,
 while legacy options-free sessions keep normal Default behavior. The existing versioned gameplay loader retains its fixed policy,
 manifest checks and raw-reflection prohibition. General metadata discovery is
-not filtered. Include/exclude rules remain #20. Combined budget/deadline runtimes,
+not filtered. Include/exclude rules were subsequently implemented in PR #31 (closing #20; see [API access rules](api-access-rules.md)). Combined budget/deadline runtimes,
 non-Windows builds and physical iOS need separate validation.
 
 No hostile-code sandbox, serializer/database compatibility, native/R2R execution

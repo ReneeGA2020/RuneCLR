@@ -6,8 +6,7 @@ compatibility contract for trusted hot updates. The broader
 language version, emitted runtime features, framework availability and policy
 restrictions. Modern-language compatibility remains explicit acceptance work.
 
-RuneCLR.Compiler.SourceCompiler is the source-text increment of
-[issue #4](https://github.com/ReneeGA2020/RuneCLR/issues/4). It compiles a managed
+RuneCLR.Compiler.SourceCompiler is the controlled source-compilation component (completed under #4). It compiles a managed
 DLL without running author code. Package construction and IL intake are separate
 steps; successful compilation is not package approval or a security guarantee.
 `PackageBuilder` additionally applies the [gameplay capability policy](capability-policy.md)

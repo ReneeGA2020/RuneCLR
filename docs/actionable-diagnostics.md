@@ -1,6 +1,8 @@
 # Actionable diagnostics
 
-Draft of desktop diagnostics already thrown. This does not close #15. It is not an iOS result.
+> **Historical log notice (2027-01):** The incremental notes below are from October 2026 (issues #5, #8, and #16 referenced inline have since been closed; #15 remains open to refresh this document and evaluate optional Portable PDB source-line mapping). See [Roadmap](roadmap.md) for current issue status.
+
+Draft of desktop diagnostics already thrown. It is not an iOS result.
 
 These checks throw InvalidDataException. Callers distinguish them by message prefix, not by exception type.
 

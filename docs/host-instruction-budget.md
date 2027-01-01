@@ -5,7 +5,7 @@ same cumulative budget across separate host frame calls. Its explicit `-Pumped`
 Windows Release suite passes 16 cases/74 collections, alongside the synchronous
 15/73 control. Advancing a frame does not refill the native allowance.
 
-The cumulative allowance above is measured prototype evidence. The scheduled UGC product limit is different and is not implemented. Issue 16 tracks a coarse per-callback interpreter deadline for untrusted code only. It does not limit trusted code, and it does not turn host API quotas into the anti-freeze mechanism.
+The cumulative allowance above is archived prototype evidence (issue #6 closed as superseded). The per-callback interpreter deadline tracked in issue #16 was later implemented via PR #29 (`CallbackDeadlineBridge` / `CallbackEpochTicker`, see [optional epoch deadline integration](experiments/optional-epoch-deadline-integration-20261112.md)) and merged into `runeclr/dev`. On JIT-capable non-iOS platforms, RuneCLR now uses Protected JIT as the minimum baseline paired with the opt-in soft stack overflow guard (`RuneCLR.EnableProtectedJitStackGuard`, see [Host domain & policy guide](host-policy-guide.md)).
 
 On 2026-10-13, MapRunner's explicit prototype budget passed fifteen Windows x64
 Checked subprocess cases, including twenty failure/good-session pairs. All

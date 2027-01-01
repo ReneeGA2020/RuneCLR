@@ -1,5 +1,7 @@
 # Shared UGC API decisions and reflection probe
 
+> **Status update (2027-01):** All three increments below (#18, #19, #20) and parent umbrella #5 are now **completed and merged** (PR #21, PR #22, PR #28, PR #31, plus zero-allocation native bridge optimizations in `runeclr/dev`). See [Composable API access rules](api-access-rules.md) and [Host domain & policy guide](host-policy-guide.md) for current usage; the sections below remain as the historical implementation record.
+
 The current opt-in follow-up is the [version 4 automatic MapSession policy and
 managed-loading increment](ugc-session-policy.md). The matching private
 post-commit fixed-runtime replay passes 123 groups, including review regressions for

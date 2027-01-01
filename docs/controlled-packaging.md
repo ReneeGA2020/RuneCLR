@@ -6,7 +6,7 @@ its supported packaging/approval path remains to be delivered. Source language
 selection follows the selected compiler's latest stable version. The gameplay
 allowlist is a separate API policy, not a source-language version cap.
 
-The local operator-side pipeline for #4 accepts raw C# or managed IL and creates
+The local operator-side pipeline (completed under #4) accepts raw C# or managed IL and creates
 a versioned package. It never executes an author project, MSBuild target,
 analyzer, generator, NuGet restore, or author assembly during intake. This is a
 prototype of our controlled server build path, not a network service, approval
@@ -111,8 +111,8 @@ API routes in actual entry/private IL at packaging and versioned load time.
 The preceding structural-only managed-il-v1 packages must be rebuilt/reimported;
 the loader rejects that old profile rather than granting it the new restrictions.
 Static API checking does not enforce CPU/memory limits, fully verify malicious IL,
-or force interpretation. Host runtime enforcement is tracked in #5/#6; worker process/container time/memory limits for
-hostile compiler inputs also remain outstanding. Controlled authors are the
+or force interpretation. Host runtime enforcement is documented in [Host domain & policy guide](host-policy-guide.md) (historical issues #5/#6 closed); worker process/container time/memory limits for
+hostile compiler inputs remain host/deployment responsibilities (see #10). Controlled authors are the
 prototype's trust model. See [SECURITY.md](../SECURITY.md).
 
 Desktop tests exercise compilation/import, rejection, lifecycle and collection.

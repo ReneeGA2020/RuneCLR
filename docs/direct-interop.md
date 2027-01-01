@@ -1,6 +1,6 @@
 # Direct host and script objects
 
-Draft of interop facts already measured. This does not close #14. It is not an iOS result.
+> **Status update (2027-01):** Issue #14 is now **closed (completed)**. For current cross-domain ownership and collectible lifetime guidance, also see [Serialization across collectible sessions](serialization-ownership.md) (PR #34) and [Grouped ALC host](grouped-alc-host.md) (PR #30). The historical desktop measurement notes from October 2026 are preserved below.
 
 ## Measured on desktop
 

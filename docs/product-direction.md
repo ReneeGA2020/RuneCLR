@@ -1,5 +1,7 @@
 # Product direction
 
+> **Status update (2027-01):** RuneCLR has expanded from its original October 2026 iOS-first framing into a full **cross-platform runtime** (Windows, Linux, macOS, Android, iOS) that has been deployed and tested in a real-world production project. On JIT-capable non-iOS platforms, restricted author contexts now use **Protected JIT** as the minimum execution baseline rather than interpreter-only execution, and the API/reflection policy increments (#18, #19, #20, #5) and direct-interop milestone (#14) are completed. See [README.md](../README.md), [Roadmap](roadmap.md), and [Host domain & policy guide](host-policy-guide.md) for current architecture and active tracking.
+
 ## Purpose
 
 RuneCLR makes C# usable as an iOS hot-update scripting language, then adds the
@@ -56,16 +58,13 @@ their author projects for early API diagnostics. This is consumer-owned
 authoring guidance, not a request for RuneCLR to implement templates or an
 analyzer.
 
-API policy must support both default-allow and default-deny integrations, with
-composable include/exclude rules over assemblies, namespaces, types and members.
-Examples include allowing a type except method X, or denying an entire assembly.
-Do not require every game to maintain an exhaustive API allowlist. First unify
-decisions using the existing profile, then verify reflection target enforcement,
-then add the richer rule engine; concrete matching/precedence semantics and
-performance require their own acceptance. See [the API policy work](ugc-api-policy.md)
-and issues [#18](https://github.com/ReneeGA2020/RuneCLR/issues/18),
-[#19](https://github.com/ReneeGA2020/RuneCLR/issues/19) and
-[#20](https://github.com/ReneeGA2020/RuneCLR/issues/20).
+API policy supports both default-allow and default-deny integrations, with
+composable include/exclude rules over assemblies, namespaces, types and members
+(`RuleBasedApiAccessPolicy`). The three-step implementation sequence previously
+tracked in issues #18, #19, and #20 is now complete; see
+[Composable API access rules](api-access-rules.md),
+[Automatic UGC session policy](ugc-session-policy.md), and
+[Host domain & policy guide](host-policy-guide.md).
 
 ## What hot update means here
 
@@ -145,11 +144,12 @@ On 2026-10-16 the project owner confirmed that the UGC mechanism must not requir
 
 On 2026-10-17 the project owner set the host API shape. The game supplies a shared assembly and an ordinary CLR interface. The script receives an instance and calls its methods directly. RuneCLR still owns loading, capability limits, execution, and unload, and it does not define gameplay methods. SpawnEntity is not required, and calls are not dispatched by name. IMapContext remains the prototype sample and the current managed-il-gameplay-v1 allowlist. It is not renamed. A later restricted UGC allowlist names members of the host-supplied interface. Trusted hot updates are not limited to that allowlist. The desktop score-game sample now runs that session. See score-game.md.
 
-Dedicated acceptance issues: [trusted integration #12](https://github.com/ReneeGA2020/RuneCLR/issues/12),
-[same-source builds #13](https://github.com/ReneeGA2020/RuneCLR/issues/13),
-[object interoperability #14](https://github.com/ReneeGA2020/RuneCLR/issues/14) and
-[compatibility #15](https://github.com/ReneeGA2020/RuneCLR/issues/15). Physical
-iOS evidence remains [#2](https://github.com/ReneeGA2020/RuneCLR/issues/2).
+Active public repository issues for remaining standalone samples and documentation:
+[physical-iOS sample #2](https://github.com/ReneeGA2020/RuneCLR/issues/2),
+[iOS hot-update sample #12](https://github.com/ReneeGA2020/RuneCLR/issues/12),
+[same-source composition #13](https://github.com/ReneeGA2020/RuneCLR/issues/13),
+and [compatibility matrix #15](https://github.com/ReneeGA2020/RuneCLR/issues/15)
+(direct object interoperability #14 is completed).
 
 ## Claims and comparisons
 

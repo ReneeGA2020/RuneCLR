@@ -202,12 +202,14 @@ of the primary source lane.
 
 ## Runtime patch boundary
 
-The [accepted execution strategy](execution-strategy.md) selects interpretation
-for UGC and its private dependencies across the target platforms. Host/framework
-native code remains allowed. The full-framework mode 3 failure does not establish
-a blocker for selective UGC interpretation. Method-set environment switches are
-experiment tools, not an author-resistant per-session execution policy. #5/#6
-must establish selection coverage and prevent map JIT/R2R bypasses.
+Historical note (October 2026): the initial patch boundary targeted selective
+interpretation for UGC while keeping host/framework native code allowed.
+Issues #5 and #6 are now closed: `runeclr/dev` implements immutable per-context
+execution selection, reflection-origin checks, `Environment` guards, optional
+interpreter callback epoch deadlines, and the Protected JIT soft stack overflow
+guard. On JIT-capable non-iOS platforms, Protected JIT is now the minimum
+baseline; see [Host domain & policy guide](host-policy-guide.md) and
+[Roadmap](roadmap.md).
 
 The [source-reviewed execution-selection plan](runtime-execution-selection.md)
 now has a [privately implemented candidate](runtime-execution-selection-candidate.md)

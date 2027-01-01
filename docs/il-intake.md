@@ -1,7 +1,6 @@
 # Managed IL intake profile
 
-The structural inspector introduced by `managed-il-v1` supports controlled packaging work in
-[#4](https://github.com/ReneeGA2020/RuneCLR/issues/4). Authors supply source or
+The structural inspector introduced by `managed-il-v1` supports controlled packaging (completed under #4). Authors supply source or
 IL; the operator/server builds the runnable package.
 [ManagedAssemblyInspector](../src/RuneCLR.Packages/ManagedAssemblyInspector.cs)
 reads submitted PE images and ECMA-335 metadata without loading their assemblies
