@@ -159,7 +159,15 @@ the session.
   MinOpts across gameplay code. True MinOpts outperforms the interpreter on
   metadata/initialization-heavy workloads with zero risk of interpretation
   leaking into hot loops.
-- Restrict unoptimized compilation (`[MethodImpl(MethodImplOptions.NoOptimization)]`
+- In the companion CoreCLR runtime (`ReneeGA2020/runtime`, branch `runeclr/dev`),
+  collectible-ALC `.cctor` methods compile in MinOpts **by default** strictly
+  per-method (never contaminating callees or non-collectible ALCs, respecting
+  `[MethodImpl(MethodImplOptions.AggressiveOptimization)]`, and opt-out capable via
+  `RuneCLR.EnableCollectibleCctorMinOpts` / `DOTNET_RuneCLR_CollectibleCctorMinOpts=0`).
+  On Android ARM64 profiling of 633 real author `.cctor`s, this saved ~530–576 ms
+  overall (29%–55%+ on large static-data `.cctor`s) while leaving all called
+  gameplay helpers at Full-Opt.
+- Restrict any additional unoptimized compilation (`[MethodImpl(MethodImplOptions.NoOptimization)]`
   or tightly scoped initialization MinOpts) strictly to one-shot registration
   methods, and combine it with parallel `RuntimeHelpers.PrepareMethod` pre-JIT
   for large generated data tables while keeping runtime gameplay methods fully
