@@ -10,7 +10,7 @@ namespace RuneCLR.Packages;
 /// <summary>Host-owned definition evidence for selected delegates in one trusted framework image.
 /// Creation reads metadata only. The host must bind the recorded hash/identity to its actual provider;
 /// this object neither authenticates the bytes nor loads them. It stores no reflection objects.</summary>
-public sealed class TrustedDelegateProvider
+public sealed partial class TrustedDelegateProvider
 {
     public string AssemblyIdentity { get; }
     public string ImageSha256 { get; }
@@ -59,7 +59,7 @@ public sealed class TrustedDelegateProvider
         if (names.Any(n => string.IsNullOrWhiteSpace(n) || n.Length > 1024) ||
             names.Distinct(StringComparer.Ordinal).Count() != names.Length)
             throw new ArgumentException("Delegate definition names must be nonempty, bounded and unique.", nameof(delegateTypeNames));
-        var snapshot = providerImage.ToArray();
+        var snapshot = ManagedAssemblyInspector.CopyOrReuseBackingArray(providerImage);
         try
         {
             using var pe = ManagedAssemblyInspector.OpenOwnedPEReader(snapshot);
@@ -130,24 +130,34 @@ public sealed class TrustedDelegateProvider
     {
         if (image.IsEmpty || image.Length > ManagedAssemblyInspector.MaximumImageBytes)
             throw Error("Private delegate evidence exceeds the managed image limit.");
-        var bytes = image.ToArray();
+        var bytes = ManagedAssemblyInspector.CopyOrReuseBackingArray(image);
         // Definition evidence is metadata, not admission. The host checks every private image's
         // actual role, restrictions and content before publishing the author closure.
-        if (!ManagedAssemblyInspector.TryReadIdentity(bytes, out _, out _))
-            throw Error("Private delegate evidence requires a bounded managed assembly.");
-        using var pe = ManagedAssemblyInspector.OpenOwnedPEReader(bytes);
-        var reader = pe.GetMetadataReader();
-        var identity = Identity(reader);
-        var decoder = new Decoder(reader, identity);
-        var definitions = ImmutableDictionary.CreateBuilder<string, Definition>(StringComparer.Ordinal);
-        foreach (var handle in reader.TypeDefinitions)
+        try
         {
-            if (!HasStandardDelegateBase(reader, reader.GetTypeDefinition(handle))) continue;
-            var name = decoder.Type(handle).Name;
-            definitions.Add(name, ReadDefinition(reader, handle, decoder, name));
+            using var pe = ManagedAssemblyInspector.OpenOwnedPEReader(bytes);
+            if (!pe.HasMetadata)
+                throw Error("Private delegate evidence requires a bounded managed assembly.");
+            var reader = pe.GetMetadataReader(MetadataReaderOptions.None);
+            if (!reader.IsAssembly)
+                throw Error("Private delegate evidence requires a bounded managed assembly.");
+            var identity = Identity(reader);
+            var decoder = new Decoder(reader, identity);
+            var definitions = ImmutableDictionary.CreateBuilder<string, Definition>(StringComparer.Ordinal);
+            foreach (var handle in reader.TypeDefinitions)
+            {
+                if (!HasStandardDelegateBase(reader, reader.GetTypeDefinition(handle))) continue;
+                var name = decoder.Type(handle).Name;
+                definitions.Add(name, ReadDefinition(reader, handle, decoder, name));
+            }
+            return new(identity, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), definitions.ToImmutable(),
+                ReadReferenceTypes(reader, decoder), ReadStackValues(reader, decoder));
         }
-        return new(identity, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), definitions.ToImmutable(),
-            ReadReferenceTypes(reader, decoder), ReadStackValues(reader, decoder));
+        catch (Exception e) when (e is BadImageFormatException or ArgumentException or InvalidOperationException or
+            IndexOutOfRangeException or OverflowException)
+        {
+            throw Error("Private delegate evidence requires a bounded managed assembly.");
+        }
     }
 
     internal sealed record StackValueDefinition(Node BaseType, int Pack, ImmutableArray<Node> Fields);

@@ -22,12 +22,25 @@ internal static class BoundedSignature
     internal sealed class WorkBudget(int maximum = 4 * ManagedAssemblyInspector.MaximumImageBytes)
     {
         private int remaining = maximum;
+        private long chargedUnits;
+
+        internal long ChargedUnits => chargedUnits;
 
         internal void Charge(int bytes)
         {
             if (bytes >= remaining)
                 throw Invalid("Assembly exceeds the cumulative signature inspection budget.");
             remaining -= bytes + 1;
+            chargedUnits += (long)bytes + 1;
+        }
+
+        internal void ChargeUnits(long units)
+        {
+            if (units <= 0) return;
+            if (units > remaining)
+                throw Invalid("Assembly exceeds the cumulative signature inspection budget.");
+            remaining -= (int)units;
+            chargedUnits += units;
         }
     }
 

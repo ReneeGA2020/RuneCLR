@@ -43,6 +43,8 @@ internal static class TrustedDelegateCases
 
     public static IEnumerable<(string Name, Action Run)> Cases()
     {
+        yield return ("Trusted delegate provider cache serialization round-trips and fails closed on mismatch or corruption", CacheSerializationRoundTrip);
+        yield return ("Parallel intra-assembly method validation admits large valid assemblies and preserves first-failure diagnostics", ParallelMethodValidationLargeAssembly);
         yield return ("Fixed float stack initializers require exact stores and bounded lengths", FloatStackInitializers);
         yield return ("Trusted provider definitions admit generic Task<bool> delegates without loading provider or author", GenericTaskDelegate);
         yield return ("Trusted metadata supports closed generic methods and instance managed handlers", GenericAndInstanceHandlers);
@@ -1020,4 +1022,84 @@ internal static class TrustedDelegateCases
         edit(copy, offset);
         return copy;
     }
+
+    private static void CacheSerializationRoundTrip()
+    {
+        using var fixture = new Fixture();
+        var original = fixture.Evidence;
+        var bytes = original.SerializeCache();
+        Check.Assert(bytes.Length > 32, "Serialized cache payload should be nonempty.");
+
+        Check.Assert(TrustedDelegateProvider.TryDeserializeCache(bytes, original.AssemblyIdentity, original.ImageSha256, out var restored)
+            && restored is not null, "Cache deserialization must succeed on matching identity and SHA-256.");
+        Check.Assert(restored!.AssemblyIdentity == original.AssemblyIdentity, "AssemblyIdentity mismatch after round-trip.");
+        Check.Assert(restored.ImageSha256 == original.ImageSha256, "ImageSha256 mismatch after round-trip.");
+        Check.Assert(restored.DelegateTypeNames.SequenceEqual(original.DelegateTypeNames), "DelegateTypeNames mismatch after round-trip.");
+
+        // Validate an author assembly using the deserialized evidence directly.
+        var author = fixture.Author();
+        GameplayCapabilityPolicy.ValidateWithTrustedManagedDelegates(author, [], Contract, Allow, [restored]);
+
+        // Fail closed on identity or SHA-256 mismatch.
+        Check.Assert(!TrustedDelegateProvider.TryDeserializeCache(bytes, original.AssemblyIdentity, new string('0', 64), out _),
+            "Mismatched SHA-256 must be rejected.");
+        Check.Assert(!TrustedDelegateProvider.TryDeserializeCache(bytes, "Other, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null", original.ImageSha256, out _),
+            "Mismatched identity must be rejected.");
+
+        // Fail closed on truncation and corruption.
+        Check.Assert(!TrustedDelegateProvider.TryDeserializeCache(bytes.AsSpan(0, bytes.Length / 2), original.AssemblyIdentity, original.ImageSha256, out _),
+            "Truncated payload must be rejected.");
+        var corrupted = (byte[])bytes.Clone();
+        corrupted[0] ^= 0xFF;
+        Check.Assert(!TrustedDelegateProvider.TryDeserializeCache(corrupted, original.AssemblyIdentity, original.ImageSha256, out _),
+            "Corrupted magic header must be rejected.");
+    }
+
+    private static void ParallelMethodValidationLargeAssembly()
+    {
+        using var fixture = new Fixture();
+        // Build an assembly with >300 methods to trigger intra-assembly parallel validation (>=256 threshold),
+        // mixing ordinary methods, locals, exception regions, and trusted delegate construction.
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("using System;");
+        sb.AppendLine("using System.Collections.Generic;");
+        sb.AppendLine("using System.Threading.Tasks;");
+        sb.AppendLine("public static class LargeEntry {");
+        sb.AppendLine("    static Task<bool> Handle(object sender, object value) => Task.FromResult(true);");
+        sb.AppendLine("    public static Trusted.Callbacks.Callback<object> Make() => Handle;");
+        for (int i = 0; i < 320; i++)
+        {
+            sb.AppendLine($"    public static int M{i}(int x) {{ var list = new List<int>(); try {{ for (int k = 0; k < x; k++) list.Add(k + {i}); }} catch (InvalidOperationException) {{ return -1; }} return list.Count; }}");
+        }
+        sb.AppendLine("}");
+        var validImage = fixture.Author(sb.ToString());
+        fixture.Validate(validImage, Allow);
+        // Also verify ValidateWithPreparedDelegateClosure against the prebuilt closure.
+        using var pe = new PEReader(new MemoryStream(validImage, writable: false));
+        var validId = pe.GetMetadataReader().GetAssemblyDefinition().GetAssemblyName().FullName!;
+        var closure = GameplayCapabilityPolicy.PrepareDelegateClosure([validId], [fixture.Evidence], [validImage]);
+        GameplayCapabilityPolicy.ValidateWithPreparedDelegateClosure(validImage, [validId], Contract, Allow, closure, allowReflectionTypeTokens: true);
+
+        // Now add two disallowed methods in known order (first at M001_Bad, second at M300_Bad)
+        // using System.IntPtr in signature (rejected during method signature validation) and verify
+        // that the FIRST failing method in metadata order is reported deterministically.
+        var badSb = new System.Text.StringBuilder();
+        badSb.AppendLine("using System;");
+        badSb.AppendLine("public static class LargeBadEntry {");
+        for (int i = 0; i < 320; i++)
+        {
+            if (i == 12)
+                badSb.AppendLine("    public static IntPtr FirstBad(int x) => IntPtr.Zero;");
+            else if (i == 290)
+                badSb.AppendLine("    public static IntPtr SecondBad(int x) => IntPtr.Zero;");
+            else
+                badSb.AppendLine($"    public static int Ok{i}(int x) => x + {i};");
+        }
+        badSb.AppendLine("}");
+        var badImage = fixture.Author(badSb.ToString());
+        var ex = Check.Throws<InvalidDataException>(() => fixture.Validate(badImage, Allow));
+        Check.Assert(ex.Message.Contains("method=FirstBad", StringComparison.Ordinal),
+            "Expected first failing method in metadata order (FirstBad), got: " + ex.Message);
+    }
+
 }

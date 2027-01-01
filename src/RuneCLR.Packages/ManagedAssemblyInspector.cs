@@ -17,11 +17,17 @@ public static class ManagedAssemblyInspector
 
     /// <summary>Opens a PEReader over an already-owned byte[] without copying twice.
     /// Falls back to a single copy when the ReadOnlyMemory is a slice or non-array memory.</summary>
-    internal static PEReader OpenOwnedPEReader(ReadOnlyMemory<byte> image) =>
+    internal static byte[] CopyOrReuseBackingArray(ReadOnlyMemory<byte> image) =>
         MemoryMarshal.TryGetArray(image, out var segment) && segment.Array is { } array
             && segment.Offset == 0 && segment.Count == array.Length
-            ? new PEReader(ImmutableCollectionsMarshal.AsImmutableArray(array))
-            : new PEReader(ImmutableCollectionsMarshal.AsImmutableArray(image.ToArray()));
+            ? array
+            : image.ToArray();
+
+    internal static ImmutableArray<byte> ToOwnedImmutableImage(ReadOnlyMemory<byte> image) =>
+        ImmutableCollectionsMarshal.AsImmutableArray(CopyOrReuseBackingArray(image));
+
+    internal static PEReader OpenOwnedPEReader(ReadOnlyMemory<byte> image) =>
+        new PEReader(ToOwnedImmutableImage(image));
 
     private static ManagedAssemblyInfo ReadDefinition(MetadataReader metadata)
     {

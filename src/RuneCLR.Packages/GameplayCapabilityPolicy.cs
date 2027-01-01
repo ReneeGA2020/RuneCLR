@@ -58,9 +58,10 @@ public static partial class GameplayCapabilityPolicy
             throw Invalid("Provide a nonempty assembly within the managed-IL image limit.");
         try
         {
-            using var pe = ManagedAssemblyInspector.OpenOwnedPEReader(image);
+            var ownedImage = ManagedAssemblyInspector.ToOwnedImmutableImage(image);
+            using var pe = new PEReader(ownedImage);
             var reader = pe.GetMetadataReader(MetadataReaderOptions.None);
-            new Inspection(reader, pe, privateAssemblyIdentities, contractAssemblyIdentity, hostInterface, allowedMethods, apiPolicy,
+            new Inspection(ownedImage, reader, pe, privateAssemblyIdentities, contractAssemblyIdentity, hostInterface, allowedMethods, apiPolicy,
                 allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction, trustedDelegateProviders, resolveVerifiedRuntime,
                 privateDelegateDefinitions, privateConsumerImages, relaxStructuralProofs, onRelaxedProof).Validate();
         }
@@ -172,6 +173,7 @@ public static partial class GameplayCapabilityPolicy
 
     private sealed partial class Inspection : ISignatureTypeProvider<Shape, object?>
     {
+        private readonly ImmutableArray<byte> backingImage;
         private readonly MetadataReader metadata;
         private readonly PEReader pe;
         private readonly HashSet<string> privateIdentities = new(StringComparer.OrdinalIgnoreCase);
@@ -204,7 +206,7 @@ public static partial class GameplayCapabilityPolicy
         private void CheckEncodedSignature(MethodSpecification method) =>
             BoundedSignature.Check(metadata, method, signatureWork);
 
-        internal Inspection(MetadataReader metadata, PEReader pe, IReadOnlyCollection<string> identities, string contract,
+        internal Inspection(ImmutableArray<byte> backingImage, MetadataReader metadata, PEReader pe, IReadOnlyCollection<string> identities, string contract,
             string? hostInterface = null, IReadOnlyCollection<string>? allowedMethods = null, IApiAccessPolicy? apiPolicy = null,
             bool allowReflectionTypeTokens = false, bool allowSessionAssemblyNames = false,
             bool allowManagedDelegateConstruction = false,
@@ -215,6 +217,7 @@ public static partial class GameplayCapabilityPolicy
             bool relaxStructuralProofs = false,
             Action<string>? onRelaxedProof = null)
         {
+            this.backingImage = backingImage;
             this.metadata = metadata;
             this.pe = pe;
             assemblyReferenceIdentities = new string?[metadata.GetTableRowCount(TableIndex.AssemblyRef) + 1];
@@ -349,33 +352,7 @@ public static partial class GameplayCapabilityPolicy
                 CheckEncodedSignature(field.Signature, SignatureKind.Field);
                 _ = field.DecodeSignature(this, null);
             }
-            foreach (var handle in metadata.MethodDefinitions)
-            {
-                try
-                {
-                    var method = metadata.GetMethodDefinition(handle);
-                    decodingDelegateConstructor = ownedDelegateConstructors.Contains(handle);
-                    try { CheckSignature(DecodeMethod(method.Signature)); }
-                    finally { decodingDelegateConstructor = false; }
-                    if (metadata.GetString(metadata.GetTypeDefinition(method.GetDeclaringType()).Name) == "<Module>")
-                        throw Invalid("Module initializers and global module methods are unsupported.");
-                    if (method.RelativeVirtualAddress == 0) continue;
-                    var body = pe.GetMethodBody(method.RelativeVirtualAddress);
-                    ImmutableArray<Shape> localTypes = [];
-                    if (!body.LocalSignature.IsNil)
-                    {
-                        var locals = metadata.GetStandaloneSignature(body.LocalSignature);
-                        localTypes = CheckLocalSignature(locals);
-                    }
-                    foreach (var region in body.ExceptionRegions)
-                        if (region.Kind == ExceptionRegionKind.Catch) _ = Type(region.CatchType);
-                    CheckInstructions(body.GetILBytes()!, delegateConstructorTokens, body.ExceptionRegions, localTypes, handle);
-                }
-                catch (InvalidDataException error) when (!HasDiagnosticSource(error.Message))
-                {
-                    throw WithMethodContext(error, handle);
-                }
-            }
+            ValidateMethodDefinitions(delegateConstructorTokens);
             var iteratorThreadIds = IteratorThreadAffinity.SafeGetterTokens(pe, metadata);
             foreach (var handle in metadata.MemberReferences)
             {
@@ -1145,7 +1122,7 @@ public static partial class GameplayCapabilityPolicy
                 {
                     var memberToken = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
                     delegateCallerArity = ValidateMethodGenericStandardMember(memberToken, caller);
-                    if (allowReflectionTypeTokens)
+                    if (allowReflectionTypeTokens && staticSpanInitializerTokens.Contains(memberToken))
                         CheckStaticSpanInitializerUse(bytes, value, start, previousStart, memberToken, branchTargets, regions);
                     if (stackProof?.Contains(start) == true)
                         provenStaticByteSpanConstructors.Add(memberToken);

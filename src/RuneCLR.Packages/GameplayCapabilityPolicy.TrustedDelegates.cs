@@ -46,15 +46,31 @@ public static partial class GameplayCapabilityPolicy
     /// <summary>Opt-in server admission overload allowing structural IL proofs (stackalloc bounds,
     /// compiler-generated InlineArray helper callers, closed static delegate receiver provenance)
     /// to downgrade to warning callbacks while preserving all API policy and unmanaged/PE security gates.</summary>
-    public static void ValidateWithTrustedManagedDelegates(ReadOnlyMemory<byte> image,
-        IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
+    /// <summary>Precomputed immutable closure evidence built once for a set of private author images,
+    /// avoiding repeated O(N^2) metadata/SHA-256 rescans when validating every member of a multi-DLL closure.</summary>
+    public sealed class PreparedDelegateClosure
+    {
+        internal PreparedDelegateClosure(
+            ImmutableDictionary<string, TrustedDelegateProvider> providers,
+            ImmutableDictionary<string, TrustedDelegateProvider> privateDefinitions,
+            IReadOnlyDictionary<string, ReadOnlyMemory<byte>> consumerImages)
+        {
+            Providers = providers;
+            PrivateDefinitions = privateDefinitions;
+            ConsumerImages = consumerImages;
+        }
+
+        internal ImmutableDictionary<string, TrustedDelegateProvider> Providers { get; }
+        internal ImmutableDictionary<string, TrustedDelegateProvider> PrivateDefinitions { get; }
+        internal IReadOnlyDictionary<string, ReadOnlyMemory<byte>> ConsumerImages { get; }
+    }
+
+    public static PreparedDelegateClosure PrepareDelegateClosure(
+        IReadOnlyCollection<string> privateAssemblyIdentities,
         IReadOnlyCollection<TrustedDelegateProvider> trustedProviders,
-        bool allowReflectionTypeTokens, bool allowSessionAssemblyNames, Func<AssemblyName, Assembly?>? resolveVerifiedRuntime,
-        IReadOnlyCollection<ReadOnlyMemory<byte>> privateAssemblyImages,
-        bool relaxStructuralProofs, Action<string>? onRelaxedProof = null)
+        IReadOnlyCollection<ReadOnlyMemory<byte>> privateAssemblyImages)
     {
         ArgumentNullException.ThrowIfNull(privateAssemblyIdentities);
-        ArgumentNullException.ThrowIfNull(apiPolicy);
         ArgumentNullException.ThrowIfNull(trustedProviders);
         ArgumentNullException.ThrowIfNull(privateAssemblyImages);
         if (privateAssemblyImages.Count > 256) throw new ArgumentException("At most 256 private images are supported.", nameof(privateAssemblyImages));
@@ -67,25 +83,77 @@ public static partial class GameplayCapabilityPolicy
                 throw new ArgumentException("Null, duplicate or conflicting trusted delegate provider.", nameof(trustedProviders));
             providers.Add(provider.AssemblyIdentity, provider);
         }
+        var providerMap = providers.ToImmutable();
+        var privateImagesArray = privateAssemblyImages as ReadOnlyMemory<byte>[] ?? privateAssemblyImages.ToArray();
+        var extracted = new TrustedDelegateProvider[privateImagesArray.Length];
+        if (privateImagesArray.Length > 1 && Environment.ProcessorCount > 1)
+        {
+            var failures = new Exception?[privateImagesArray.Length];
+            Parallel.For(0, privateImagesArray.Length,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 4) },
+                i =>
+                {
+                    try { extracted[i] = TrustedDelegateProvider.FromAuthorImage(privateImagesArray[i]); }
+                    catch (Exception ex) { failures[i] = ex; }
+                });
+            for (var i = 0; i < failures.Length; i++)
+                if (failures[i] is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[i]!).Throw();
+        }
+        else
+        {
+            for (var i = 0; i < privateImagesArray.Length; i++)
+                extracted[i] = TrustedDelegateProvider.FromAuthorImage(privateImagesArray[i]);
+        }
+
+        var privateDefinitions = ImmutableDictionary.CreateBuilder<string, TrustedDelegateProvider>(StringComparer.OrdinalIgnoreCase);
+        var consumerImages = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.OrdinalIgnoreCase);
+        var privateIdentities = privateAssemblyIdentities.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < extracted.Length; i++)
+        {
+            var definition = extracted[i];
+            if (!privateIdentities.Contains(definition.AssemblyIdentity) || providerMap.ContainsKey(definition.AssemblyIdentity) ||
+                !privateDefinitions.TryAdd(definition.AssemblyIdentity, definition))
+                throw Invalid("Private delegate definitions require unique, admitted author identities and cannot be trusted providers.");
+            consumerImages.Add(definition.AssemblyIdentity, privateImagesArray[i]);
+        }
+        return new PreparedDelegateClosure(providerMap, privateDefinitions.ToImmutable(), consumerImages);
+    }
+
+    public static void ValidateWithTrustedManagedDelegates(ReadOnlyMemory<byte> image,
+        IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
+        IReadOnlyCollection<TrustedDelegateProvider> trustedProviders,
+        bool allowReflectionTypeTokens, bool allowSessionAssemblyNames, Func<AssemblyName, Assembly?>? resolveVerifiedRuntime,
+        IReadOnlyCollection<ReadOnlyMemory<byte>> privateAssemblyImages,
+        bool relaxStructuralProofs, Action<string>? onRelaxedProof = null)
+    {
+        ArgumentNullException.ThrowIfNull(apiPolicy);
+        var closure = PrepareDelegateClosure(privateAssemblyIdentities, trustedProviders, privateAssemblyImages);
+        ValidateWithPreparedDelegateClosure(image, privateAssemblyIdentities, contractAssemblyIdentity, apiPolicy,
+            closure, allowReflectionTypeTokens, allowSessionAssemblyNames, resolveVerifiedRuntime,
+            relaxStructuralProofs, onRelaxedProof);
+    }
+
+    /// <summary>Validates one author image against a pre-built <see cref="PreparedDelegateClosure"/>,
+    /// avoiding repeated scanning of all sibling private images for every member in the closure.</summary>
+    public static void ValidateWithPreparedDelegateClosure(ReadOnlyMemory<byte> image,
+        IReadOnlyCollection<string> privateAssemblyIdentities, string contractAssemblyIdentity, IApiAccessPolicy apiPolicy,
+        PreparedDelegateClosure closure,
+        bool allowReflectionTypeTokens = false, bool allowSessionAssemblyNames = false,
+        Func<AssemblyName, Assembly?>? resolveVerifiedRuntime = null,
+        bool relaxStructuralProofs = false, Action<string>? onRelaxedProof = null)
+    {
+        ArgumentNullException.ThrowIfNull(privateAssemblyIdentities);
+        ArgumentNullException.ThrowIfNull(apiPolicy);
+        ArgumentNullException.ThrowIfNull(closure);
         if (image.IsEmpty || image.Length > ManagedAssemblyInspector.MaximumImageBytes)
             throw Invalid("Provide a nonempty assembly within the managed-IL image limit.");
         var snapshot = image.ToArray();
         _ = ManagedAssemblyInspector.Inspect(snapshot);
-        var privateDefinitions = ImmutableDictionary.CreateBuilder<string, TrustedDelegateProvider>(StringComparer.OrdinalIgnoreCase);
-        var consumerImages = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.OrdinalIgnoreCase);
-        var privateIdentities = privateAssemblyIdentities.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var privateImage in privateAssemblyImages)
-        {
-            var definition = TrustedDelegateProvider.FromAuthorImage(privateImage);
-            if (!privateIdentities.Contains(definition.AssemblyIdentity) || providers.ContainsKey(definition.AssemblyIdentity) ||
-                !privateDefinitions.TryAdd(definition.AssemblyIdentity, definition))
-                throw Invalid("Private delegate definitions require unique, admitted author identities and cannot be trusted providers.");
-            consumerImages.Add(definition.AssemblyIdentity, privateImage);
-        }
         ValidateCore(snapshot, privateAssemblyIdentities, contractAssemblyIdentity, null, null, apiPolicy,
             allowReflectionTypeTokens, allowSessionAssemblyNames, allowManagedDelegateConstruction: true,
-            trustedDelegateProviders: providers.ToImmutable(), resolveVerifiedRuntime: resolveVerifiedRuntime,
-            privateDelegateDefinitions: privateDefinitions.ToImmutable(), privateConsumerImages: consumerImages,
+            trustedDelegateProviders: closure.Providers, resolveVerifiedRuntime: resolveVerifiedRuntime,
+            privateDelegateDefinitions: closure.PrivateDefinitions, privateConsumerImages: closure.ConsumerImages,
             relaxStructuralProofs: relaxStructuralProofs, onRelaxedProof: onRelaxedProof);
     }
 
@@ -116,7 +184,10 @@ public static partial class GameplayCapabilityPolicy
         {
             if (trustedDelegateProviders is null) return;
             var decoder = EvidenceDecoder;
-            ownedReferenceTypes = ReadReferenceTypes(metadata, decoder);
+            ownedReferenceTypes = privateDelegateDefinitions is not null
+                && privateDelegateDefinitions.TryGetValue(ownIdentity, out var precomputedOwn)
+                ? precomputedOwn.ReferenceTypes
+                : ReadReferenceTypes(metadata, decoder);
             foreach (var handle in metadata.TypeDefinitions)
             {
                 var type = metadata.GetTypeDefinition(handle);
